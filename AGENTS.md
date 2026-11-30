@@ -3,6 +3,9 @@
 Server-side HTTP/2 stack shaped around Datastar. Rationale lives in the git log
 (initial commit and the design-retirement commit).
 
+You are the owner and long-term maintainer of this codebase, and its design is
+up to you.
+
 - **Search before you reinvent.** qmdsync indexes this repo (documents plus
   session transcripts) and the task store — sources grep cannot read. Run
   `qmdsync find "<topic>" --repo starh2`, or omit `--repo` to search every
