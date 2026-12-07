@@ -57,14 +57,16 @@ Then it runs `./zb build --zig-lib=<checkout>/lib <args>`. Artifacts land in
 the usual `zig-out/`, so rebuild with `./zb` before comparing against stock.
 To move the pin, edit `pin` / `guard_pin` in the script.
 
-## Concurrent SSE benchmark against Go, Kestrel, and hyper
+## Concurrent SSE benchmark against Go, Kestrel, hyper, axum and fourneau
 
 ```sh
-STREAMS=200 SECONDS_RUN=10 INTERVAL=1 ROUNDS=3 tools/sse_bench/run.sh
+STREAMS=200 SECONDS_RUN=10 INTERVAL=1 tools/sse_bench/run.sh
 ```
 
 The saturated arm multiplexes 200 streams over one TLS connection and offers
-200,000 timestamped events/s. It alternates arm order, reports delivery latency
+200,000 timestamped events/s. It rotates the arm order each round (`ROUNDS`
+defaults to the number of arms, so every arm runs once in every position, and
+it says so when `ROUNDS` does not), reports delivery latency
 and event count together, reports each server's consumed CPU time per arm, and
 samples both peak and retained RSS during the rounds. The client opens every
 stream before starting the clock and discards a one-second warm-up by default,
@@ -80,8 +82,8 @@ topology and does not double-book hyperthreads. Set `STARH2_EXECUTORS=auto` to
 get that physical count from the harness; `STARH2_EXECUTORS=N` pins exactly N.
 Every opponent is pinned to the same scheduler width as starh2 by default:
 `OPPONENT_WIDTH=match` reads the executor count from the starh2 ready line
-and sets `GOMAXPROCS`, `DOTNET_PROCESSOR_COUNT`, and `TOKIO_WORKER_THREADS`
-to it; `OPPONENT_WIDTH=N` pins exactly N; `OPPONENT_WIDTH=default` leaves
+and sets `GOMAXPROCS`, `DOTNET_PROCESSOR_COUNT`, `TOKIO_WORKER_THREADS`
+and fourneau's `-shards` to it; `OPPONENT_WIDTH=N` pins exactly N; `OPPONENT_WIDTH=default` leaves
 the runtime defaults (every logical CPU), which is what rows before this
 normalization measured. Each arm prints the width it runs with in its ready
 line and the harness refuses to measure when a pinned arm differs
@@ -93,8 +95,8 @@ off arm, build a second binary with `-Dzio-scheduling=pinned`. `run.sh` and `mix
 through to the starh2 server (e.g. `--spawn-placement local --conn-balance`).
 
 `tools/sse_bench/mixed.sh` keeps SSE streams live on one TLS connection and
-fires oneshots on the same socket (Go net/http, Kestrel, and hyper opponents;
-http2.zig cannot stream). Oneshot-only is the control. `STALL=0` skips the
+fires oneshots on the same socket (the same opponents as run.sh; http2.zig
+cannot stream). Oneshot-only is the control. `STALL=0` skips the
 blocked-reader pass. `CONNS=N` spreads the Go client over N TLS connections
 (default 1, the Datastar socket). `CONNS=50 ONESHOT_WORKERS=500 STREAMS=0`
 is the official h2load shape (`-c 50 -m 10`); use `STARH2_EXECUTORS=auto`
@@ -105,8 +107,7 @@ required for that arm.
 
 The hyper arm (`tools/sse_bench/hyper/`) is the Rust opponent: hyper 1 on
 tokio with rustls (ring), HTTP/2 only, ALPN `h2`. hyper is the h2 engine
-under axum, tonic, and reqwest, so a router on top would add no HTTP/2 work;
-actix-web fronts the same `h2` crate. The arm is built with `--locked`
+under axum, tonic, and reqwest; actix-web fronts the same `h2` crate. The arm is built with `--locked`
 against the committed `Cargo.lock` into `$OUT/hyper-target`, so the pin is
 the lock file and a stale tree binary is never the one measured. tokio uses
 one worker per logical CPU unless `TOKIO_WORKER_THREADS=N` is set, the same
@@ -116,6 +117,16 @@ it the Linux delayed-ACK timer put a 40ms ceiling on the SSE events.
 `max_concurrent_streams` is raised from hyper's
 default 200 to 1024 for the same reason Kestrel raises its 100: run.sh opens
 200 streams and then probes on the same socket.
+
+The axum arm (`tools/sse_bench/axum/`, :19455 run.sh / :19457 mixed) is the
+same engine written as an axum user writes it: a Router, `Sse` over a Stream,
+axum-server for TLS. The gap between the two Rust arms is the cost of that
+idiom. The fourneau arm (`tools/sse_bench/fourneau/`, :19456 / :19458) is the
+Zig opponent: io_uring, one share-nothing shard per core, TLS records in the
+kernel (kTLS). It builds with Zig 0.17.1 through mise, runs on x86_64 Linux
+only (elsewhere the harness prints that it is not an arm), and needs the
+`tls` kernel module. Each file's header has the details; `tools/sse_bench/arms.sh`
+builds and starts every opponent.
 
 `tools/sse_bench/burst-probe.sh` opens `STREAMS` (200) SSE streams at once on
 one TLS connection, `ROUNDS` (10) times, and fails unless every stream opens

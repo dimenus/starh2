@@ -1,17 +1,18 @@
 #!/bin/sh
-# Concurrent long-lived SSE: starh2 against Go net/http, Kestrel, and hyper,
-# over TLS h2.
+# Concurrent long-lived SSE: starh2 against Go net/http, Kestrel, hyper, axum
+# and fourneau, over TLS h2.
 #
-# # Why Go is the opponent
+# # The opponents
 #
-# No other Zig HTTP/2 server can stream. The only one that builds and serves h2
-# on 0.16 (hendriknielaender/http2.zig) has a one-shot handler API — fn(ctx)
-# !Response with setBody — no flush, no event-stream. So the SSE arm has no Zig
-# opponent, and Go's net/http is used instead: a mature h2 server that shares no
-# code with anything here. Kestrel is the second such opponent and hyper (the
-# Rust h2 engine under axum, tonic, reqwest) the third; both speak HTTP/2 TLS
-# with the same `data: <unix-nanos>` contract as server.go, not the Datastar
-# SDK.
+# Go's net/http is a mature h2 server that shares no code with anything here.
+# Kestrel is the second such opponent and hyper (the Rust h2 engine under
+# axum, tonic, reqwest) the third; axum is the fourth, the same engine written
+# the way an axum user writes a server. fourneau is the Zig opponent: io_uring,
+# one share-nothing shard per core, TLS records in the kernel (kTLS); it runs
+# on x86_64 Linux only, and elsewhere the harness prints that it is not an arm.
+# Every arm speaks HTTP/2 TLS with the same `data: <unix-nanos>` contract as
+# server.go, not the Datastar SDK. tools/sse_bench/arms.sh builds, starts and
+# names them.
 #
 # # Why this is not h2load
 #
@@ -29,7 +30,8 @@
 # 2. ONE RUN IS NOISE. The first pass read p50=40us for Go, then p50=531us for
 #    the same unchanged binary. Worse, the arm that runs SECOND in a round wins
 #    on every ordering, so a fixed order manufactures a result. This script
-#    alternates the order each round and prints every round.
+#    rotates the order each round and prints every round; ROUNDS defaults to
+#    the number of arms, so every arm runs once in every position.
 #
 # # Reading the output
 #
@@ -44,6 +46,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$REPO/tools/sse_bench/cpu.sh"
 . "$REPO/tools/sse_bench/hyper_build.sh"
 . "$REPO/tools/sse_bench/arm_width.sh"
+. "$REPO/tools/sse_bench/arms.sh"
 STREAMS=${STREAMS:-200}
 # /sse gives every stream its own timer. /sse-broadcast feeds every stream from
 # one ticker, the shape of one update pushed to many viewers; its events carry
@@ -51,11 +54,21 @@ STREAMS=${STREAMS:-200}
 SSE_PATH=${SSE_PATH:-/sse}
 SECONDS_RUN=${SECONDS_RUN:-10}
 INTERVAL=${INTERVAL:-10}
-ROUNDS=${ROUNDS:-4}
 WARMUP=${WARMUP:-1}
 STARH2_EXECUTORS=${STARH2_EXECUTORS:-2}
 CONNS=${CONNS:-1}
 OUT=${OUT:-/tmp/starh2-sse-bench}
+
+PORT_starh2=19446
+PORT_go=19447
+PORT_kestrel=19449
+PORT_hyper=19453
+PORT_axum=19455
+PORT_fourneau=19456
+OPPONENTS=$(opponent_arms)
+ALL_ARMS="starh2 $OPPONENTS"
+set -- $ALL_ARMS
+ROUNDS=${ROUNDS:-$#}
 
 command -v go >/dev/null 2>&1 || {
   echo "go is required for the go-net/http arm; it is not installed" >&2
@@ -75,13 +88,9 @@ done
 mkdir -p "$OUT"
 cd "$REPO/tools/sse_bench"
 [ -f go.mod ] || printf 'module ssebench\n\ngo 1.26\n' > go.mod
-go build -o "$OUT/sse-server" ./server.go || exit 1
 go build -o "$OUT/sse-client" ./client.go || exit 1
 cd "$REPO"
-publish_kestrel || exit 1
-KESTREL="$OUT/kestrel/sse-kestrel"
-build_hyper || exit 1
-HYPER="$OUT/hyper/sse-hyper"
+build_opponents $OPPONENTS || exit 1
 
 # Install to a known prefix and use THAT path. Picking the newest binary in
 # .zig-cache by mtime measures whatever the last build step happened to write:
@@ -93,38 +102,35 @@ STARH2="$OUT/starh2/bin/starh2-bench-server"
 
 bench_lock
 if [ "$STARH2_EXECUTORS" = auto ]; then
-  "$STARH2" --mode tls --port 19446 --sse-interval-ms "$INTERVAL" ${STARH2_EXTRA_ARGS:-} > "$OUT/starh2.log" 2>&1 &
+  "$STARH2" --mode tls --port "$PORT_starh2" --sse-interval-ms "$INTERVAL" ${STARH2_EXTRA_ARGS:-} > "$(arm_log starh2)" 2>&1 &
 else
-  "$STARH2" --mode tls --port 19446 --sse-interval-ms "$INTERVAL" \
-    --executors "$STARH2_EXECUTORS" ${STARH2_EXTRA_ARGS:-} > "$OUT/starh2.log" 2>&1 &
+  "$STARH2" --mode tls --port "$PORT_starh2" --sse-interval-ms "$INTERVAL" \
+    --executors "$STARH2_EXECUTORS" ${STARH2_EXTRA_ARGS:-} > "$(arm_log starh2)" 2>&1 &
 fi
-S_PID=$!
-STARH2_WIDTH=$(starh2_width "$OUT/starh2.log") || { kill $S_PID; bench_unlock; exit 1; }
+PID_starh2=$!
+STARH2_WIDTH=$(starh2_width "$(arm_log starh2)") || { kill $PID_starh2; bench_unlock; exit 1; }
 WIDTH=$(opponent_width "$STARH2_WIDTH")
 PIN=$(width_env "$WIDTH")
-$PIN "$OUT/sse-server" -port 19447 -sse-interval-ms "$INTERVAL" -cert testdata/cert.pem -key testdata/key.pem > "$OUT/go.log" 2>&1 &
-G_PID=$!
-$PIN "$KESTREL" -port 19449 -sse-interval-ms "$INTERVAL" \
-  -cert testdata/cert.pem -key testdata/key.pem > "$OUT/kestrel.log" 2>&1 &
-K_PID=$!
-$PIN "$HYPER" -port 19453 -sse-interval-ms "$INTERVAL" \
-  -cert testdata/cert.pem -key testdata/key.pem > "$OUT/hyper.log" 2>&1 &
-H_PID=$!
+for arm in $OPPONENTS; do
+  start_opponent "$arm" || { kill $PID_starh2; bench_unlock; exit 1; }
+done
 
+RSS_PIDS=
 cleanup() {
-  kill ${S_RSS_PID:-} ${G_RSS_PID:-} ${K_RSS_PID:-} ${H_RSS_PID:-} $S_PID $G_PID $K_PID $H_PID 2>/dev/null
+  kill $RSS_PIDS 2>/dev/null
+  for arm in $ALL_ARMS; do kill "$(arm_pid "$arm")" 2>/dev/null; done
   wait 2>/dev/null
   bench_unlock
 }
 trap cleanup EXIT INT TERM
 
-check_widths "$WIDTH" "$OUT/go.log" "$OUT/kestrel.log" "$OUT/hyper.log" || exit 1
+check_widths "$WIDTH" $OPPONENTS || exit 1
 
 # An arm that never answered must not be reported as a slow arm.
-for port in 19446 19447 19449 19453; do
+for arm in $ALL_ARMS; do
+  port=$(arm_port "$arm")
   if ! "$OUT/sse-client" -url "https://127.0.0.1:$port$SSE_PATH" -streams 1 -seconds 2 -warmup "$WARMUP" -label probe >/dev/null 2>&1; then
-    echo "the server on port $port did not deliver an event — refusing to report" >&2
-    kill $S_PID $G_PID $K_PID $H_PID 2>/dev/null
+    echo "$arm on port $port did not deliver an event on $SSE_PATH — refusing to report" >&2
     exit 1
   fi
 done
@@ -139,62 +145,53 @@ sample_rss() {
   done
 }
 
-sample_rss "$S_PID" "$OUT/starh2-rss.txt" &
-S_RSS_PID=$!
-sample_rss "$G_PID" "$OUT/go-rss.txt" &
-G_RSS_PID=$!
-sample_rss "$K_PID" "$OUT/kestrel-rss.txt" &
-K_RSS_PID=$!
-sample_rss "$H_PID" "$OUT/hyper-rss.txt" &
-H_RSS_PID=$!
+for arm in $ALL_ARMS; do
+  sample_rss "$(arm_pid "$arm")" "$OUT/$(arm_key "$arm")-rss.txt" &
+  RSS_PIDS="$RSS_PIDS $!"
+done
 
 target=$(( SECONDS_RUN * 1000 / INTERVAL * STREAMS ))
 echo "== $SSE_PATH: $STREAMS streams, $CONNS conns, ${SECONDS_RUN}s + ${WARMUP}s warmup, one event per ${INTERVAL}ms, $ROUNDS rounds"
-echo "== runtime: starh2 executors=$STARH2_EXECUTORS (=$STARH2_WIDTH)  opponents width=$WIDTH  kestrel :19449  hyper :19453"
+echo "== runtime: starh2 executors=$STARH2_EXECUTORS (=$STARH2_WIDTH)  opponents width=$WIDTH"
+line="== arms:"
+for arm in $ALL_ARMS; do line="$line $arm :$(arm_port "$arm")"; done
+echo "$line"
 echo "== target $target events per arm per round ($(( STREAMS * 1000 / INTERVAL )) events/s)"
+rounds_note "$ROUNDS" $ALL_ARMS
 
 i=1
 while [ "$i" -le "$ROUNDS" ]; do
   echo "round $i"
-  # Cyclic shift: over four rounds every arm runs once in every position.
-  case $(( (i - 1) % 4 )) in
-    0) order="starh2:19446 go-net/http:19447 kestrel:19449 hyper:19453" ;;
-    1) order="go-net/http:19447 kestrel:19449 hyper:19453 starh2:19446" ;;
-    2) order="kestrel:19449 hyper:19453 starh2:19446 go-net/http:19447" ;;
-    3) order="hyper:19453 starh2:19446 go-net/http:19447 kestrel:19449" ;;
-  esac
-  for arm in $order; do
-    name=${arm%%:*}; port=${arm##*:}
-    case $name in
-      starh2) pid=$S_PID ;;
-      go-net/http) pid=$G_PID ;;
-      kestrel) pid=$K_PID ;;
-      hyper) pid=$H_PID ;;
-    esac
+  for arm in $(arm_order "$i" $ALL_ARMS); do
+    pid=$(arm_pid "$arm")
+    port=$(arm_port "$arm")
     cpu_before=$(cpu_seconds "$pid")
     "$OUT/sse-client" -url "https://127.0.0.1:$port$SSE_PATH" -streams "$STREAMS" \
       -conns "$CONNS" \
-      -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$name" | sed 's/^/  /'
+      -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
     cpu_after=$(cpu_seconds "$pid")
     cpu_used=$(awk -v before="$cpu_before" -v after="$cpu_after" 'BEGIN { printf "%.2f", after - before }')
-    echo "  $name server CPU=${cpu_used}s (opening + warmup + measurement)"
+    echo "  $arm server CPU=${cpu_used}s (opening + warmup + measurement)"
   done
   i=$((i + 1))
 done
 
-starh2_retained=$(ps -o rss= -p $S_PID)
-go_retained=$(ps -o rss= -p $G_PID)
-kestrel_retained=$(ps -o rss= -p $K_PID)
-hyper_retained=$(ps -o rss= -p $H_PID)
-kill $S_RSS_PID $G_RSS_PID $K_RSS_PID $H_RSS_PID 2>/dev/null
-wait $S_RSS_PID $G_RSS_PID $K_RSS_PID $H_RSS_PID 2>/dev/null
-starh2_peak=$(awk 'BEGIN { m=0 } $1 > m { m=$1 } END { print m }' "$OUT/starh2-rss.txt")
-go_peak=$(awk 'BEGIN { m=0 } $1 > m { m=$1 } END { print m }' "$OUT/go-rss.txt")
-kestrel_peak=$(awk 'BEGIN { m=0 } $1 > m { m=$1 } END { print m }' "$OUT/kestrel-rss.txt")
-hyper_peak=$(awk 'BEGIN { m=0 } $1 > m { m=$1 } END { print m }' "$OUT/hyper-rss.txt")
+peak_line="  peak:    "
+retained_line="  retained:"
+for arm in $ALL_ARMS; do
+  retained=$(ps -o rss= -p "$(arm_pid "$arm")" | tr -d ' ')
+  retained_line="$retained_line $arm=${retained}KB"
+done
+kill $RSS_PIDS 2>/dev/null
+wait $RSS_PIDS 2>/dev/null
+RSS_PIDS=
+for arm in $ALL_ARMS; do
+  peak=$(awk 'BEGIN { m=0 } $1 > m { m=$1 } END { print m }' "$OUT/$(arm_key "$arm")-rss.txt")
+  peak_line="$peak_line $arm=${peak}KB"
+done
 echo "== RSS sampled during benchmark rounds"
-echo "  peak:     starh2=${starh2_peak}KB  go=${go_peak}KB  kestrel=${kestrel_peak}KB  hyper=${hyper_peak}KB"
-echo "  retained: starh2=${starh2_retained}KB  go=${go_retained}KB  kestrel=${kestrel_retained}KB  hyper=${hyper_retained}KB"
+echo "$peak_line"
+echo "$retained_line"
 
 # The many-streams-on-one-connection latency above mixes two effects, and the
 # split rows separate them. Measured on nachos 2026-10-23 (p50): a background
@@ -234,12 +231,12 @@ if [ "$SPLIT_ROUNDS" -gt 0 ] && [ "$STREAMS" -gt 1 ]; then
   }
   j=1
   while [ "$j" -le "$SPLIT_ROUNDS" ]; do
-    for arm in starh2:19446 go-net/http:19447 kestrel:19449 hyper:19453; do
-      name=${arm%%:*}; port=${arm##*:}
+    for arm in $ALL_ARMS; do
+      port=$(arm_port "$arm")
       if [ $((j % 2)) = 1 ]; then
-        split_quiet "$name" "$port"; split_loaded "$name" "$port"
+        split_quiet "$arm" "$port"; split_loaded "$arm" "$port"
       else
-        split_loaded "$name" "$port"; split_quiet "$name" "$port"
+        split_loaded "$arm" "$port"; split_quiet "$arm" "$port"
       fi
     done
     j=$((j + 1))

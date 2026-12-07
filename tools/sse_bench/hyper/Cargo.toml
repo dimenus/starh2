@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The Rust arm of tools/sse_bench. hyper is the HTTP/2 implementation under
-# axum, tonic, and reqwest; a router on top would add no HTTP/2 work, so the
-# arm is plain hyper. rustls uses the ring provider so that the build needs
+# The plain-hyper Rust arm of tools/sse_bench. hyper is the HTTP/2
+# implementation under axum, tonic, and reqwest; this arm measures it alone,
+# and tools/sse_bench/axum measures it under axum's router and Sse. rustls uses the ring provider so that the build needs
 # no cmake (aws-lc-rs does). Cargo.lock is committed: it is the pin.
 
 [[bin]]

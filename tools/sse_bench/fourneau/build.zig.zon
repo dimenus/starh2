@@ -1,0 +1,17 @@
+.{
+    .name = .sse_fourneau,
+    .version = "0.1.0",
+    .fingerprint = 0xaf0f0c4901fcb107,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Eldhus/fourneau master 566c098 ("Zig 0.17.1", 2026-11-23). It has
+        // no build.zig.zon of its own, so the hash is the legacy form. Move
+        // the pin with `zig fetch --save=fourneau git+https://...#<commit>`
+        // under Zig 0.17.1, and name the commit here.
+        .fourneau = .{
+            .url = "git+https://github.com/Eldhus/fourneau#566c098bb28ff2bd24a45dee594910dcd47cc6c3",
+            .hash = "N-V-__8AACErKwDGdEp2BV9XjgNld3Ev4b59pitFUn0YsyRQ",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Mixed SSE + oneshot on ONE TLS connection, starh2 against Go net/http,
-# Kestrel, and hyper (HTTP/2 TLS).
+# Kestrel, hyper, axum and fourneau (HTTP/2 TLS; fourneau on x86_64 Linux
+# only, see tools/sse_bench/arms.sh).
 #
 # A oneshot bench cannot value the connection split: complete handlers never
 # occupy a task, so ingest is never at risk of parking. This run keeps SSE
@@ -10,11 +11,10 @@
 #
 # http2.zig is not an arm. Its handler API is one-shot (`setBody`, no flush),
 # so it cannot occupy the socket the way this measurement needs. That absence
-# is printed rather than omitted. Kestrel and hyper are arms: they stream.
-# The event contract matches server.go (`data: <unix-nanos>`), not the
-# Datastar SDK.
+# is printed rather than omitted. Every arm here streams. The event contract
+# matches server.go (`data: <unix-nanos>`), not the Datastar SDK.
 #
-# Traps carried from run.sh: sleep to a deadline (server side), alternate
+# Traps carried from run.sh: sleep to a deadline (server side), rotate the
 # arm order, print every round, install the bench server to a known prefix.
 set -u
 
@@ -24,6 +24,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$REPO/tools/sse_bench/cpu.sh"
 . "$REPO/tools/sse_bench/hyper_build.sh"
 . "$REPO/tools/sse_bench/arm_width.sh"
+. "$REPO/tools/sse_bench/arms.sh"
 STREAMS=${STREAMS:-32}
 SECONDS_RUN=${SECONDS_RUN:-5}
 INTERVAL=${INTERVAL:-10}
@@ -36,6 +37,15 @@ ONESHOT_WORKERS=${ONESHOT_WORKERS:-8}
 CONNS=${CONNS:-1}
 STARH2_EXECUTORS=${STARH2_EXECUTORS:-2}
 OUT=${OUT:-/tmp/starh2-sse-mixed}
+
+PORT_starh2=19450
+PORT_go=19451
+PORT_kestrel=19452
+PORT_hyper=19454
+PORT_axum=19457
+PORT_fourneau=19458
+OPPONENTS=$(opponent_arms)
+ALL_ARMS="starh2 $OPPONENTS"
 
 command -v go >/dev/null 2>&1 || {
   echo "go is required for the go-net/http arm; it is not installed" >&2
@@ -67,14 +77,7 @@ STARH2_ZIO_SCHEDULING=${STARH2_ZIO_SCHEDULING:-work_stealing}
 cd "$REPO"
 ./zb build starh2-bench-server -Doptimize=fast -Dzio-scheduling="$STARH2_ZIO_SCHEDULING" --prefix "$OUT/starh2" || exit 1
 STARH2="$OUT/starh2/bin/starh2-bench-server"
-
-cd "$REPO/tools/sse_bench"
-go build -o "$OUT/sse-server" ./server.go || exit 1
-cd "$REPO"
-publish_kestrel || exit 1
-KESTREL="$OUT/kestrel/sse-kestrel"
-build_hyper || exit 1
-HYPER="$OUT/hyper/sse-hyper"
+build_opponents $OPPONENTS || exit 1
 
 TRACE_ARGS=
 if [ "${TRACE:-0}" != 0 ]; then
@@ -85,38 +88,33 @@ if [ "$STARH2_EXECUTORS" != auto ]; then
   EXECUTOR_ARGS="--executors $STARH2_EXECUTORS"
 fi
 bench_lock
-"$STARH2" --mode tls --port 19450 --sse-interval-ms "$INTERVAL" \
-  $EXECUTOR_ARGS $TRACE_ARGS ${STARH2_EXTRA_ARGS:-} > "$OUT/starh2.log" 2>&1 &
-S_PID=$!
-STARH2_WIDTH=$(starh2_width "$OUT/starh2.log") || { kill $S_PID; bench_unlock; exit 1; }
+"$STARH2" --mode tls --port "$PORT_starh2" --sse-interval-ms "$INTERVAL" \
+  $EXECUTOR_ARGS $TRACE_ARGS ${STARH2_EXTRA_ARGS:-} > "$(arm_log starh2)" 2>&1 &
+PID_starh2=$!
+STARH2_WIDTH=$(starh2_width "$(arm_log starh2)") || { kill $PID_starh2; bench_unlock; exit 1; }
 WIDTH=$(opponent_width "$STARH2_WIDTH")
 PIN=$(width_env "$WIDTH")
-$PIN "$OUT/sse-server" -port 19451 -sse-interval-ms "$INTERVAL" \
-  -cert testdata/cert.pem -key testdata/key.pem > "$OUT/go.log" 2>&1 &
-G_PID=$!
-$PIN "$KESTREL" -port 19452 -sse-interval-ms "$INTERVAL" \
-  -cert testdata/cert.pem -key testdata/key.pem > "$OUT/kestrel.log" 2>&1 &
-K_PID=$!
-$PIN "$HYPER" -port 19454 -sse-interval-ms "$INTERVAL" \
-  -cert testdata/cert.pem -key testdata/key.pem > "$OUT/hyper.log" 2>&1 &
-H_PID=$!
+for arm in $OPPONENTS; do
+  start_opponent "$arm" || { kill $PID_starh2; bench_unlock; exit 1; }
+done
 
 cleanup() {
-  kill $S_PID $G_PID $K_PID $H_PID 2>/dev/null
+  for arm in $ALL_ARMS; do kill "$(arm_pid "$arm")" 2>/dev/null; done
   wait 2>/dev/null
   bench_unlock
 }
 trap cleanup EXIT INT TERM
 
-check_widths "$WIDTH" "$OUT/go.log" "$OUT/kestrel.log" "$OUT/hyper.log" || exit 1
+check_widths "$WIDTH" $OPPONENTS || exit 1
 
-for port in 19450 19451 19452 19454; do
+for arm in $ALL_ARMS; do
+  port=$(arm_port "$arm")
   if ! "$OUT/sse-client" -url "https://127.0.0.1:$port/sse" -streams 1 -seconds 1 -warmup 0 -label probe >/dev/null 2>&1; then
-    echo "the server on port $port did not deliver an SSE event — refusing to report" >&2
+    echo "$arm on port $port did not deliver an SSE event — refusing to report" >&2
     exit 1
   fi
   if ! "$OUT/sse-client" -streams 0 -oneshot-url "https://127.0.0.1:$port/" -oneshot-workers 1 -seconds 1 -warmup 0 -label probe >/dev/null 2>&1; then
-    echo "the server on port $port did not answer GET / — refusing to report" >&2
+    echo "$arm on port $port did not answer GET / — refusing to report" >&2
     exit 1
   fi
 done
@@ -125,71 +123,53 @@ sse_target=$(( SECONDS_RUN * 1000 / INTERVAL * STREAMS ))
 echo "== mixed SSE + oneshot, one TLS connection per arm"
 echo "== $STREAMS SSE streams, ${SECONDS_RUN}s + ${WARMUP}s warmup, one event per ${INTERVAL}ms, $ONESHOT_WORKERS oneshot workers, $CONNS conns, $ROUNDS rounds"
 echo "== starh2 executors=$STARH2_EXECUTORS (=$STARH2_WIDTH)  opponents width=$WIDTH  SSE target $sse_target events/arm/round"
-echo "== arms: starh2 :19450  go-net/http :19451  kestrel :19452  hyper :19454"
+line="== arms:"
+for arm in $ALL_ARMS; do line="$line $arm :$(arm_port "$arm")"; done
+echo "$line"
 echo "== http2.zig is not an arm: one-shot handler API, no flush"
+rounds_note "$ROUNDS" $ALL_ARMS
 
 i=1
 while [ "$i" -le "$ROUNDS" ]; do
   echo "round $i"
-  # Cyclic shift: over four rounds every arm runs once in every position.
-  case $(( (i - 1) % 4 )) in
-    0) order="starh2:19450 go-net/http:19451 kestrel:19452 hyper:19454" ;;
-    1) order="go-net/http:19451 kestrel:19452 hyper:19454 starh2:19450" ;;
-    2) order="kestrel:19452 hyper:19454 starh2:19450 go-net/http:19451" ;;
-    3) order="hyper:19454 starh2:19450 go-net/http:19451 kestrel:19452" ;;
-  esac
-  for arm in $order; do
-    name=${arm%%:*}; port=${arm##*:}
-    case $name in
-      starh2) pid=$S_PID ;;
-      go-net/http) pid=$G_PID ;;
-      kestrel) pid=$K_PID ;;
-      hyper) pid=$H_PID ;;
-    esac
-    echo "  --- $name oneshot-only ---"
+  for arm in $(arm_order "$i" $ALL_ARMS); do
+    pid=$(arm_pid "$arm")
+    port=$(arm_port "$arm")
+    echo "  --- $arm oneshot-only ---"
     cpu_before=$(cpu_seconds "$pid")
     "$OUT/sse-client" -streams 0 -conns "$CONNS" \
       -oneshot-url "https://127.0.0.1:$port/" \
       -oneshot-workers "$ONESHOT_WORKERS" \
-      -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$name" | sed 's/^/  /'
+      -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
     if [ "$STREAMS" -gt 0 ]; then
-      echo "  --- $name mixed ---"
+      echo "  --- $arm mixed ---"
       "$OUT/sse-client" -url "https://127.0.0.1:$port/sse" -streams "$STREAMS" \
         -conns "$CONNS" \
         -oneshot-url "https://127.0.0.1:$port/" \
         -oneshot-workers "$ONESHOT_WORKERS" \
-        -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$name" | sed 's/^/  /'
+        -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
     fi
     cpu_after=$(cpu_seconds "$pid")
     cpu_used=$(awk -v before="$cpu_before" -v after="$cpu_after" 'BEGIN { printf "%.2f", after - before }')
-    echo "  $name server CPU=${cpu_used}s (oneshot-only + mixed, including warmup)"
+    echo "  $arm server CPU=${cpu_used}s (oneshot-only + mixed, including warmup)"
   done
   i=$((i + 1))
 done
 
 if [ "${STALL:-1}" != 0 ] && [ "$STREAMS" -ge 2 ]; then
   echo "stall: one SSE stream stops reading; p99 of the others + oneshot rps"
-  echo "  --- starh2 mixed + stall ---"
-  "$OUT/sse-client" -url "https://127.0.0.1:19450/sse" -streams "$STREAMS" -conns "$CONNS" -stall \
-    -oneshot-url "https://127.0.0.1:19450/" -oneshot-workers "$ONESHOT_WORKERS" \
-    -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label starh2 | sed 's/^/  /'
-  echo "  --- go-net/http mixed + stall ---"
-  "$OUT/sse-client" -url "https://127.0.0.1:19451/sse" -streams "$STREAMS" -conns "$CONNS" -stall \
-    -oneshot-url "https://127.0.0.1:19451/" -oneshot-workers "$ONESHOT_WORKERS" \
-    -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label go-net/http | sed 's/^/  /'
-  echo "  --- kestrel mixed + stall ---"
-  "$OUT/sse-client" -url "https://127.0.0.1:19452/sse" -streams "$STREAMS" -conns "$CONNS" -stall \
-    -oneshot-url "https://127.0.0.1:19452/" -oneshot-workers "$ONESHOT_WORKERS" \
-    -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label kestrel | sed 's/^/  /'
-  echo "  --- hyper mixed + stall ---"
-  "$OUT/sse-client" -url "https://127.0.0.1:19454/sse" -streams "$STREAMS" -conns "$CONNS" -stall \
-    -oneshot-url "https://127.0.0.1:19454/" -oneshot-workers "$ONESHOT_WORKERS" \
-    -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label hyper | sed 's/^/  /'
+  for arm in $ALL_ARMS; do
+    port=$(arm_port "$arm")
+    echo "  --- $arm mixed + stall ---"
+    "$OUT/sse-client" -url "https://127.0.0.1:$port/sse" -streams "$STREAMS" -conns "$CONNS" -stall \
+      -oneshot-url "https://127.0.0.1:$port/" -oneshot-workers "$ONESHOT_WORKERS" \
+      -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
+  done
 fi
 
 if [ "${TRACE:-0}" != 0 ]; then
   echo "== /trace inbound leftover (after oneshot-only + mixed + stall)"
-  curl -sk --http2 "https://127.0.0.1:19450/trace" > "$OUT/trace.json"
+  curl -sk --http2 "https://127.0.0.1:$PORT_starh2/trace" > "$OUT/trace.json"
   python3 - "$OUT/trace.json" <<'PY'
 import json, sys
 b = json.load(open(sys.argv[1]))
