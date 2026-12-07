@@ -1742,6 +1742,14 @@ pub fn build(b: *std.Build) void {
     std_io_gate_run.addDirectoryArg(.{ .relative = .{ .base = .global_cache } });
     std_io_gate_run.addArg("--skip");
     std_io_gate_run.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+    // The fourneau bench arm is an opponent server, not starh2 code: it is
+    // written in fourneau's own grain, which IS std.Io (its io_uring Evented,
+    // a Threaded io to load the certificate, futexes and a fiber for the
+    // broadcast ticker), built by its own Zig 0.17.1 and never linked into
+    // starh2. Scanning it would ban the opponent's runtime, the way the Go,
+    // C# and Rust arms are not scanned at all.
+    std_io_gate_run.addArg("--skip");
+    std_io_gate_run.addDirectoryArg(b.path("tools/sse_bench/fourneau"));
     std_io_gate_run.addArg(".");
     std_io_gate_run.setCwd(b.path("."));
     std_io_gate_run.has_side_effects = true;

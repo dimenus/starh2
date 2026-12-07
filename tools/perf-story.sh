@@ -296,9 +296,9 @@ sse_row() {
     emit_row "$name" "$arm" "EXCLUDED" "route not in this tree" "$log" "$sum"
     return 0
   fi
-  cmd="cd $root && SSE_PATH=$path STREAMS=200 SECONDS_RUN=10 INTERVAL=10 ROUNDS=4 WARMUP=1 STARH2_EXECUTORS=2 OUT=$OUT/$dir tools/sse_bench/run.sh"
+  cmd="cd $root && SSE_PATH=$path STREAMS=200 SECONDS_RUN=10 INTERVAL=10 WARMUP=1 STARH2_EXECUTORS=2 OUT=$OUT/$dir tools/sse_bench/run.sh"
   if skip_or_run "$name" "$arm" "$sum" "$cmd" "$log"; then
-    if run_logged "$log" env SSE_PATH="$path" STREAMS=200 SECONDS_RUN=10 INTERVAL=10 ROUNDS=4 WARMUP=1 STARH2_EXECUTORS=2 OUT="$OUT/$dir" "$root/tools/sse_bench/run.sh"; then
+    if run_logged "$log" env SSE_PATH="$path" STREAMS=200 SECONDS_RUN=10 INTERVAL=10 WARMUP=1 STARH2_EXECUTORS=2 OUT="$OUT/$dir" "$root/tools/sse_bench/run.sh"; then
       emit_row "$name" "$arm" "ok" "see log" "$log" "$sum"
     else
       emit_row "$name" "$arm" "FAIL" "run.sh exit non-zero" "$log" "$sum"

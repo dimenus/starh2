@@ -1,0 +1,29 @@
+[package]
+name = "sse-axum"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The axum arm of tools/sse_bench: the server as an axum user writes it, a
+# Router with `axum::response::sse::Sse` over a Stream, served over TLS by
+# axum-server (the crate axum's own TLS example uses). rustls uses the ring
+# provider so that the build needs no cmake (aws-lc-rs does), as in the hyper
+# arm; axum-server's `tls-rustls-no-provider` feature leaves the provider to
+# us. Cargo.lock is committed: it is the pin.
+
+[[bin]]
+name = "sse-axum"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+futures-util = { version = "0.3", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-stream = { version = "0.1", features = ["sync", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

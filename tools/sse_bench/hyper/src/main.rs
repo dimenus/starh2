@@ -12,10 +12,11 @@
 // the client subtracts the stamped nanos, and a patchElements payload would
 // be a different measurement.
 //
-// Why hyper and not axum or actix-web: axum is a router on hyper and adds no
-// HTTP/2 work; actix-web has its own HTTP/2 front on the same `h2` crate. The
-// h2 frame engine under test is the one that every mainstream Rust server
-// uses. Runtime is tokio multi-thread with its default worker count (one per
+// Why plain hyper: it isolates the h2 frame engine that every mainstream Rust
+// server uses (axum and tonic run on it; actix-web has its own front on the
+// same `h2` crate). The axum arm (tools/sse_bench/axum) is the same engine
+// under the router and `Sse` an axum user writes, so the gap between the two
+// is the cost of that idiom, not of HTTP/2. Runtime is tokio multi-thread with its default worker count (one per
 // logical CPU); TOKIO_WORKER_THREADS=N pins it, the same lever as GOMAXPROCS.
 use std::future::Future;
 use std::net::SocketAddr;

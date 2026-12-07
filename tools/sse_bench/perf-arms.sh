@@ -19,7 +19,11 @@
 # is the same for every arm. SSE_PATH=/sse-broadcast (default /sse) feeds
 # every stream from one ticker instead of one timer per stream.
 #
-# ARMS="starh2 hyper" (default) picks the servers. OPPONENT_WIDTH applies
+# ARMS="starh2 hyper" (default) picks the servers, from starh2 and any of
+# tools/sse_bench/arms.sh's opponents (go-net/http kestrel hyper axum
+# fourneau). fourneau's TLS records are encrypted in the kernel (kTLS), so
+# its kernel samples hold crypto that the other arms show in user space;
+# read its user/sys split with that in mind. OPPONENT_WIDTH applies
 # as in run.sh/mixed.sh: the opponent is pinned to starh2's executor
 # count. Output under $OUT: <arm>.perf.data, <arm>.report.txt (symbols),
 # <arm>.dso.txt (user vs kernel vs libc split), and a summary on stdout.
@@ -29,6 +33,8 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$REPO/tools/bench_lock.sh"
 . "$REPO/tools/sse_bench/hyper_build.sh"
 . "$REPO/tools/sse_bench/arm_width.sh"
+. "$REPO/tools/sse_bench/kestrel_publish.sh"
+. "$REPO/tools/sse_bench/arms.sh"
 SHAPE=${SHAPE:-oneshot}
 case $SHAPE in
   oneshot) CONNS=${CONNS:-50} ;;
@@ -77,8 +83,17 @@ STARH2_ZIO_SCHEDULING=${STARH2_ZIO_SCHEDULING:-work_stealing}
 cd "$REPO"
 ./zb build starh2-bench-server -Doptimize=fast -Dzio-scheduling="$STARH2_ZIO_SCHEDULING" --prefix "$OUT/starh2" || exit 1
 STARH2="$OUT/starh2/bin/starh2-bench-server"
-build_hyper || exit 1
-HYPER="$OUT/hyper/sse-hyper"
+PORT_starh2=19460
+PORT_hyper=19461
+PORT_axum=19462
+PORT_fourneau=19463
+PORT_go=19464
+PORT_kestrel=19465
+OPPONENTS=
+for arm in $ARMS; do
+  [ "$arm" = starh2 ] || OPPONENTS="$OPPONENTS $arm"
+done
+build_opponents $OPPONENTS || exit 1
 
 # starh2 starts first in every case so its width is known for the pin.
 EXECUTOR_ARGS=
@@ -167,7 +182,7 @@ cleanup() { kill $PIDS 2>/dev/null; wait 2>/dev/null; bench_unlock; }
 trap cleanup EXIT INT TERM
 
 # STARH2_EXTRA_ARGS passes any further bench-server flags (A/B knobs).
-"$STARH2" --mode tls --port 19460 --sse-interval-ms "$INTERVAL" $EXECUTOR_ARGS ${STARH2_EXTRA_ARGS:-} > "$OUT/starh2.log" 2>&1 &
+"$STARH2" --mode tls --port "$PORT_starh2" --sse-interval-ms "$INTERVAL" $EXECUTOR_ARGS ${STARH2_EXTRA_ARGS:-} > "$OUT/starh2.log" 2>&1 &
 S_PID=$!; PIDS="$S_PID"
 STARH2_WIDTH=$(starh2_width "$OUT/starh2.log") || exit 1
 WIDTH=$(opponent_width "$STARH2_WIDTH")
@@ -181,18 +196,16 @@ echo "== starh2 ready: $(grep -m1 ready "$OUT/starh2.log")"
 
 for arm in $ARMS; do
   echo "--- $arm ---"
-  case $arm in
-    starh2) measure starh2 "$S_PID" 19460 || exit 1 ;;
-    hyper)
-      $PIN "$HYPER" -port 19461 -sse-interval-ms "$INTERVAL" -cert testdata/cert.pem -key testdata/key.pem > "$OUT/hyper.log" 2>&1 &
-      H_PID=$!; PIDS="$PIDS $H_PID"
-      check_widths_one=$(json_int "$(wait_ready "$OUT/hyper.log")" width)
-      if [ "$WIDTH" != default ] && [ "$check_widths_one" != "$WIDTH" ]; then
-        echo "hyper width=$check_widths_one did not pin to $WIDTH — refusing to report" >&2; exit 1
-      fi
-      measure hyper "$H_PID" 19461 || exit 1 ;;
-    *) echo "unknown arm $arm" >&2; exit 1 ;;
-  esac
+  if [ "$arm" = starh2 ]; then
+    measure starh2 "$S_PID" "$PORT_starh2" || exit 1
+    continue
+  fi
+  # One opponent at a time, started just before it is measured. Output
+  # files are named by arm_key: go-net/http has a slash in its name.
+  start_opponent "$arm" || exit 1
+  pid=$(arm_pid "$arm"); PIDS="$PIDS $pid"
+  check_widths "$WIDTH" "$arm" || exit 1
+  measure "$(arm_key "$arm")" "$pid" "$(arm_port "$arm")" || exit 1
 done
 cleanup
 trap - EXIT INT TERM
