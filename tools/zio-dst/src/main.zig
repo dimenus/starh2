@@ -172,6 +172,8 @@ const Race = struct {
 fn raceDriver(r: *Race) !void {
     const c = r.cq.waitTimeout(.{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
         error.Timeout, error.Closed, error.Canceled => return,
+        // Nothing in this race calls `interrupt`.
+        error.Interrupted => @panic("CompletionQueue: an interrupt nobody made"),
     };
     _ = c;
 }
@@ -502,6 +504,8 @@ fn raceDriverLong(r: *Race) !void {
     const c = r.cq.waitTimeout(.{ .duration = .fromMilliseconds(100) }) catch |err| switch (err) {
         error.Timeout => return error.UnexpectedTimeout,
         error.Closed, error.Canceled => return err,
+        // Nothing in this race calls `interrupt`.
+        error.Interrupted => @panic("CompletionQueue: an interrupt nobody made"),
     };
     _ = c;
 }
@@ -691,6 +695,8 @@ fn ioRecvDriver(r: *IoRace) !void {
     try r.cq.submit(&r.recv.c);
     const c = r.cq.waitTimeout(.{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
         error.Timeout, error.Closed, error.Canceled => return,
+        // Nothing in this race calls `interrupt`.
+        error.Interrupted => @panic("CompletionQueue: an interrupt nobody made"),
     };
     _ = c;
 }

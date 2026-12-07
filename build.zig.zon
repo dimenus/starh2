@@ -4,11 +4,9 @@
     .fingerprint = 0x813a04b419058cf5,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        // dimenus/zio 3417a77 (carmack/t-3939-preempt, 2026-11-08): 16783b0
-        // (carmack/t-3896-rebase, the fork's 11 commits rebased onto
-        // lalinsky/zio main c5716c4) plus the simulator's seeded preemption
-        // after a non-blocking channel operation (t-3939). They carry four
-        // parts upstream does not:
+        // dimenus/zio db9b600 (carmack/rebase-8ce8b07, 2026-12-07): the
+        // fork's commits rebased onto lalinsky/zio main 8ce8b07. They carry
+        // four parts upstream does not:
         // - the io_uring send -EAGAIN bridge (wait for writability, then
         //   resend). Upstream will not merge it (PR #863). It stays until the
         //   kernel fix for -EAGAIN on an io_uring send ships on the machines
@@ -16,15 +14,14 @@
         // - the DST simulator (with `sim.Preempt`, which `dst-conn` turns on)
         //   and the select/CompletionQueue invariant checks, which panic in
         //   every build.
-        // - two ThreadSanitizer race fixes (a Debug copy of a tagged union
-        //   read across threads: Waiter's mode and the Linux backend's
-        //   engine; the work-stealing ring's slots).
+        // - a ThreadSanitizer race fix (a Debug copy of a tagged union read
+        //   across threads: Waiter's mode and the Linux backend's engine).
         // - each executor's published activity (generation, parked bit,
         //   running task's label) and `setTaskLabel`, which the executor
         //   watchdog reads (t-3760).
         .zio = .{
-            .url = "git+https://github.com/dimenus/zio#3417a77ea40cde7b151ee0a85fd7bb88571ca126",
-            .hash = "zio-0.19.0-xHbVVGyqMACd6AE_rGzEsZP6xU4cRESorDIvmpDdE9Rc",
+            .url = "git+https://github.com/dimenus/zio#db9b600ce57d823802adcad4cf1fd0395499f321",
+            .hash = "zio-0.20.1-xHbVVGpEMgDrYpYKXWuc-9lpIcH5AcXgLLTu2Qt6Ziav",
         },
         // Lazy: only `starh2_datastar` and the examples use the SDK, so a
         // consumer of the core HTTP/2 module never fetches or compiles it.
