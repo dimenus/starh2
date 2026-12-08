@@ -19,6 +19,7 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
@@ -30,7 +31,7 @@ const om = conn_mod.outbound_memory;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
 
 const dummy: u8 = 0;
@@ -47,10 +48,6 @@ const packed_body: [packed_body_len]u8 = @splat('p');
 
 fn packedBody(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
     try resp.send(200, &.{}, &packed_body);
-}
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
 }
 
 const wide_value_len = 7000;
@@ -167,16 +164,9 @@ const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = sseOnce } } },
     .{ .method = .GET, .path = "/big", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = big } } },
     .{ .method = .GET, .path = "/kb4", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = packedBody } } },
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     .{ .method = .GET, .path = "/wide", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = wideHeaders } } },
 };
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
 
 fn serverFor(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, limits: starh2.Limits, cert: *[]u8, key: *[]u8) !starh2.Server {
     const io = rt.io();
@@ -247,7 +237,7 @@ fn floodRun(f: *Flood) !void {
     while (!f.read_now.load(.acquire)) {
         if (nowNs() >= deadline) return error.Deadline;
         std.Thread.yield() catch {};
-        sleepMs(1);
+        support.sleepMs(1);
     }
 
     var open: usize = streams;
@@ -264,10 +254,6 @@ fn floodRun(f: *Flood) !void {
             open -= 1;
         }
     }
-}
-
-fn sleepMs(ms: u32) void {
-    starh2.test_sleep.threadSleepMs(ms);
 }
 
 fn runBackpressure(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void {
@@ -359,7 +345,7 @@ fn runBackpressure(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpor
 
 fn runBackpressureCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runBackpressure, .{ rt, gpa, transport });
     try h.join();
@@ -506,7 +492,7 @@ fn runContinuation(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpor
 
 fn runContinuationCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runContinuation, .{ rt, gpa, transport });
     try h.join();
@@ -685,7 +671,7 @@ fn runBound(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !voi
 
 fn runBoundCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runBound, .{ rt, gpa, transport });
     try h.join();
@@ -867,7 +853,7 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "bare flush barriers against a non-reading peer wait outside the lock: a deadline and a graceful shutdown still complete" {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runBarrierQueue, .{ rt, gpa });
     h.join() catch |err| {
@@ -964,7 +950,7 @@ fn runSmallestPools(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpo
 
 fn runSmallestPoolsCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runSmallestPools, .{ rt, gpa, transport });
     h.join() catch |err| {
@@ -1092,7 +1078,7 @@ fn runMany(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void
 
 fn runManyCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runMany, .{ rt, gpa, transport });
     try h.join();
@@ -1150,7 +1136,7 @@ fn packRun(p: *Pack) !void {
         const first: u31 = @intCast(1 + 2 * wave * pack_streams);
         for (0..pack_streams) |i| try h2c.appendHeaders(p.gpa, &req, first + @as(u31, @intCast(2 * i)), "/kb4", true);
         try w.send(req.items);
-        sleepMs(400);
+        support.sleepMs(400);
 
         var headers_at: [pack_streams]?usize = @splat(null);
         var data_at: [pack_streams]?usize = @splat(null);
@@ -1248,7 +1234,7 @@ fn runPack(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void
 
 fn runPackCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runPack, .{ rt, gpa, transport });
     try h.join();

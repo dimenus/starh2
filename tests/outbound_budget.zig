@@ -33,6 +33,7 @@ const serve_deadline = @import("serve_deadline.zig");
 const route_share = @import("route_share.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
@@ -42,7 +43,7 @@ const om = conn_mod.outbound_memory;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
 
 const dummy: u8 = 0;
@@ -116,13 +117,6 @@ const routes = [_]starh2.Route{
 };
 
 const wave_paths = [max_streams][]const u8{ "/s0", "/s1", "/s2", "/s3", "/s4" };
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
 
 fn serverFor(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, limits: starh2.Limits, cert: *[]u8, key: *[]u8) !starh2.Server {
     const io = rt.io();
@@ -456,7 +450,7 @@ fn runScenario(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, s
 
 fn runScenarioCase(transport: Transport, spec: Spec) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runScenario, .{ rt, gpa, transport, spec });
     try h.join();
@@ -585,7 +579,7 @@ fn runExit(rt: *zio.Runtime, gpa: std.mem.Allocator, exit: Exit) !void {
 
 fn runExitCase(exit: Exit) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runExit, .{ rt, gpa, exit });
     try h.join();
@@ -685,7 +679,7 @@ fn runServerCap(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) 
 
 fn runServerCapCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runServerCap, .{ rt, gpa, transport });
     try h.join();
@@ -778,7 +772,7 @@ fn runInline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "inline gate: with the budget full a complete handler waits on the actor's queue and runs when room returns, with no reset (h2c)" {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runInline, .{ rt, gpa });
     try h.join();
@@ -866,7 +860,7 @@ fn runTlsTransition(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "accounting transition (tls): a write is counted once while its chunk is in the stash, then in the driver's batch, and zero after the ack" {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runTlsTransition, .{ rt, gpa });
     try h.join();
@@ -962,7 +956,7 @@ fn runEmpties(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !v
 
 fn runEmptiesCase(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runEmpties, .{ rt, gpa, transport });
     try h.join();

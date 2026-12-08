@@ -15,20 +15,12 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const conn_mod = starh2.edge.connection;
 const pinned = conn_mod.zio_scheduling == .pinned;
 const executors = 4;
 const max_gap_ms = 50;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) off += try stream.write(bytes[off..], .none);
-}
 
 var started: std.atomic.Value(u32) = .init(0);
 const dummy: u8 = 0;
@@ -44,10 +36,10 @@ fn hangSse(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anye
 }
 
 fn ticker(stop: *std.atomic.Value(bool), worst_ns: *std.atomic.Value(u64)) void {
-    var last = nowNs();
+    var last = support.nowNs();
     while (!stop.load(.acquire)) {
         zio.sleep(.fromMilliseconds(10)) catch {};
-        const now = nowNs();
+        const now = support.nowNs();
         const gap = now - last;
         if (gap > worst_ns.load(.monotonic)) worst_ns.store(gap, .monotonic);
         last = now;
@@ -77,10 +69,10 @@ fn runDrain(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var wire = try h2c.buildClientPrefaceAndSettings(gpa);
     defer wire.deinit(gpa);
     try h2c.appendHeaders(gpa, &wire, 1, "/sse", true);
-    try writeAll(client, wire.items);
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
+    try support.writeAll(client, wire.items);
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (started.load(.acquire) == 0) {
-        if (nowNs() >= deadline) return error.HandlerNeverStarted;
+        if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 
@@ -91,10 +83,10 @@ fn runDrain(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         w.* = .init(0);
         t.* = try rt.spawnInto(.{ .executor = @intCast(i) }, ticker, .{ &stop, w });
     }
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     server.requestShutdown();
     serve_deadline.join(&server, &serve_handle);
-    const drain_ms = (nowNs() - t0) / std.time.ns_per_ms;
+    const drain_ms = (support.nowNs() - t0) / std.time.ns_per_ms;
     stop.store(true, .release);
     var max_ms: u64 = 0;
     for (&tickers, &worst) |*t, *w| {

@@ -30,10 +30,11 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const watchdog = starh2.edge.watchdog;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 
@@ -184,72 +185,59 @@ const Client = struct {
     }
 };
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var limits = starh2.Limits.defaults;
-        limits.executor_stall_report_ns = limit_ms * ms;
-        limits.graceful_drain_timeout_ns = 300 * ms;
-        const a = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        self.server = try starh2.Server.init(gpa, rt.io(), .{
-            .endpoints = &.{ .{ .h2c_prior_knowledge = .{ .address = a } }, .{ .h1c = .{ .address = a } } },
-            .routes = &routes,
-            .tls = null,
-            .limits = limits,
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
+    var limits = starh2.Limits.defaults;
+    limits.executor_stall_report_ns = limit_ms * ms;
+    limits.graceful_drain_timeout_ns = 300 * ms;
+    const a = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    try rig.start(rt, gpa, .{
+        .endpoints = &.{ .{ .h2c_prior_knowledge = .{ .address = a } }, .{ .h1c = .{ .address = a } } },
+        .routes = &routes,
+        .limits = limits,
+        .tls = false,
+        .release = &release,
+    });
+}
 
-    fn stop(self: *Rig) void {
-        release.store(true, .release);
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-    }
+fn protoPort(rig: *Rig, proto: Proto) u16 {
+    return rig.port(switch (proto) {
+        .h2c => 0,
+        .h1c => 1,
+    });
+}
 
-    fn port(self: *Rig, proto: Proto) u16 {
-        return self.server.localAddress(switch (proto) {
-            .h2c => 0,
-            .h1c => 1,
-        }).getPort();
-    }
+/// One request; waits for it with zio sleeps (the executor must stay
+/// free between handlers), then joins the client thread.
+fn request(rig: *Rig, proto: Proto, path: []const u8, release_on_report: bool) !void {
+    resetFlags();
+    var c: Client = .{ .gpa = rig.gpa, .proto = proto, .port = protoPort(rig, proto), .path = path, .release_on_report = release_on_report, .reports_before = reports() };
+    const t = try std.Thread.spawn(.{}, Client.main, .{&c});
+    defer starh2.test_sleep.joinThread(t);
+    try waitClient(&c);
+}
 
-    /// One request; waits for it with zio sleeps (the executor must stay
-    /// free between handlers), then joins the client thread.
-    fn request(self: *Rig, proto: Proto, path: []const u8, release_on_report: bool) !void {
-        resetFlags();
-        var c: Client = .{ .gpa = self.gpa, .proto = proto, .port = self.port(proto), .path = path, .release_on_report = release_on_report, .reports_before = reports() };
-        const t = try std.Thread.spawn(.{}, Client.main, .{&c});
-        defer starh2.test_sleep.joinThread(t);
-        try waitClient(&c);
-    }
-
-    /// `/nap-spin`, and `/quick` on another connection once it naps.
-    fn napThenQuick(self: *Rig) !void {
-        resetFlags();
-        var a: Client = .{ .gpa = self.gpa, .proto = .h2c, .port = self.port(.h2c), .path = "/nap-spin", .release_on_report = true, .reports_before = reports() };
-        const ta = try std.Thread.spawn(.{}, Client.main, .{&a});
-        defer starh2.test_sleep.joinThread(ta);
-        const until = nowNs() + report_deadline_ms * ms;
-        while (!napping.load(.acquire)) {
-            if (nowNs() >= until) {
-                release.store(true, .release);
-                return error.NeverNapped;
-            }
-            zio.sleep(.fromMilliseconds(1)) catch {};
+/// `/nap-spin`, and `/quick` on another connection once it naps.
+fn napThenQuick(rig: *Rig) !void {
+    resetFlags();
+    var a: Client = .{ .gpa = rig.gpa, .proto = .h2c, .port = protoPort(rig, .h2c), .path = "/nap-spin", .release_on_report = true, .reports_before = reports() };
+    const ta = try std.Thread.spawn(.{}, Client.main, .{&a});
+    defer starh2.test_sleep.joinThread(ta);
+    const until = nowNs() + report_deadline_ms * ms;
+    while (!napping.load(.acquire)) {
+        if (nowNs() >= until) {
+            release.store(true, .release);
+            return error.NeverNapped;
         }
-        var b: Client = .{ .gpa = self.gpa, .proto = .h2c, .port = self.port(.h2c), .path = "/quick" };
-        const tb = try std.Thread.spawn(.{}, Client.main, .{&b});
-        defer starh2.test_sleep.joinThread(tb);
-        try waitClient(&b);
-        try waitClient(&a);
+        zio.sleep(.fromMilliseconds(1)) catch {};
     }
-};
+    var b: Client = .{ .gpa = rig.gpa, .proto = .h2c, .port = protoPort(rig, .h2c), .path = "/quick" };
+    const tb = try std.Thread.spawn(.{}, Client.main, .{&b});
+    defer starh2.test_sleep.joinThread(tb);
+    try waitClient(&b);
+    try waitClient(&a);
+}
 
 fn waitClient(c: *Client) !void {
     const deadline = nowNs() + (report_deadline_ms + 15_000) * ms;
@@ -282,7 +270,7 @@ fn expectLabel(comptime what: []const u8, want: usize) !void {
 
 fn runAll(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa);
+    try startRig(&rig, rt, gpa);
     defer rig.stop();
     const tag = rig.server.watch_tag;
 
@@ -294,23 +282,23 @@ fn runAll(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // Busy but yielding: scheduler progress all along.
     for ([_]Proto{ .h2c, .h1c }) |proto| {
         before = reports();
-        try rig.request(proto, "/yield", false);
+        try request(&rig, proto, "/yield", false);
         try expectReports("a handler that yields (/yield)", before, 0);
     }
 
     // Spinning until the report: one report per stall, naming the route.
     for ([_]Proto{ .h2c, .h1c }) |proto| {
         before = reports();
-        try rig.request(proto, "/spin", true);
+        try request(&rig, proto, "/spin", true);
         try expectReports("a task handler that spins (/spin)", before, 1);
         try expectLabel("a task handler that spins (/spin)", watchdog.label(tag, spin_route));
     }
     before = reports();
-    try rig.request(.h1c, "/spin-complete", true);
+    try request(&rig, .h1c, "/spin-complete", true);
     try expectReports("a complete handler that spins inline on the actor (/spin-complete)", before, 1);
     try expectLabel("a complete handler that spins inline on the actor (/spin-complete)", watchdog.label(tag, spin_complete_route));
     before = reports();
-    try rig.napThenQuick();
+    try napThenQuick(&rig);
     try expectReports("a handler that naps while /quick runs, then spins (/nap-spin)", before, 1);
     try expectLabel("a handler that naps while /quick runs, then spins (/nap-spin)", watchdog.label(tag, nap_spin_route));
 
@@ -334,10 +322,10 @@ test "executor watchdog: a spinning handler is reported once with its route; a y
 fn runTwo(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const refused_before = watchdog.test_second_refused.load(.acquire);
     var first: Rig = undefined;
-    try first.start(rt, gpa);
+    try startRig(&first, rt, gpa);
     defer first.stop();
     var second: Rig = undefined;
-    try second.start(rt, gpa);
+    try startRig(&second, rt, gpa);
     defer second.stop();
     try std.testing.expect(first.server.watch_tag != second.server.watch_tag);
     // The first server's watchdog watches the runtime; the second started none.
@@ -346,7 +334,7 @@ fn runTwo(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // A stall in the second server's handler: one report (no duplicate), as
     // the second server's route 0, never as the first server's route 0.
     const before = reports();
-    try second.request(.h2c, "/spin", true);
+    try request(&second, .h2c, "/spin", true);
     // Past the report, a little longer: a second watchdog would report too.
     zio.sleep(.fromMilliseconds(quiet_ms)) catch {};
     try expectReports("a stall in the second server's handler", before, 1);

@@ -46,6 +46,7 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
@@ -56,7 +57,7 @@ const tls_edge = starh2.edge.tls_edge;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
 
 const dummy: u8 = 0;
@@ -385,11 +386,6 @@ fn refusedAndAlive(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Respon
     while (!fail_gate.load(.acquire) and nowNs() < cap) zio.sleep(.fromMilliseconds(2)) catch {};
 }
 
-/// The request that puts a chunk in front of the hold.
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/flusher", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = flusher } } },
     .{ .method = .GET, .path = "/spinner", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = spinner } } },
@@ -399,15 +395,8 @@ const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/idle-flush", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = idleBareFlush } } },
     .{ .method = .GET, .path = "/idle-abort", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = idleAbort } } },
     .{ .method = .GET, .path = "/refused", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = refusedAndAlive } } },
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
 };
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
 
 fn serverFor(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, cert: *[]u8, key: *[]u8) !starh2.Server {
     return serverForLimits(rt, gpa, transport, starh2.Limits.defaults, cert, key);
@@ -811,7 +800,7 @@ fn runSpinCase(rt: *zio.Runtime, gpa: std.mem.Allocator, n: usize, keepers: usiz
 
 fn runSpinCaseTop(n: usize, keepers: usize) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runSpinCase, .{ rt, gpa, n, keepers });
     try h.join();
@@ -912,7 +901,7 @@ fn runIdleOp(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, pat
 
 fn runIdleOpTop(transport: Transport, path: []const u8, want: Want) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runIdleOp, .{ rt, gpa, transport, path, want });
     try h.join();
@@ -1046,7 +1035,7 @@ fn runFailedAndAlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transp
 
 fn runFailedAndAliveTop(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runFailedAndAlive, .{ rt, gpa, transport });
     try h.join();
@@ -1065,7 +1054,7 @@ test "failure regression CONTROL, h2c (does not guard the class): a refused CONT
 
 fn runCaseTop(transport: Transport, hold: Hold, n: usize) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runCase, .{ rt, gpa, transport, hold, n });
     try h.join();

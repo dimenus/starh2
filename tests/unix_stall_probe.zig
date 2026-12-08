@@ -23,11 +23,12 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 
 const dummy: u8 = 0;
 const settle_ns = 500 * std.time.ns_per_ms;
@@ -295,20 +296,13 @@ fn runProbe(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, vari
     try std.testing.expect(c.eof);
 }
 
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
-
 fn runTop(transport: Transport, variant: Variant) !void {
     return runSocketTop(transport, variant, .unix);
 }
 
 fn runSocketTop(transport: Transport, variant: Variant, socket: Socket) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runProbe, .{ rt, gpa, transport, variant, socket });
     try h.join();

@@ -17,50 +17,36 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const tls = @import("tls");
+const support = @import("support.zig");
 
 const conn_mod = starh2.edge.connection;
 const dummy: u8 = 0;
 const handshake_timeout_ns: u64 = 300 * std.time.ns_per_ms;
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        off += try stream.write(bytes[off..], .none);
-    }
-}
-
 /// Reads until the server closes. Returns how long that took. A read that
 /// outlives several timeouts means the server never closed.
 fn waitServerClose(stream: zio.net.Stream) !u64 {
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = stream.read(&buf, .{ .duration = .fromSeconds(3) }) catch |err| switch (err) {
             error.Timeout => return error.ServerNeverClosed,
-            error.ConnectionResetByPeer => return nowNs() -% t0,
+            error.ConnectionResetByPeer => return support.nowNs() -% t0,
             else => return err,
         };
-        if (n == 0) return nowNs() -% t0;
+        if (n == 0) return support.nowNs() -% t0;
     }
 }
 
 fn waitReleased(server: *starh2.Server) !void {
-    const deadline = nowNs() +% 2 * std.time.ns_per_s;
+    const deadline = support.nowNs() +% 2 * std.time.ns_per_s;
     while (true) {
         const conns = server.active_connections.load(.acquire);
         const handshakes = server.accounting.active_handshakes.load(.acquire);
         const slots = conn_mod.test_observed_slots_in_use.load(.acquire);
         const live = conn_mod.test_observed_live_handlers.load(.acquire);
         if (conns == 0 and handshakes == 0 and slots == 0 and live == 0) return;
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("handshake timeout left state: connections={d} handshakes={d} slots={d} live={d}\n", .{ conns, handshakes, slots, live });
             return error.NotReleased;
         }
@@ -75,7 +61,7 @@ fn runHandshakeTimeout(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const key_pem = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
     defer gpa.free(key_pem);
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     };
     var limits = starh2.Limits.defaults;
     limits.preface_timeout_ns = handshake_timeout_ns;
@@ -108,7 +94,7 @@ fn runHandshakeTimeout(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const timeouts_before = timeouts.load(.acquire);
         var stream = try peer.connect(.{});
         defer stream.close();
-        try writeAll(stream, sent);
+        try support.writeAll(stream, sent);
         const elapsed = try waitServerClose(stream);
         try waitReleased(&server);
         std.debug.print("handshake timeout: sent={d} closed_after_ms={d} timeouts={d}\n", .{
@@ -177,7 +163,7 @@ fn runFragmentedHello(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const key_pem = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
     defer gpa.free(key_pem);
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     };
     var limits = starh2.Limits.defaults;
     limits.preface_timeout_ns = frag_timeout_ns;
@@ -209,7 +195,7 @@ fn runFragmentedHello(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     {
         var stream = try peer.connect(.{});
         defer stream.close();
-        try writeAll(stream, whole);
+        try support.writeAll(stream, whole);
         var buf: [4096]u8 = undefined;
         const n = try stream.read(&buf, .{ .duration = .fromSeconds(1) });
         try std.testing.expect(n > 5);
@@ -222,7 +208,7 @@ fn runFragmentedHello(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // socket long before the handshake timeout, and every slot comes back.
     var stream = try peer.connect(.{});
     defer stream.close();
-    try writeAll(stream, split);
+    try support.writeAll(stream, split);
     const elapsed = try waitServerClose(stream);
     try waitReleased(&server);
     std.debug.print("fragmented ClientHello: records={d} closed_after_ms={d}\n", .{
@@ -288,7 +274,7 @@ fn runHandshakeAlerts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const key_pem = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
     defer gpa.free(key_pem);
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     };
     var limits = starh2.Limits.defaults;
     limits.preface_timeout_ns = frag_timeout_ns;
@@ -360,7 +346,7 @@ fn runHandshakeAlerts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const alerts_before = tls_edge.test_handshake_alerts.load(.acquire);
         var stream = try peer.connect(.{});
         defer stream.close();
-        try writeAll(stream, case.hello);
+        try support.writeAll(stream, case.hello);
         const got = readAlertRecord(stream) catch |err| {
             std.debug.print("handshake alert case {s}: {s}\n", .{ case.name, @errorName(err) });
             return err;
@@ -389,7 +375,7 @@ fn runHandshakeAlerts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const alerts_before = tls_edge.test_handshake_alerts.load(.acquire);
         var stream = try peer.connect(.{});
         defer stream.close();
-        try writeAll(stream, ok_hello);
+        try support.writeAll(stream, ok_hello);
         var buf: [4096]u8 = undefined;
         const n = try stream.read(&buf, .{ .duration = .fromSeconds(1) });
         try std.testing.expect(n > 5);

@@ -23,6 +23,7 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const accounts = starh2.edge.accounts;
 const proxy = starh2.edge.proxy_protocol;
@@ -34,10 +35,6 @@ const Peer = starh2.Peer;
 const ms = std.time.ns_per_ms;
 const kib = 1024;
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
 
 // ---------------------------------------------------------------------------
 // Handlers.
@@ -85,7 +82,7 @@ var srv_flush_err: [trace_max]std.atomic.Value(u16) = @splat(.init(0));
 var srv_ended_ns: [trace_max]std.atomic.Value(u64) = @splat(.init(0));
 
 fn resetTrace() void {
-    trace_t0 = nowNs();
+    trace_t0 = support.nowNs();
     trace_next = 0;
     client_trace = @splat(.{});
     for (0..trace_max) |i| {
@@ -169,9 +166,9 @@ fn perRequest() PerRequest {
 /// stops this executor's loop, and a handler whose write waits on that loop
 /// does not get past `start` until the sleep ends (t-3878).
 fn awaitHolding(admitted: usize) !void {
-    const deadline = nowNs() + 2 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 2 * std.time.ns_per_s;
     while (holding.load(.acquire) < admitted) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("routes: {d} handlers past resp.start, but the clients saw {d} admitted\n", .{ holding.load(.acquire), admitted });
             printTimeline("awaiting handlers");
             return error.HandlersNotHolding;
@@ -213,10 +210,10 @@ fn holdShielded(comptime on_grow: ?fn (*const starh2.Request) void, req: *const 
 /// was admitted from a 503), then never returns until `release`.
 fn stuck(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Response) anyerror!void {
     const id = reqId(req);
-    if (id) |i| srv_entered_ns[i].store(nowNs(), .release);
+    if (id) |i| srv_entered_ns[i].store(support.nowNs(), .release);
     _ = started.fetchAdd(1, .acq_rel);
     defer _ = ended.fetchAdd(1, .acq_rel);
-    defer if (id) |i| srv_ended_ns[i].store(nowNs(), .release);
+    defer if (id) |i| srv_ended_ns[i].store(support.nowNs(), .release);
     var body = resp.start(200, &.{}) catch |err| {
         if (id) |i| srv_start_err[i].store(@intFromError(err), .release);
         return err;
@@ -284,107 +281,25 @@ const Tr = enum { h2c, tls, h1c };
 
 const trusted_loopback = [_]proxy.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, routes: []const starh2.Route, limits: starh2.Limits) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tr == .tls) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        errdefer {
-            if (self.cert.len != 0) gpa.free(self.cert);
-            if (self.key.len != 0) gpa.free(self.key);
-        }
-        const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        const t: starh2.EndpointConfig.Tcp = .{ .address = a4, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } };
-        const ep: starh2.EndpointConfig = switch (tr) {
-            .h2c => .{ .h2c_prior_knowledge = t },
-            .tls => .{ .tls = t },
-            .h1c => .{ .h1c = t },
-        };
-        self.server = try starh2.Server.init(gpa, io, .{
-            .endpoints = &.{ep},
-            .routes = routes,
-            .tls = tls_cfg,
-            .limits = limits,
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
-
-    fn port(self: *Rig) u16 {
-        return self.server.localAddress(0).getPort();
-    }
-
-    fn stop(self: *Rig) void {
-        release.store(true, .release);
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-
-    /// What route `route` holds of `res`.
-    fn routeCount(self: *Rig, route: u32, res: Res) usize {
-        const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
-        return rec.count(res);
-    }
-
-    fn routeRefusals(self: *Rig, route: u32, res: Res) u64 {
-        const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
-        return rec.refusals[@backingInt(res)].load(.acquire);
-    }
-
-    fn routeShare(self: *Rig, route: u32, res: Res) usize {
-        const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
-        return rec.shares[@backingInt(res)];
-    }
-
-    fn clientRefusals(self: *Rig, res: accounts.Resource) u64 {
-        return self.server.clients.shareRefusals(res);
-    }
-
-    fn routeUnderflows(self: *Rig) u64 {
-        return self.server.accounting.routes.underflows.load(.acquire);
-    }
-};
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, routes: []const starh2.Route, limits: starh2.Limits) !void {
+    const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    const t: starh2.EndpointConfig.Tcp = .{ .address = a4, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } };
+    const ep: starh2.EndpointConfig = switch (tr) {
+        .h2c => .{ .h2c_prior_knowledge = t },
+        .tls => .{ .tls = t },
+        .h1c => .{ .h1c = t },
+    };
+    try rig.start(rt, gpa, .{ .endpoints = &.{ep}, .routes = routes, .limits = limits, .tls = tr == .tls, .release = &release });
+}
 
 const Res = accounts.RouteResource;
 
-fn testLimits() starh2.Limits {
-    var l = starh2.Limits.defaults;
-    l.graceful_drain_timeout_ns = 300 * ms;
-    return l;
-}
-
-fn runIn(comptime f: anytype) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(4) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa });
-    try h.join();
-}
-
-/// Run `f(args)` on a blocking thread (the clients block) and wait for it.
-fn blocking(comptime f: anytype, args: anytype) !void {
-    var h = try zio.spawnBlocking(f, args);
-    return h.join();
-}
-
 fn waitFor(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, timeout_ns: u64) !void {
-    const deadline = nowNs() + timeout_ns;
+    const deadline = support.nowNs() + timeout_ns;
     while (!done(ctx)) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("routes: timed out waiting for {s}\n", .{what});
             return error.StateNotReached;
         }
@@ -395,8 +310,8 @@ fn waitFor(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf(c
 /// `waitFor` that only waits: the row prints its counters and its checks
 /// fail after, so an attack that never engaged is still shown.
 fn settle(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, timeout_ns: u64) void {
-    const deadline = nowNs() + timeout_ns;
-    while (!done(ctx) and nowNs() < deadline) zio.sleep(.fromMilliseconds(2)) catch {};
+    const deadline = support.nowNs() + timeout_ns;
+    while (!done(ctx) and support.nowNs() < deadline) zio.sleep(.fromMilliseconds(2)) catch {};
 }
 
 fn expectExactly(comptime what: []const u8, got: anytype, want: anytype) !void {
@@ -486,7 +401,7 @@ const H2 = struct {
 
     /// Read until every stream of `sids` has a status, or for `for_ms`.
     fn pollFor(self: *H2, sids: []const u31, for_ms: u64) !void {
-        const deadline = nowNs() + for_ms * ms;
+        const deadline = support.nowNs() + for_ms * ms;
         while (!self.closed) {
             var all = true;
             for (sids) |s| {
@@ -542,18 +457,8 @@ fn rawProxied(port: u16, src: Peer) !std.c.fd_t {
     if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.Connect;
     var buf: [proxy.fixed_bytes + 64]u8 = undefined;
     const n = proxy.encode(&buf, .{ .peer = src });
-    if (!rawSend(fd, buf[0..n])) return error.Send;
+    if (!support.rawSend(fd, buf[0..n])) return error.Send;
     return fd;
-}
-
-fn rawSend(fd: std.c.fd_t, bytes: []const u8) bool {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = std.c.send(fd, bytes[off..].ptr, bytes.len - off, 0);
-        if (n <= 0) return false;
-        off += @intCast(n);
-    }
-    return true;
 }
 
 /// What the client read on `fd` within `for_ms`: a status line, or the
@@ -563,9 +468,9 @@ const RawAnswer = struct { saw: ClientSaw, status: u16 = 0, errno: i32 = 0, byte
 fn rawAnswer(fd: std.c.fd_t, for_ms: u64) RawAnswer {
     var got: [64]u8 = undefined;
     var len: usize = 0;
-    const deadline = nowNs() + for_ms * ms;
+    const deadline = support.nowNs() + for_ms * ms;
     while (len < 12) {
-        const left = deadline -| nowNs();
+        const left = deadline -| support.nowNs();
         if (left == 0) return .{ .saw = .timeout, .bytes = len };
         var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
         const r = std.c.poll(&pfd, 1, @intCast(@max(1, left / ms)));
@@ -583,9 +488,9 @@ fn rawAnswer(fd: std.c.fd_t, for_ms: u64) RawAnswer {
 fn rawStatus(fd: std.c.fd_t, for_ms: u64) ?u16 {
     var got: [64]u8 = undefined;
     var len: usize = 0;
-    const deadline = nowNs() + for_ms * ms;
+    const deadline = support.nowNs() + for_ms * ms;
     while (len < 12) {
-        const left = deadline -| nowNs();
+        const left = deadline -| support.nowNs();
         if (left == 0) return null;
         var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
         const r = std.c.poll(&pfd, 1, @intCast(@max(1, left / ms)));
@@ -686,7 +591,7 @@ fn attemptsInner(conns: *Conns, tr: Tr, port: u16, src: Peer, path: []const u8, 
                     client_trace[i].saw = if (st != null) .status else .none;
                     client_trace[i].status = st orelse 0;
                     client_trace[i].rst = h.rst[H2.slot(s)];
-                    client_trace[i].at_ns = nowNs();
+                    client_trace[i].at_ns = support.nowNs();
                     client_trace[i].route_then = if (trace_rig) |r| r.routeCount(0, .task_handlers) else 0;
                 }
                 out.note(h.status[H2.slot(s)], h.rst[H2.slot(s)]);
@@ -705,14 +610,14 @@ fn attemptsInner(conns: *Conns, tr: Tr, port: u16, src: Peer, path: []const u8, 
                     try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: localhost\r\nx-id: {d}\r\n\r\n", .{ path, i })
                 else
                     try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
-                _ = rawSend(fd, req);
+                _ = support.rawSend(fd, req);
                 const a = rawAnswer(fd, 2000);
                 if (id) |i| {
                     client_trace[i].saw = a.saw;
                     client_trace[i].status = a.status;
                     client_trace[i].errno = a.errno;
                     client_trace[i].bytes = a.bytes;
-                    client_trace[i].at_ns = nowNs();
+                    client_trace[i].at_ns = support.nowNs();
                     client_trace[i].route_then = if (trace_rig) |r| r.routeCount(0, .task_handlers) else 0;
                 }
                 out.note(if (a.saw == .status) a.status else null, null);
@@ -729,7 +634,7 @@ fn traceBegin(src: Peer, path: []const u8) ?usize {
     trace_next += 1;
     client_trace[i].src = src;
     client_trace[i].stuck = std.mem.eql(u8, path, "/stuck");
-    client_trace[i].sent_ns = nowNs();
+    client_trace[i].sent_ns = support.nowNs();
     return i;
 }
 
@@ -766,7 +671,7 @@ fn orphansAre(n: usize) type {
 /// held: no task handler (orphans included), and no route charge.
 fn letGo(rig: *Rig, conns: []const *Conns) !void {
     release.store(true, .release);
-    for (conns) |c| try blocking(Conns.closeAll, .{c});
+    for (conns) |c| try support.blocking(Conns.closeAll, .{c});
     try waitFor("every handler to return", &rig.server, struct {
         fn f(srv: *starh2.Server) bool {
             return srv.accounting.task_handlers.load(.acquire) == 0 and srv.accounting.orphaned_handlers.load(.acquire) == 0;
@@ -823,10 +728,10 @@ const broken_routes = [_]starh2.Route{
 /// second route is served after every source, and after the attack.
 fn brokenRoute(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetHandlers();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_task_handlers = 64;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, &broken_routes, limits);
+    try startRig(&rig, rt, gpa, tr, &broken_routes, limits);
     defer rig.stop();
     trace_rig = &rig;
     defer trace_rig = null;
@@ -838,18 +743,18 @@ fn brokenRoute(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var tally: Tally = .{};
     var defended: usize = 0;
     for (1..9) |i| {
-        try blocking(attempts, .{ &a, tr, rig.port(), source(@intCast(i)), "/stuck", no_headers, 5, &tally, null });
+        try support.blocking(attempts, .{ &a, tr, rig.port(0), source(@intCast(i)), "/stuck", no_headers, 5, &tally, null });
         try awaitHolding(tally.admitted);
-        try blocking(Conns.closeAll, .{&a});
+        try support.blocking(Conns.closeAll, .{&a});
         var ok_now = false;
-        try blocking(servedInto, .{ gpa, tr, rig.port(), &ok_now });
+        try support.blocking(servedInto, .{ gpa, tr, rig.port(0), &ok_now });
         if (ok_now) defended += 1;
     }
     settle(&rig.server, orphansAre(32).f, 5 * std.time.ns_per_s);
     var after: usize = 0;
     for (0..3) |_| {
         var ok_now = false;
-        try blocking(servedInto, .{ gpa, tr, rig.port(), &ok_now });
+        try support.blocking(servedInto, .{ gpa, tr, rig.port(0), &ok_now });
         if (ok_now) after += 1;
     }
     const held = rig.routeCount(0, .task_handlers);
@@ -898,13 +803,13 @@ fn brokenH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route broken route (h2c): orphans from many sources are refused 503 at the route's share; a second route is served throughout" {
-    try runIn(brokenH2c);
+    try support.runIn(4, brokenH2c, .{});
 }
 test "route broken route (TLS): orphans from many sources are refused 503 at the route's share; a second route is served throughout" {
-    try runIn(brokenTls);
+    try support.runIn(4, brokenTls, .{});
 }
 test "route broken route (HTTP/1.1): orphans from many sources are refused 503 at the route's share; a second route is served throughout" {
-    try runIn(brokenH1c);
+    try support.runIn(4, brokenH1c, .{});
 }
 
 /// IPv6 source `i` (1..8): its own /64, two /64s per /48
@@ -930,10 +835,10 @@ fn clientCount(rig: *Rig, key: accounts.Key) usize {
 /// most 10 of its 16).
 fn brokenRoute6(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetHandlers();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_task_handlers = 64;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, &broken_routes, limits);
+    try startRig(&rig, rt, gpa, tr, &broken_routes, limits);
     defer rig.stop();
     trace_rig = &rig;
     defer trace_rig = null;
@@ -945,10 +850,10 @@ fn brokenRoute6(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var per: [8]Tally = @splat(.{});
     var admitted_so_far: usize = 0;
     for (&per, 1..) |*t, i| {
-        try blocking(attempts, .{ &a, tr, rig.port(), Peer{ .ip6 = source6(i) }, "/stuck", no_headers, 5, t, null });
+        try support.blocking(attempts, .{ &a, tr, rig.port(0), Peer{ .ip6 = source6(i) }, "/stuck", no_headers, 5, t, null });
         admitted_so_far += t.admitted;
         try awaitHolding(admitted_so_far);
-        try blocking(Conns.closeAll, .{&a});
+        try support.blocking(Conns.closeAll, .{&a});
     }
     settle(&rig.server, orphansAre(32).f, 5 * std.time.ns_per_s);
     var admitted: usize = 0;
@@ -996,13 +901,13 @@ fn broken6H1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route broken route, IPv6 sources (h2c): a route refusal undoes the /64 and its /48 aggregate" {
-    try runIn(broken6H2c);
+    try support.runIn(4, broken6H2c, .{});
 }
 test "route broken route, IPv6 sources (TLS): a route refusal undoes the /64 and its /48 aggregate" {
-    try runIn(broken6Tls);
+    try support.runIn(4, broken6Tls, .{});
 }
 test "route broken route, IPv6 sources (HTTP/1.1): a route refusal undoes the /64 and its /48 aggregate" {
-    try runIn(broken6H1c);
+    try support.runIn(4, broken6H1c, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,10 +931,10 @@ const hot_routes = [_]starh2.Route{
 /// `/other`, inside its share, is still admitted.
 fn hotAtIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetHandlers();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_task_handlers = 64;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, &hot_routes, limits);
+    try startRig(&rig, rt, gpa, tr, &hot_routes, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     defer {
@@ -1037,15 +942,15 @@ fn hotAtIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
         a.closeAll();
     }
     var idle: Tally = .{};
-    for (1..4) |i| try blocking(attempts, .{ &a, tr, rig.port(), source(@intCast(i)), "/hot", no_headers, 4, &idle, null });
+    for (1..4) |i| try support.blocking(attempts, .{ &a, tr, rig.port(0), source(@intCast(i)), "/hot", no_headers, 4, &idle, null });
     const idle_held = rig.routeCount(0, .task_handlers);
     const idle_server = rig.server.accounting.task_handlers.load(.acquire);
     var other: Tally = .{};
-    try blocking(attempts, .{ &a, tr, rig.port(), source(10), "/other", no_headers, 4, &other, null });
+    try support.blocking(attempts, .{ &a, tr, rig.port(0), source(10), "/other", no_headers, 4, &other, null });
     var hot_busy: Tally = .{};
-    try blocking(attempts, .{ &a, tr, rig.port(), source(11), "/hot", no_headers, 1, &hot_busy, null });
+    try support.blocking(attempts, .{ &a, tr, rig.port(0), source(11), "/hot", no_headers, 1, &hot_busy, null });
     var other_busy: Tally = .{};
-    try blocking(attempts, .{ &a, tr, rig.port(), source(12), "/other", no_headers, 1, &other_busy, null });
+    try support.blocking(attempts, .{ &a, tr, rig.port(0), source(12), "/other", no_headers, 1, &other_busy, null });
     std.debug.print("routes hot route at idle ({s}): /hot (share {d}) admitted {d} of 12 with the server at {d} (mark 16), route refusals {d}; then /other admitted {d} of 4; at the mark /hot admitted {d}, answered 503 {d}; /other admitted {d} of 1; route refusals {d}\n", .{
         @tagName(tr),
         rig.routeShare(0, .task_handlers),
@@ -1081,13 +986,13 @@ fn hotH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route hot route at idle (h2c): a route past its share is not refused while the server is below the mark" {
-    try runIn(hotH2c);
+    try support.runIn(4, hotH2c, .{});
 }
 test "route hot route at idle (TLS): a route past its share is not refused while the server is below the mark" {
-    try runIn(hotTls);
+    try support.runIn(4, hotTls, .{});
 }
 test "route hot route at idle (HTTP/1.1): a route past its share is not refused while the server is below the mark" {
-    try runIn(hotH1c);
+    try support.runIn(4, hotH1c, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,7 +1012,7 @@ const post_route = 1;
 const holder_bytes = 192 * kib;
 
 fn bytesLimits() starh2.Limits {
-    var l = testLimits();
+    var l = support.shortDrainLimits();
     // The mark 512 KiB, a client's share 256 KiB (one holder, and its one
     // growth block, exactly); three task routes, each a share of 2 MiB / 3,
     // rounded up. Nested, so a connection and a request hold at most a share.
@@ -1145,7 +1050,7 @@ fn bytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     routes[hold_route].share = .{ .request_bytes = share };
     routes[post_route].share = .{ .request_bytes = 64 * kib };
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, &routes, bytesLimits());
+    try startRig(&rig, rt, gpa, tr, &routes, bytesLimits());
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     defer {
@@ -1154,7 +1059,7 @@ fn bytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     }
     // 1. Growth after dispatch.
     var tally: Tally = .{};
-    for (1..9) |i| try blocking(attempts, .{ &a, tr, rig.port(), source(@intCast(i)), "/hold", no_headers, 1, &tally, null });
+    for (1..9) |i| try support.blocking(attempts, .{ &a, tr, rig.port(0), source(@intCast(i)), "/hold", no_headers, 1, &tally, null });
     // A refused request gives its lease back when the actor frees it, a
     // moment after its 503.
     settle(&rig, struct {
@@ -1167,15 +1072,15 @@ fn bytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // 2. At dispatch: a body that needs a second block.
     var post: Tally = .{};
     const entered_before = entered.load(.acquire);
-    try blocking(postOnce, .{ &a, tr, rig.port(), source(20), &post });
+    try support.blocking(postOnce, .{ &a, tr, rig.port(0), source(20), &post });
     const refused_dispatch = rig.routeRefusals(post_route, .request_bytes);
     // A refusal at dispatch: the handler never ran (on HTTP/1.1 a refusal
     // of its own growth would also be a 503, after the handler started).
     const post_started = entered.load(.acquire) - entered_before;
     var ok_during = false;
-    try blocking(servedInto, .{ gpa, tr, rig.port(), &ok_during });
+    try support.blocking(servedInto, .{ gpa, tr, rig.port(0), &ok_during });
     // 3. The orphans' growth.
-    try blocking(Conns.closeAll, .{&a});
+    try support.blocking(Conns.closeAll, .{&a});
     settle(&rig.server, orphansAre(4).f, 5 * std.time.ns_per_s);
     const orphans = rig.server.accounting.orphaned_handlers.load(.acquire);
     grow.store(true, .release);
@@ -1186,7 +1091,7 @@ fn bytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     }.f, 5 * std.time.ns_per_s);
     const after_orphans = rig.routeCount(hold_route, .request_bytes);
     var ok_after = false;
-    try blocking(servedInto, .{ gpa, tr, rig.port(), &ok_after });
+    try support.blocking(servedInto, .{ gpa, tr, rig.port(0), &ok_after });
     std.debug.print("routes request bytes ({s}): share {d} KiB; 8 sources: {d} held, {d} answered 503, {d} other; route holds {d} KiB, refusals {d}; a {d}-byte POST: admitted {d}, 503 {d}, route refusals {d}, handlers started {d}; {d} orphans grow: {d} took a block, {d} refused; route holds {d} KiB, refusals {d} in all; client share refusals {d}; the second route served {} and {}\n", .{
         @tagName(tr),
         rig.routeShare(hold_route, .request_bytes) / kib,
@@ -1260,8 +1165,8 @@ fn postInner(conns: *Conns, tr: Tr, port: u16, src: Peer, out: *Tally) !void {
             conns.addRaw(fd);
             var head_buf: [128]u8 = undefined;
             const head = try std.fmt.bufPrint(&head_buf, "POST /hold HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{body.len});
-            _ = rawSend(fd, head);
-            _ = rawSend(fd, &body);
+            _ = support.rawSend(fd, head);
+            _ = support.rawSend(fd, &body);
             out.note(rawStatus(fd, 2000), null);
         },
     }
@@ -1278,13 +1183,13 @@ fn bytesH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route request bytes (h2c): growth, dispatch and orphan growth past the route's share are refused" {
-    try runIn(bytesH2c);
+    try support.runIn(4, bytesH2c, .{});
 }
 test "route request bytes (TLS): growth, dispatch and orphan growth past the route's share are refused" {
-    try runIn(bytesTls);
+    try support.runIn(4, bytesTls, .{});
 }
 test "route request bytes (HTTP/1.1): growth, dispatch and orphan growth past the route's share are refused" {
-    try runIn(bytesH1c);
+    try support.runIn(4, bytesH1c, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,11 +1206,11 @@ const brotli_routes = [_]starh2.Route{
 /// orphans: 8 are compressed, 4 fall back to identity, all answered 200.
 fn compressionRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetHandlers();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.response_compression = true;
     limits.compression_contexts_per_server = 16;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, &brotli_routes, limits);
+    try startRig(&rig, rt, gpa, tr, &brotli_routes, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     defer {
@@ -1316,14 +1221,14 @@ fn compressionRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var tally: Tally = .{};
     var compressed: usize = 0;
     for (1..7) |i| {
-        try blocking(attempts, .{ &a, tr, rig.port(), source(@intCast(i)), "/br", accept_br[0..], 2, &tally, &compressed });
-        try blocking(Conns.closeAll, .{&a});
+        try support.blocking(attempts, .{ &a, tr, rig.port(0), source(@intCast(i)), "/br", accept_br[0..], 2, &tally, &compressed });
+        try support.blocking(Conns.closeAll, .{&a});
     }
     settle(&rig.server, orphansAre(12).f, 5 * std.time.ns_per_s);
     const held = rig.routeCount(0, .compression);
     const pool_live = rig.server.compression_pool.?.liveCount();
     var ok_now = false;
-    try blocking(servedInto, .{ gpa, tr, rig.port(), &ok_now });
+    try support.blocking(servedInto, .{ gpa, tr, rig.port(0), &ok_now });
     std.debug.print("routes compression ({s}): 12 requests from 6 sources: {d} answered 200, {d} compressed, {d} identity; route holds {d} contexts (share {d}), the pool {d}; route refusals {d}, client share refusals {d}; the second route served {}\n", .{
         @tagName(tr),
         tally.admitted,
@@ -1356,10 +1261,10 @@ fn compressionTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route compression contexts (h2c): identity encoding past the route's share under pressure" {
-    try runIn(compressionH2c);
+    try support.runIn(4, compressionH2c, .{});
 }
 test "route compression contexts (TLS): identity encoding past the route's share under pressure" {
-    try runIn(compressionTls);
+    try support.runIn(4, compressionTls, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,5 +1324,5 @@ fn bootShares(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "route boot: the default share with 1, 2 and 8 task routes, an override, and no override on a complete route" {
-    try runIn(bootShares);
+    try support.runIn(4, bootShares, .{});
 }

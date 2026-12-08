@@ -13,22 +13,12 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const conn_mod = starh2.edge.connection;
 const pinned = conn_mod.zio_scheduling == .pinned;
 
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        off += try stream.write(bytes[off..], .none);
-    }
-}
 
 const Balancer = starh2.Balancer;
 
@@ -101,14 +91,14 @@ fn openH2cSse(gpa: std.mem.Allocator, port: u16) !zio.net.Stream {
     var wire = try h2c.buildClientPrefaceAndSettings(gpa);
     defer wire.deinit(gpa);
     try h2c.appendHeaders(gpa, &wire, 1, "/sse", true);
-    try writeAll(stream, wire.items);
+    try support.writeAll(stream, wire.items);
     return stream;
 }
 
 fn waitStreams(server: *starh2.Server, want: usize, timeout_ms: u64) !void {
-    const deadline = nowNs() +% timeout_ms * std.time.ns_per_ms;
+    const deadline = support.nowNs() +% timeout_ms * std.time.ns_per_ms;
     while (server.accounting.active_streams.load(.acquire) < want) {
-        if (nowNs() >= deadline) return error.SseStreamsNotOpen;
+        if (support.nowNs() >= deadline) return error.SseStreamsNotOpen;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 }
@@ -162,17 +152,17 @@ fn runShutdownWaits(rt: *zio.Runtime, gpa: std.mem.Allocator, balance: bool, tar
     const hold_ms = 2500;
     var releaser = try rt.spawn(releaseAfter, .{ &st.release, hold_ms });
     defer releaser.join();
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     server.requestShutdown();
     serve_deadline.join(&server, &serve_handle);
-    const took_ms = (nowNs() - t0) / std.time.ns_per_ms;
+    const took_ms = (support.nowNs() - t0) / std.time.ns_per_ms;
     const live_at_return = server.active_connections.load(.acquire);
     std.debug.print("shutdown: balance={} connection on executor {s}: serve returned after {d} ms with {d} live connection(s)\n", .{ balance, if (!balance) "auto" else &[_]u8{'0' + target}, took_ms, live_at_return });
 
     // A detached connection still uses `server`; let it finish before
     // deinit runs, so the failure below is the assertion, not a crash.
-    const deadline = nowNs() +% 10 * std.time.ns_per_s;
-    while (server.active_connections.load(.acquire) != 0 and nowNs() < deadline) {
+    const deadline = support.nowNs() +% 10 * std.time.ns_per_s;
+    while (server.active_connections.load(.acquire) != 0 and support.nowNs() < deadline) {
         zio.sleep(.fromMilliseconds(10)) catch {};
     }
     return live_at_return;
@@ -277,8 +267,8 @@ fn runNarrowRuntime(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     c1_open = false;
     c2.close();
     c2_open = false;
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
-    while (server.accounting.active_streams.load(.acquire) != 0 and nowNs() < deadline) {
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
+    while (server.accounting.active_streams.load(.acquire) != 0 and support.nowNs() < deadline) {
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     server.requestShutdown();
@@ -380,10 +370,10 @@ fn runH1Counted(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client = try peer.connect(.{});
     var client_open = true;
     defer if (client_open) client.close();
-    try writeAll(client, "GET /sse HTTP/1.1\r\nHost: t\r\n\r\n");
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
+    try support.writeAll(client, "GET /sse HTTP/1.1\r\nHost: t\r\n\r\n");
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (spot.started.load(.acquire) == 0) {
-        if (nowNs() >= deadline) return error.HandlerNeverStarted;
+        if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     const counted = sum(bal.handlers);
@@ -397,8 +387,8 @@ fn runH1Counted(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // The balanced connection is detached from serve (see the shutdown test);
     // without this wait, deinit's active_connections assert fires. That
     // crash was observed before this wait was added.
-    const drained = nowNs() +% 5 * std.time.ns_per_s;
-    while (server.active_connections.load(.acquire) != 0 and nowNs() < drained) {
+    const drained = support.nowNs() +% 5 * std.time.ns_per_s;
+    while (server.active_connections.load(.acquire) != 0 and support.nowNs() < drained) {
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     try std.testing.expectEqual(@as(u32, 1), conns);
@@ -447,8 +437,8 @@ fn serveB(rt: *zio.Runtime, gpa: std.mem.Allocator, b: *ServerB) !void {
     try waitStreams(&server, 1, 5000);
     client.close();
     client_open = false;
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
-    while (server.accounting.active_streams.load(.acquire) != 0 and nowNs() < deadline) {
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
+    while (server.accounting.active_streams.load(.acquire) != 0 and support.nowNs() < deadline) {
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     server.requestShutdown();
@@ -502,8 +492,8 @@ fn runTwoRuntimes(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
     client.close();
     client_open = false;
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
-    while (server.accounting.active_streams.load(.acquire) != 0 and nowNs() < deadline) {
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
+    while (server.accounting.active_streams.load(.acquire) != 0 and support.nowNs() < deadline) {
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     server.requestShutdown();

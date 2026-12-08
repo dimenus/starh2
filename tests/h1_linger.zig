@@ -14,10 +14,11 @@ const zio = @import("zio");
 const starh2 = @import("starh2");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 
@@ -47,66 +48,15 @@ const routes = [_]starh2.Route{
     .{ .method = .POST, .path = "/up", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = upload } } },
 };
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tr == .tls) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        errdefer {
-            if (self.cert.len != 0) gpa.free(self.cert);
-            if (self.key.len != 0) gpa.free(self.key);
-        }
-        const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        const ep: starh2.EndpointConfig = switch (tr) {
-            .h2c => .{ .h1c = .{ .address = a4 } },
-            .tls => .{ .tls = .{ .address = a4 } },
-        };
-        var limits = starh2.Limits.defaults;
-        limits.graceful_drain_timeout_ns = 300 * ms;
-        self.server = try starh2.Server.init(gpa, io, .{ .endpoints = &.{ep}, .routes = &routes, .tls = tls_cfg, .limits = limits });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
-
-    fn port(self: *Rig) u16 {
-        return self.server.localAddress(0).getPort();
-    }
-
-    fn connections(self: *Rig) usize {
-        return self.server.active_connections.load(.acquire);
-    }
-
-    fn stop(self: *Rig) void {
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-};
-
-fn runIn(comptime f: anytype, tr: Transport) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(2) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa, tr });
-    try h.join();
-}
-
-fn blocking(comptime f: anytype, args: anytype) !void {
-    var h = try zio.spawnBlocking(f, args);
-    return h.join();
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
+    const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    const ep: starh2.EndpointConfig = switch (tr) {
+        .h2c => .{ .h1c = .{ .address = a4 } },
+        .tls => .{ .tls = .{ .address = a4 } },
+    };
+    try rig.start(rt, gpa, .{ .endpoints = &.{ep}, .routes = &routes, .limits = support.shortDrainLimits(), .tls = tr == .tls, .release = null });
 }
 
 const h1 = starh2.edge.h1;
@@ -149,11 +99,6 @@ fn expectWithin(comptime what: []const u8, got_ms: u64, lo: u64, hi: u64) !void 
     if (got_ms >= lo and got_ms <= hi) return;
     std.debug.print("h1 linger: {s} took {d} ms, want {d} to {d}\n", .{ what, got_ms, lo, hi });
     return error.WrongTime;
-}
-
-/// OS-thread sleep, for the client threads only (never on a zio task).
-fn osSleepMs(n: u64) void {
-    starh2.test_sleep.threadSleepMs(n);
 }
 
 // ---------------------------------------------------------------------------
@@ -309,11 +254,11 @@ fn bulkInner(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *Bulk) !void {
 
 fn rstCase(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr);
+    try startRig(&rig, rt, gpa, tr);
     defer rig.stop();
     const l0 = Lingers.now();
     var r: Bulk = .{};
-    try blocking(bulkClient, .{ gpa, tr, rig.port(), &r });
+    try support.blocking(bulkClient, .{ gpa, tr, rig.port(0), &r });
     const d = nowNs() + 5 * std.time.ns_per_s;
     while (rig.connections() != 0 and nowNs() < d) zio.sleep(.fromMilliseconds(2)) catch {};
     const l = Lingers.now().since(l0);
@@ -340,10 +285,10 @@ fn rstCase(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a refused request's unread body: the server drains it, the client reads the whole 413 and then EOF, no RST (h1c)" {
-    try runIn(rstCase, .h2c);
+    try support.runIn(2, rstCase, .{.h2c});
 }
 test "a refused request's unread body: the server drains it, the client reads the whole 413 and then EOF, no RST (TLS)" {
-    try runIn(rstCase, .tls);
+    try support.runIn(2, rstCase, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +323,7 @@ fn boundClient(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: After, r: 
 }
 
 fn boundInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: After, r: *Bound) !void {
-    const w = try open(gpa, tr, rig.port());
+    const w = try open(gpa, tr, rig.port(0));
     defer w.close();
     switch (how) {
         .no_unread => _ = sendOnce(w, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
@@ -410,17 +355,17 @@ fn boundInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: After, r: *
             _ = sendOnce(w, "b");
             next_byte += 100 * ms;
         }
-        osSleepMs(1);
+        support.sleepMs(1);
     }
 }
 
 fn boundCase(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, how: After) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr);
+    try startRig(&rig, rt, gpa, tr);
     defer rig.stop();
     const l0 = Lingers.now();
     var r: Bound = .{};
-    try blocking(boundClient, .{ gpa, tr, &rig, how, &r });
+    try support.blocking(boundClient, .{ gpa, tr, &rig, how, &r });
     const l = Lingers.now().since(l0);
     std.debug.print("h1 linger {s} ({s}): status {d}; slot held 200 ms in: {d}; closed {} {d} ms after the response; lingered {d}; err {?}\n", .{
         @tagName(how), @tagName(tr), r.read.status, r.held_at_200ms, r.closed, r.closed_ms, l.started, r.err,
@@ -474,28 +419,28 @@ fn noUnread(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a client that trickles a byte every 100 ms after its 413 is closed at the 2 s total bound (h1c)" {
-    try runIn(trickle, .h2c);
+    try support.runIn(2, trickle, .{.h2c});
 }
 test "a client that trickles a byte every 100 ms after its 413 is closed at the 2 s total bound (TLS)" {
-    try runIn(trickle, .tls);
+    try support.runIn(2, trickle, .{.tls});
 }
 test "a client that goes silent after its 413 is closed at the 500 ms idle bound, its slot held until then (h1c)" {
-    try runIn(silent, .h2c);
+    try support.runIn(2, silent, .{.h2c});
 }
 test "a client that goes silent after its 413 is closed at the 500 ms idle bound, its slot held until then (TLS)" {
-    try runIn(silent, .tls);
+    try support.runIn(2, silent, .{.tls});
 }
 test "a client that half-closes after its 413 ends the linger at once (h1c)" {
-    try runIn(clientClose, .h2c);
+    try support.runIn(2, clientClose, .{.h2c});
 }
 test "a client that half-closes after its 413 ends the linger at once (TLS)" {
-    try runIn(clientClose, .tls);
+    try support.runIn(2, clientClose, .{.tls});
 }
 test "a Connection: close request read whole closes at once, with no linger (h1c)" {
-    try runIn(noUnread, .h2c);
+    try support.runIn(2, noUnread, .{.h2c});
 }
 test "a Connection: close request read whole closes at once, with no linger (TLS)" {
-    try runIn(noUnread, .tls);
+    try support.runIn(2, noUnread, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +478,7 @@ fn otherInner(gpa: std.mem.Allocator, tr: Transport, port: u16, how: Other, r: *
         .reject => r.send_err = sendOnce(w, "GET / HTTP/1.1\r\nHost: localhost\r\nno colon here\r\n\r\n"),
         .queued => {
             r.send_err = sendOnce(w, "GET /busy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            osSleepMs(30);
+            support.sleepMs(30);
             const more: [64 * 1024]u8 = @splat('q');
             if (r.send_err == null) r.send_err = sendOnce(w, &more);
         },
@@ -543,11 +488,11 @@ fn otherInner(gpa: std.mem.Allocator, tr: Transport, port: u16, how: Other, r: *
 
 fn otherCase(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, how: Other) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr);
+    try startRig(&rig, rt, gpa, tr);
     defer rig.stop();
     const l0 = Lingers.now();
     var r: OtherResult = .{};
-    try blocking(otherClient, .{ gpa, tr, rig.port(), how, &r });
+    try support.blocking(otherClient, .{ gpa, tr, rig.port(0), how, &r });
     const d = nowNs() + 5 * std.time.ns_per_s;
     while (rig.connections() != 0 and nowNs() < d) zio.sleep(.fromMilliseconds(2)) catch {};
     const l = Lingers.now().since(l0);
@@ -585,20 +530,20 @@ fn queued(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a pipelined request behind Connection: close is read, not served, and the close lingers (h1c)" {
-    try runIn(pipelined, .h2c);
+    try support.runIn(2, pipelined, .{.h2c});
 }
 test "a pipelined request behind Connection: close is read, not served, and the close lingers (TLS)" {
-    try runIn(pipelined, .tls);
+    try support.runIn(2, pipelined, .{.tls});
 }
 test "a parse reject answers 400 and the close lingers over the unread rest (h1c)" {
-    try runIn(reject, .h2c);
+    try support.runIn(2, reject, .{.h2c});
 }
 test "a parse reject answers 400 and the close lingers over the unread rest (TLS)" {
-    try runIn(reject, .tls);
+    try support.runIn(2, reject, .{.tls});
 }
 test "input left in the socket while the actor was busy makes the close linger, through FIONREAD (h1c)" {
-    try runIn(queued, .h2c);
+    try support.runIn(2, queued, .{.h2c});
 }
 test "input left in the socket while the actor was busy makes the close linger, through FIONREAD (TLS)" {
-    try runIn(queued, .tls);
+    try support.runIn(2, queued, .{.tls});
 }

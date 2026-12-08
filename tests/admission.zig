@@ -11,6 +11,7 @@
 //! while the slot is held, and is served after the first client leaves. The
 //! third gate stops the server while the accept loop is parked.
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -25,22 +26,9 @@ const conn_mod = starh2.edge.connection;
 /// How long the queued client must see nothing at all.
 const held_ns: u64 = 400 * std.time.ns_per_ms;
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
-    .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
 };
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) off += try stream.write(bytes[off..], .none);
-}
 
 /// The queued client must get no byte and no close for `held_ns`.
 fn expectHeld(stream: zio.net.Stream) !void {
@@ -60,9 +48,9 @@ fn expectHeld(stream: zio.net.Stream) !void {
 fn expectOk(stream: zio.net.Stream) !void {
     var buf: [4096]u8 = undefined;
     var len: usize = 0;
-    const deadline = nowNs() +% 3 * std.time.ns_per_s;
+    const deadline = support.nowNs() +% 3 * std.time.ns_per_s;
     while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\nok") == null) {
-        if (nowNs() >= deadline) return error.NoResponse;
+        if (support.nowNs() >= deadline) return error.NoResponse;
         if (len == buf.len) return error.ResponseTooLarge;
         const n = try stream.read(buf[len..], .{ .duration = .fromSeconds(3) });
         if (n == 0) return error.ClosedBeforeResponse;
@@ -71,9 +59,9 @@ fn expectOk(stream: zio.net.Stream) !void {
 }
 
 fn waitUntil(comptime what: []const u8, value: *const std.atomic.Value(usize), want: usize) !void {
-    const deadline = nowNs() +% 2 * std.time.ns_per_s;
+    const deadline = support.nowNs() +% 2 * std.time.ns_per_s;
     while (value.load(.acquire) != want) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("admission: {s} is {d}, waited for {d}\n", .{ what, value.load(.acquire), want });
             return error.StateNotReached;
         }
@@ -87,9 +75,9 @@ fn waitParked(before: usize, n: usize) !void {
         zio.sleep(.fromMilliseconds(100)) catch {};
         return;
     }
-    const deadline = nowNs() +% 2 * std.time.ns_per_s;
+    const deadline = support.nowNs() +% 2 * std.time.ns_per_s;
     while (server_mod.test_admission_waits.load(.acquire) < before + n) {
-        if (nowNs() >= deadline) return error.AcceptLoopNeverParked;
+        if (support.nowNs() >= deadline) return error.AcceptLoopNeverParked;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 }
@@ -119,7 +107,7 @@ const TlsClient = struct {
     /// Send the ClientHello only.
     fn start(self: *TlsClient) !void {
         const r = try self.hs.run(&.{}, &self.out);
-        try writeAll(self.stream, r.send);
+        try support.writeAll(self.stream, r.send);
     }
 
     /// Finish the handshake, send one request, and read "ok" back.
@@ -127,21 +115,21 @@ const TlsClient = struct {
         while (!self.hs.done()) {
             const r = try self.hs.run(self.in[0..self.in_len], &self.out);
             self.consume(r.recv_pos);
-            if (r.send.len > 0) try writeAll(self.stream, r.send);
+            if (r.send.len > 0) try support.writeAll(self.stream, r.send);
             if (self.hs.done()) break;
             if (r.recv_pos == 0 and r.send.len == 0) try self.fill();
         }
         var conn: tls.nonblock.Connection = .init(self.hs.cipher().?);
         const req = try conn.encrypt(http_get, &self.out);
-        try writeAll(self.stream, req.ciphertext);
+        try support.writeAll(self.stream, req.ciphertext);
 
         var plain: [4096]u8 = undefined;
         var plain_len: usize = 0;
         var rd: [tls.input_buffer_len]u8 = undefined;
-        const deadline = nowNs() +% 3 * std.time.ns_per_s;
+        const deadline = support.nowNs() +% 3 * std.time.ns_per_s;
         while (std.mem.indexOf(u8, plain[0..plain_len], "\r\n\r\nok") == null) {
-            if (nowNs() >= deadline) return error.NoResponse;
-            const rec_len = recordLen(self.in[0..self.in_len]) orelse {
+            if (support.nowNs() >= deadline) return error.NoResponse;
+            const rec_len = support.recordLen(self.in[0..self.in_len]) orelse {
                 try self.fill();
                 continue;
             };
@@ -154,12 +142,6 @@ const TlsClient = struct {
         }
     }
 };
-
-fn recordLen(bytes: []const u8) ?usize {
-    if (bytes.len < 5) return null;
-    const len = 5 + @as(usize, std.mem.readInt(u16, bytes[3..5], .big));
-    return if (bytes.len < len) null else len;
-}
 
 fn runTlsQueued(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const io = rt.io();
@@ -219,11 +201,11 @@ fn runTlsQueued(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try waitParked(parked_before, 1);
 
     // A leaves: its handshake fails on EOF and releases the slot.
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     a.close();
     a_open = false;
     try b.finishAndGet();
-    std.debug.print("admission tls: queued client served {d} ms after the slot freed\n", .{(nowNs() -% t0) / std.time.ns_per_ms});
+    std.debug.print("admission tls: queued client served {d} ms after the slot freed\n", .{(support.nowNs() -% t0) / std.time.ns_per_ms});
 }
 
 test "admission: a TLS client queued behind a full handshake limit is served when a slot frees" {
@@ -266,22 +248,22 @@ fn runH1Queued(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var a = try peer.connect(.{});
     var a_open = true;
     defer if (a_open) a.close();
-    try writeAll(a, http_get);
+    try support.writeAll(a, http_get);
     try expectOk(a);
 
     // Client B's request waits in the listen queue.
     var b = try peer.connect(.{});
     defer b.close();
-    try writeAll(b, http_get);
+    try support.writeAll(b, http_get);
     try expectHeld(b);
     try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
     try waitParked(parked_before, 1);
 
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     a.close();
     a_open = false;
     try expectOk(b);
-    std.debug.print("admission h1c: queued client served {d} ms after the slot freed\n", .{(nowNs() -% t0) / std.time.ns_per_ms});
+    std.debug.print("admission h1c: queued client served {d} ms after the slot freed\n", .{(support.nowNs() -% t0) / std.time.ns_per_ms});
 }
 
 test "admission: an h1c client queued behind a full connection limit is served when a slot frees" {
@@ -316,21 +298,21 @@ fn runStopWhileParked(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const parked_before = server_mod.test_admission_waits.load(.acquire);
     var a = try peer.connect(.{});
     defer a.close();
-    try writeAll(a, http_get);
+    try support.writeAll(a, http_get);
     try expectOk(a);
     var b = try peer.connect(.{});
     defer b.close();
-    try writeAll(b, http_get);
+    try support.writeAll(b, http_get);
     try waitParked(parked_before, 1);
 
     // Stop with the loop parked and A still connected. If the parked loop
     // did not see the stop, serve would never return: it cancels the accept
     // group and waits for it before draining connections.
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     server.requestShutdown();
     serve_deadline.join(&server, &serve_handle);
     serving = false;
-    const stop_ms = (nowNs() -% t0) / std.time.ns_per_ms;
+    const stop_ms = (support.nowNs() -% t0) / std.time.ns_per_ms;
     std.debug.print("admission stop: serve returned {d} ms after requestShutdown with the accept loop parked\n", .{stop_ms});
     try std.testing.expect(stop_ms < 2_000);
 

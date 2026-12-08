@@ -47,10 +47,11 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 
@@ -153,10 +154,6 @@ fn readSmall(path: *[64]u8, buf: *[64]u8, tid: []const u8, file: []const u8) ?[]
     return std.mem.trimEnd(u8, buf[0..@intCast(n)], "\n");
 }
 
-fn osSleepMs(n: u64) void {
-    starh2.test_sleep.threadSleepMs(n);
-}
-
 /// The client side, on a blocking-pool thread (it sleeps and blocks; a zio
 /// executor thread must not).
 fn attack(gpa: std.mem.Allocator, port: u16, seen: *Seen) !void {
@@ -176,7 +173,7 @@ fn attack(gpa: std.mem.Allocator, port: u16, seen: *Seen) !void {
     }
     // The server's SETTINGS arrived during the handshake round trips; ack it
     // (a missing ack could end the connection on its own), then ask.
-    osSleepMs(50);
+    support.sleepMs(50);
     for (wires) |w| {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
@@ -192,12 +189,12 @@ fn attack(gpa: std.mem.Allocator, port: u16, seen: *Seen) !void {
     const fill_deadline = nowNs() + 10 * std.time.ns_per_s;
     for (wires) |w| while (w.unreadBytes() == 0) {
         if (nowNs() > fill_deadline) return error.ResponsesNeverStarted;
-        osSleepMs(5);
+        support.sleepMs(5);
     };
     var t = nowNs() + 1500 * ms;
     while (nowNs() < t) {
         seen.blocked_before = @max(seen.blocked_before, sampleWorkers(seen).blocked);
-        osSleepMs(2);
+        support.sleepMs(2);
     }
 
     // The attack: a TCP half-close (no close_notify), then never read.
@@ -210,7 +207,7 @@ fn attack(gpa: std.mem.Allocator, port: u16, seen: *Seen) !void {
         seen.workers_max = @max(seen.workers_max, s.workers);
         seen.blocked_max = @max(seen.blocked_max, s.blocked);
         if (s.blocked > 0) seen.last_blocked_ns = nowNs() - t0;
-        osSleepMs(2);
+        support.sleepMs(2);
     }
 }
 

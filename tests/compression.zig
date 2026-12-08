@@ -82,19 +82,12 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const dummy: u8 = 0;
 const brotli = starh2.http.brotli;
 const hpack = starh2.core.hpack;
 const frame = starh2.core.frame;
-
-fn writeAllStream(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = try stream.write(bytes[off..], .none);
-        off += n;
-    }
-}
 
 const Capture = struct {
     gpa: std.mem.Allocator,
@@ -443,7 +436,7 @@ test "I2 send path round-trips brotli" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     const wire = try h2c.buildClientHelloExtra(alloc, "/t", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
                     try readUntil(stream, &cap, 5000, doneEnd);
@@ -478,7 +471,7 @@ test "I3 big compressible body shrinks under 25 percent" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "gzip, br" }};
                     const wire = try h2c.buildClientHelloExtra(alloc, "/big", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
                     try readUntil(stream, &cap, 8000, doneEnd);
@@ -524,7 +517,7 @@ test "five MiB one-shot br round-trip keeps server alive" {
                     try h2c.appendWindowUpdate(alloc, &wire, 0, 1 << 23);
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     try h2c.appendHeadersExtra(alloc, &wire, 1, "GET", "/big", true, &extra);
-                    try writeAllStream(stream, wire.items);
+                    try support.writeAll(stream, wire.items);
 
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
@@ -540,7 +533,7 @@ test "five MiB one-shot br round-trip keeps server alive" {
                     var wire2: std.ArrayList(u8) = .empty;
                     defer wire2.deinit(alloc);
                     try h2c.appendHeadersExtra(alloc, &wire2, 3, "GET", "/t", true, &extra);
-                    try writeAllStream(stream, wire2.items);
+                    try support.writeAll(stream, wire2.items);
                     var cap2 = try Capture.init(alloc);
                     defer cap2.deinit();
                     try readUntil(stream, &cap2, 8000, doneEnd);
@@ -580,7 +573,7 @@ test "I5 hygiene: min bytes, content-encoding passthrough, png, vary merge, no c
                         const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                         const wire = try h2c.buildClientHelloExtra(alloc, case.path, &extra);
                         defer alloc.free(wire);
-                        try writeAllStream(stream, wire);
+                        try support.writeAll(stream, wire);
                         var cap = try Capture.init(alloc);
                         defer cap.deinit();
                         try readUntil(stream, &cap, 5000, doneEnd);
@@ -629,7 +622,7 @@ test "I4 SSE flush is incrementally decodable before next event" {
                     // startSse opens stream; client GET with end_stream true is fine.
                     const wire = try h2c.buildClientHelloExtra(alloc, "/sse", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
 
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
@@ -709,7 +702,7 @@ test "I4 empty compressed SSE write does not strand its receipt" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     const wire = try h2c.buildClientHelloExtra(alloc, "/sse-empty", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
 
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
@@ -746,7 +739,7 @@ test "I2 streaming start path round-trips" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "BR" }};
                     const wire = try h2c.buildClientHelloExtra(alloc, "/s", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
                     try readUntil(stream, &cap, 5000, doneEnd);
@@ -780,7 +773,7 @@ test "I6 pool exhaustion serves identity and counts fallback" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     const w1 = try h2c.buildClientHelloExtra(alloc, "/hold", &extra);
                     defer alloc.free(w1);
-                    try writeAllStream(s1, w1);
+                    try support.writeAll(s1, w1);
                     var cap1 = try Capture.init(alloc);
                     defer cap1.deinit();
                     try readUntil(s1, &cap1, 5000, doneHeaders);
@@ -792,7 +785,7 @@ test "I6 pool exhaustion serves identity and counts fallback" {
                     defer s2.close();
                     const w2 = try h2c.buildClientHelloExtra(alloc, "/t", &extra);
                     defer alloc.free(w2);
-                    try writeAllStream(s2, w2);
+                    try support.writeAll(s2, w2);
                     var cap2 = try Capture.init(alloc);
                     defer cap2.deinit();
                     try readUntil(s2, &cap2, 5000, doneEnd);
@@ -826,7 +819,7 @@ test "I8 compressed stream surfaces PeerReset exactly" {
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     const wire = try h2c.buildClientHelloExtra(alloc, "/sse", &extra);
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
                     // Wait until some DATA, then RST.
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
@@ -837,7 +830,7 @@ test "I8 compressed stream surfaces PeerReset exactly" {
                     }.d);
                     var rst: [13]u8 = undefined;
                     const rn = try frame.Serializer.rstStream(&rst, 1, .cancel);
-                    try writeAllStream(stream, rst[0..rn]);
+                    try support.writeAll(stream, rst[0..rn]);
                     var waited: u64 = 0;
                     while (waited < 5000) : (waited += 20) {
                         if (peer_reset_err.load(.acquire) == 3) break;
@@ -883,7 +876,7 @@ test "I4 large SSE event over outbound_bytes_per_stream still flushes decodably"
                     }
                     const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                     try h2c.appendHeadersExtra(alloc, &wire, 1, "GET", "/sse", true, &extra);
-                    try writeAllStream(stream, wire.items);
+                    try support.writeAll(stream, wire.items);
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
                     try readUntil(stream, &cap, 10000, doneEnd);
@@ -932,7 +925,7 @@ test "lifecycle: shutdown releases live encoder context" {
             const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
             const wire = try h2c.buildClientHelloExtra(gpa, "/hold", &extra);
             defer gpa.free(wire);
-            try writeAllStream(stream, wire);
+            try support.writeAll(stream, wire);
             var cap = try Capture.init(gpa);
             defer cap.deinit();
             try readUntil(stream, &cap, 5000, doneHeaders);
@@ -961,7 +954,7 @@ test "write sizes: one-byte SSE and exact outbound quantum" {
                         const extra = [_]hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
                         const wire = try h2c.buildClientHelloExtra(alloc, path, &extra);
                         defer alloc.free(wire);
-                        try writeAllStream(stream, wire);
+                        try support.writeAll(stream, wire);
                         var cap = try Capture.init(alloc);
                         defer cap.deinit();
                         try readUntil(stream, &cap, 8000, doneEnd);
@@ -996,7 +989,7 @@ test "no accept-encoding stays identity" {
                     defer stream.close();
                     const wire = try h2c.buildClientHello(alloc, "/t");
                     defer alloc.free(wire);
-                    try writeAllStream(stream, wire);
+                    try support.writeAll(stream, wire);
                     var cap = try Capture.init(alloc);
                     defer cap.deinit();
                     try readUntil(stream, &cap, 5000, doneEnd);

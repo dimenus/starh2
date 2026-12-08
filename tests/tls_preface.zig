@@ -20,6 +20,7 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const tls = @import("tls");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 
@@ -29,20 +30,6 @@ const refused_streams = 4;
 const client_deadline_ns = 10 * std.time.ns_per_s;
 const max_frames = 32;
 const dummy: u8 = 0;
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn realNow() std.Io.Timestamp {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return .fromNanoseconds(@as(i96, ts.sec) * std.time.ns_per_s + ts.nsec);
-}
 
 const Shape = enum { refused_stream, connection_error };
 
@@ -98,12 +85,6 @@ const Client = struct {
     }
 };
 
-fn recordLen(bytes: []const u8) ?usize {
-    if (bytes.len < 5) return null;
-    const len = 5 + @as(usize, std.mem.readInt(u16, bytes[3..5], .big));
-    return if (bytes.len < len) null else len;
-}
-
 fn clientMain(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult) void {
     for (0..connections_per_shape) |i| {
         oneConnection(port, gpa, shape) catch |err| {
@@ -131,10 +112,10 @@ fn oneConnection(port: u16, gpa: std.mem.Allocator, shape: Shape) !void {
     const client = try gpa.create(Client);
     defer gpa.destroy(client);
     client.* = .{ .fd = fd };
-    var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, realNow().nanoseconds)))));
+    var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, support.realNow().nanoseconds)))));
     var hs = tls.nonblock.Client.init(.{
         .rng = prng.random(),
-        .now = realNow(),
+        .now = support.realNow(),
         .host = "localhost",
         .root_ca = .empty,
         .insecure_skip_verify = true,
@@ -185,11 +166,11 @@ fn oneConnection(port: u16, gpa: std.mem.Allocator, shape: Shape) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     var rd: [tls.input_buffer_len]u8 = undefined;
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     var ended = false;
     read: while (!ended) {
-        if (nowNs() >= deadline) return error.Deadline;
-        const rec_len = recordLen(client.in[0..client.in_len]) orelse {
+        if (support.nowNs() >= deadline) return error.Deadline;
+        const rec_len = support.recordLen(client.in[0..client.in_len]) orelse {
             client.fill() catch |err| switch (err) {
                 error.WouldBlock => continue,
                 error.Eof => break :read,
@@ -294,7 +275,7 @@ fn runShape(rt: *zio.Runtime, gpa: std.mem.Allocator, shape: Shape) !void {
     const key_pem = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
     defer gpa.free(key_pem);
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     };
     var limits = starh2.Limits.defaults;
     limits.max_streams_per_connection = stream_limit;
@@ -338,16 +319,9 @@ fn runConnectionError(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try runShape(rt, gpa, .connection_error);
 }
 
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
-
 test "tls: a pipelined first flight that is refused still sees the server SETTINGS first (t-3511)" {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runRefused, .{ rt, gpa });
     try h.join();
@@ -355,7 +329,7 @@ test "tls: a pipelined first flight that is refused still sees the server SETTIN
 
 test "tls: a pipelined first flight that is a connection error sees the server SETTINGS first (t-3511)" {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runConnectionError, .{ rt, gpa });
     try h.join();

@@ -23,6 +23,7 @@
 //! The client is a blocking raw-socket client on its own thread, as in
 //! `goaway_delivery.zig`, so it sees exactly what the socket carries.
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -41,20 +42,6 @@ const dummy: u8 = 0;
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
 const Counts = wire_client.Counts;
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
-/// Holds a stream open until the connection cancels it.
-fn hangSse(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerror!void {
-    var body = try resp.startSse(&.{});
-    try body.writeAll("data: hi\n\n");
-    while (true) {
-        try zio.sleep(.fromMilliseconds(20));
-        if (body.terminalCause() != null) return error.Canceled;
-    }
-}
 
 /// Takes request memory the way a render does: an `ArrayList` grown to 300 KiB
 /// from the request's arena. The response is small, so no frame leaves the
@@ -89,23 +76,16 @@ fn varyBody(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteRespo
 }
 
 const routes = [_]starh2.Route{
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-    .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hangSse } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+    .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = support.hangSse } } },
     .{ .method = .GET, .path = "/render", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = renderPool } } },
     .{ .method = .POST, .path = "/post", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = postPool } } },
     .{ .method = .GET, .path = "/sse-short", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = sseShort } } },
     .{ .method = .GET, .path = "/vary", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = varyBody } } },
 };
 
-const nowNs = wire_client.nowNs;
-const realNow = wire_client.realNow;
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
+const nowNs = support.nowNs;
+const realNow = support.realNow;
 
 const ftype_goaway = 7;
 
@@ -265,7 +245,7 @@ fn runReuse(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, endi
 
 fn runReuseCase(transport: Transport, ending: Ending) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runReuse, .{ rt, gpa, transport, ending });
     h.join() catch |err| {
@@ -452,7 +432,7 @@ fn rigConnection(rig: *Rig, stream: std.Io.net.Stream, slot: *starh2.edge.conn_s
 
 test "slot reuse: h2c after a cancel behaves like a fresh slot" {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runCancel, .{ rt, gpa });
     try h.join();
@@ -674,7 +654,7 @@ fn runBootCalls(rt: *zio.Runtime, real: std.mem.Allocator, transport: Transport)
 
 fn runBootCallsCase(transport: Transport) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runBootCalls, .{ rt, gpa, transport });
     try h.join();
@@ -740,7 +720,7 @@ fn runDirty(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: conn_mod.DirtyKind, 
 
 fn runDirtyCase(kind: conn_mod.DirtyKind, leaks: usize) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runDirty, .{ rt, gpa, kind, leaks });
     h.join() catch |err| {
@@ -837,7 +817,7 @@ fn runReportedAtTeardown(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "slots: a handler that reports during teardown gives its request bytes back, and its slot is reused (t-3931)" {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runReportedAtTeardown, .{ rt, gpa });
     try h.join();
@@ -916,7 +896,7 @@ fn runExhausted(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) 
 
 fn runExhaustedCase(transport: Transport) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runExhausted, .{ rt, gpa, transport });
     h.join() catch |err| {
@@ -993,7 +973,7 @@ fn runExhaustedProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "slots: a PROXY endpoint with every slot quarantined refuses the connection and gives its header-waiter slot back" {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runExhaustedProxy, .{ rt, gpa });
     try h.join();
@@ -1087,7 +1067,7 @@ fn runShutdown(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "slots: shutdown with slots in use and slots free returns and frees every slot once" {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runShutdown, .{ rt, gpa });
     try h.join();
@@ -1225,7 +1205,7 @@ fn runRequestMemoryCalls(rt: *zio.Runtime, real: std.mem.Allocator, transport: T
 
 fn runRequestMemoryCallsCase(transport: Transport) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runRequestMemoryCalls, .{ rt, gpa, transport });
     try h.join();
@@ -1530,7 +1510,7 @@ fn runHttp2PathCalls(rt: *zio.Runtime, real: std.mem.Allocator, transport: Trans
 
 fn runHttp2PathCallsCase(transport: Transport) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runHttp2PathCalls, .{ rt, gpa, transport });
     try h.join();

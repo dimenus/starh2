@@ -8,6 +8,7 @@
 //! scenario ends with "read until the server closes", so a frame after the
 //! GOAWAY, or a server that never closes, fails too.
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -26,10 +27,6 @@ const dummy: u8 = 0;
 
 const Transport = enum { h2c, tls };
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 /// Answers after a delay, so the response lands while a graceful drain is
 /// already in phase 2.
 fn slow(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerror!void {
@@ -38,26 +35,6 @@ fn slow(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerro
 }
 
 const slow_handler_ms = 150;
-
-/// Holds a stream open until the connection cancels it.
-fn hangSse(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerror!void {
-    var body = try resp.startSse(&.{});
-    try body.writeAll("data: hi\n\n");
-    while (true) {
-        try zio.sleep(.fromMilliseconds(20));
-        if (body.terminalCause() != null) return error.Canceled;
-    }
-}
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn realNow() std.Io.Timestamp {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return .fromNanoseconds(@as(i96, ts.sec) * std.time.ns_per_s + ts.nsec);
-}
 
 const Seen = struct {
     ftype: u8,
@@ -150,10 +127,10 @@ const Wire = struct {
     }
 
     fn handshake(self: *Wire, want_alpn: []const u8) !void {
-        var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, realNow().nanoseconds)))));
+        var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, support.realNow().nanoseconds)))));
         var hs = tls.nonblock.Client.init(.{
             .rng = prng.random(),
-            .now = realNow(),
+            .now = support.realNow(),
             .host = "localhost",
             .root_ca = .empty,
             .insecure_skip_verify = true,
@@ -270,7 +247,7 @@ const Wire = struct {
                     return seen;
                 }
             }
-            if (nowNs() >= deadline) return error.Deadline;
+            if (support.nowNs() >= deadline) return error.Deadline;
             const more = self.pump() catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
@@ -285,13 +262,13 @@ const Wire = struct {
             if (stop) |f| if (f(out)) return;
             const s = try self.next(deadline) orelse {
                 out.closed = true;
-                out.closed_ns = nowNs();
+                out.closed_ns = support.nowNs();
                 return;
             };
             if (out.n == max_frames) return error.TooManyFrames;
             out.frames[out.n] = s;
             out.n += 1;
-            if (out.end_ns == 0 and streamEnded(out, 1)) out.end_ns = nowNs();
+            if (out.end_ns == 0 and streamEnded(out, 1)) out.end_ns = support.nowNs();
         }
     }
 };
@@ -350,7 +327,7 @@ fn clientMain(port: u16, gpa: std.mem.Allocator, transport: Transport, scenario:
 fn runClient(port: u16, gpa: std.mem.Allocator, transport: Transport, scenario: Scenario, out: *Outcome) !void {
     const wire = try Wire.open(gpa, transport, port, null);
     defer wire.close();
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
 
     if (scenario == .bad_preface) {
         try wire.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -388,7 +365,7 @@ fn runClient(port: u16, gpa: std.mem.Allocator, transport: Transport, scenario: 
         .connection_error, .graceful => try wire.readUntil(out, deadline, stream1Ended),
         .graceful_open_stream => try wire.readUntil(out, deadline, stream1HasData),
         // The handler has started by the time the server sees the shutdown.
-        .graceful_slow_stream => sleepMs(50),
+        .graceful_slow_stream => support.sleepMs(50),
         .bad_preface, .shutdown_before_preface => unreachable,
     }
     if (out.closed) return;
@@ -428,8 +405,8 @@ fn runClient(port: u16, gpa: std.mem.Allocator, transport: Transport, scenario: 
 fn runScenario(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, scenario: Scenario, label: []const u8) !void {
     const io = rt.io();
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hangSse } } },
+        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = support.hangSse } } },
         .{ .method = .GET, .path = "/slow", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = slow } } },
     };
     var limits = starh2.Limits.defaults;
@@ -572,16 +549,9 @@ fn check(scenario: Scenario, out: *const Outcome) !void {
     }
 }
 
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
-
 fn runCase(transport: Transport, scenario: Scenario, label: []const u8) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runScenario, .{ rt, gpa, transport, scenario, label });
     try h.join();
@@ -728,11 +698,11 @@ fn flood(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerr
     var chunk: [4096]u8 = @splat('x');
     while (true) {
         body.writeAll(&chunk) catch |err| {
-            if (err == error.SlowConsumer) flood_killed_ns.store(nowNs(), .release);
+            if (err == error.SlowConsumer) flood_killed_ns.store(support.nowNs(), .release);
             flood_exited.store(true, .release);
             return err;
         };
-        flood_last_write_ns.store(nowNs(), .release);
+        flood_last_write_ns.store(support.nowNs(), .release);
         _ = flood_bytes.fetchAdd(chunk.len, .monotonic);
     }
 }
@@ -756,10 +726,6 @@ const Stalled = struct {
     done: std.atomic.Value(bool) = .init(false),
 };
 
-fn sleepMs(ms: u32) void {
-    starh2.test_sleep.threadSleepMs(ms);
-}
-
 fn stalledMain(port: u16, gpa: std.mem.Allocator, transport: Transport, stall: Stall, st: *Stalled) void {
     stalledClient(port, gpa, transport, stall, st) catch |err| {
         st.err = err;
@@ -772,7 +738,7 @@ fn stalledMain(port: u16, gpa: std.mem.Allocator, transport: Transport, stall: S
 /// inbound frames, so an ACK proves the kill ended the stream and not the
 /// connection.
 fn expectResetThenPingAck(wire: *Wire) !void {
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     while (true) {
         const s = try wire.next(deadline) orelse return error.ClosedBeforeReset;
         if (s.ftype == ftype_goaway) return error.GoawayBeforeReset;
@@ -834,7 +800,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             try req.appendSlice(gpa, sbuf[0..sn]);
             try wire.send(req.items);
             for (0..overflow_streams) |i| {
-                sleepMs(40);
+                support.sleepMs(40);
                 var one: std.ArrayList(u8) = .empty;
                 defer one.deinit(gpa);
                 try h2c.appendHeaders(gpa, &one, @intCast(1 + 2 * i), "/sse", true);
@@ -842,10 +808,10 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             }
             // Let the handlers write their (blocked) DATA, then hold the
             // writer and fill the queue, one PING ACK per chunk.
-            sleepMs(300);
+            support.sleepMs(300);
             wire_pump.test_hold_writes.store(true, .release);
             for (0..fill_pings) |_| {
-                sleepMs(40);
+                support.sleepMs(40);
                 var ping: [17]u8 = undefined;
                 (frame.FrameHeader{ .length = 8, .type = .ping, .flags = .{}, .stream_id = 0 }).encode(ping[0..9]);
                 @memcpy(ping[9..], "fillfill");
@@ -856,18 +822,18 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             var req = try h2c.buildClientPrefaceAndSettings(gpa);
             defer req.deinit(gpa);
             try wire.send(req.items);
-            sleepMs(300);
+            support.sleepMs(300);
             wire_pump.test_hold_writes.store(true, .release);
             // The held WritePump keeps the first ACK in hand; the next
             // `write_queue_slots` fill the queue.
             for (0..1 + write_queue_slots) |_| {
-                sleepMs(40);
+                support.sleepMs(40);
                 var ping: [17]u8 = undefined;
                 (frame.FrameHeader{ .length = 8, .type = .ping, .flags = .{}, .stream_id = 0 }).encode(ping[0..9]);
                 @memcpy(ping[9..], "fillfill");
                 try wire.send(&ping);
             }
-            sleepMs(40);
+            support.sleepMs(40);
             var one: std.ArrayList(u8) = .empty;
             defer one.deinit(gpa);
             try h2c.appendHeaders(gpa, &one, 1, "/hello", true);
@@ -885,7 +851,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             try wire.send(req.items);
             // Let the stream run, then hold the writer: the pool empties and
             // the drain is held back.
-            sleepMs(300);
+            support.sleepMs(300);
             wire_pump.test_hold_writes.store(true, .release);
         },
         .writer_never_completes, .queue_full => {
@@ -895,7 +861,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             if (stall == .queue_full) {
                 // One request at a time, so each response is its own chunk.
                 for (0..fill_requests) |i| {
-                    sleepMs(40);
+                    support.sleepMs(40);
                     var one: std.ArrayList(u8) = .empty;
                     defer one.deinit(gpa);
                     try h2c.appendHeaders(gpa, &one, @intCast(1 + 2 * i), "/hello", true);
@@ -908,7 +874,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
 
     if (stall == .inline_drain_parked or stall == .main_drain_parked) {
         // No connection error: the test cancels the server instead.
-        while (!st.release.load(.acquire)) sleepMs(5);
+        while (!st.release.load(.acquire)) support.sleepMs(5);
         return;
     }
     // A check that sends nothing more ends with `release` and no `go`.
@@ -917,10 +883,10 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
         if (st.read_reset.load(.acquire)) {
             try expectResetThenPingAck(wire);
             st.survived.store(true, .release);
-            while (!st.release.load(.acquire)) sleepMs(5);
+            while (!st.release.load(.acquire)) support.sleepMs(5);
             return;
         }
-        sleepMs(2);
+        support.sleepMs(2);
     }
     var bad: std.ArrayList(u8) = .empty;
     defer bad.deinit(gpa);
@@ -932,7 +898,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
     try appendDataOnStream0(gpa, &bad);
     // Before the send: a client descheduled after it would start the clock late,
     // and a close on time would read as early.
-    st.sent_ns.store(nowNs(), .release);
+    st.sent_ns.store(support.nowNs(), .release);
     try wire.send(bad.items);
     st.sent.store(true, .release);
     if (stall == .peer_floods_input) {
@@ -942,7 +908,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
         @memcpy(ping[9..], "floodinp");
         while (!st.release.load(.acquire)) wire.send(&ping) catch break;
     }
-    while (!st.release.load(.acquire)) sleepMs(5);
+    while (!st.release.load(.acquire)) support.sleepMs(5);
 }
 
 const StalledCheck = enum {
@@ -964,8 +930,8 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
     const routes = [_]starh2.Route{
         .{ .method = .GET, .path = "/flood", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = flood } } },
         .{ .method = .GET, .path = "/stubborn", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = stubborn } } },
-        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hangSse } } },
+        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = support.hangSse } } },
     };
     var limits = starh2.Limits.defaults;
     // The cancel check needs a deadline far enough away that "ended at once"
@@ -1034,11 +1000,11 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
         starh2.test_sleep.joinThread(t);
     }
 
-    const give_up = nowNs() + client_deadline_ns;
+    const give_up = support.nowNs() + client_deadline_ns;
     var last_write_ns: u64 = 0;
     while (!st.ready.load(.acquire)) {
         if (st.err) |err| return err;
-        if (nowNs() >= give_up) return error.ClientNeverReady;
+        if (support.nowNs() >= give_up) return error.ClientNeverReady;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     switch (stall) {
@@ -1049,16 +1015,16 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
             // room, and the GOAWAY would be written at once: a pass that
             // proves nothing.
             var last_bytes: usize = 0;
-            var still_since: u64 = nowNs();
+            var still_since: u64 = support.nowNs();
             while (true) {
                 if (st.err) |err| return err;
-                if (nowNs() >= give_up) return error.ServerNeverStalled;
+                if (support.nowNs() >= give_up) return error.ServerNeverStalled;
                 zio.sleep(.fromMilliseconds(50)) catch {};
                 const now_bytes = flood_bytes.load(.acquire);
                 if (now_bytes != last_bytes) {
                     last_bytes = now_bytes;
-                    still_since = nowNs();
-                } else if (now_bytes > 0 and nowNs() - still_since >= 500 * std.time.ns_per_ms) break;
+                    still_since = support.nowNs();
+                } else if (now_bytes > 0 and support.nowNs() - still_since >= 500 * std.time.ns_per_ms) break;
             }
             // Parked in its write, not gone: this is what makes the flat byte
             // count a stalled server.
@@ -1078,10 +1044,10 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
         try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
         const canceled_before = conn_mod.test_run_canceled.load(.acquire);
         const inline_before = conn_mod.test_inline_drain_canceled.load(.acquire);
-        const t_cancel = nowNs();
+        const t_cancel = support.nowNs();
         serve_handle.cancel();
         serving = false;
-        const cancel_ms = (nowNs() - t_cancel) / std.time.ns_per_ms;
+        const cancel_ms = (support.nowNs() - t_cancel) / std.time.ns_per_ms;
         const reached_run = conn_mod.test_run_canceled.load(.acquire) - canceled_before;
         const inline_saw = conn_mod.test_inline_drain_canceled.load(.acquire) - inline_before;
         std.debug.print("{s}: canceled connection ended in {d} ms; error.Canceled reached run {d} time(s); runPendingInline saw it {d} time(s)\n", .{ label, cancel_ms, reached_run, inline_saw });
@@ -1100,7 +1066,7 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
         // at twice the limit does not fit in it.
         const stop = last_write_ns + limits.response_min_rate_grace_ns + 1 * std.time.ns_per_s;
         while (flood_killed_ns.load(.acquire) == 0) {
-            if (nowNs() >= stop) return error.NoSlowConsumerKill;
+            if (support.nowNs() >= stop) return error.NoSlowConsumerKill;
             zio.sleep(.fromMilliseconds(5)) catch {};
         }
         const killed_ms = (flood_killed_ns.load(.acquire) - last_write_ns) / std.time.ns_per_ms;
@@ -1119,10 +1085,10 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
             const killed_ns = flood_killed_ns.load(.acquire);
             const gone_by = killed_ns + limits.connection_idle_timeout_ns + 1 * std.time.ns_per_s + deadline_ns + 1 * std.time.ns_per_s;
             while (server.active_connections.load(.acquire) != 0) {
-                if (nowNs() >= gone_by) return error.HeldPastIdleTimeout;
+                if (support.nowNs() >= gone_by) return error.HeldPastIdleTimeout;
                 zio.sleep(.fromMilliseconds(5)) catch {};
             }
-            const gone_ms = (nowNs() - killed_ns) / std.time.ns_per_ms;
+            const gone_ms = (support.nowNs() - killed_ns) / std.time.ns_per_ms;
             std.debug.print("{s}: connection gone {d} ms after the kill (idle limit {d} ms)\n", .{ label, gone_ms, idle_ms });
             // The clock starts when the handler sees the kill, which is late on a
             // loaded machine.
@@ -1131,11 +1097,11 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
         }
         // The peer learns of it, and only the stream ended.
         st.read_reset.store(true, .release);
-        const read_stop = nowNs() + 2 * client_deadline_ns;
+        const read_stop = support.nowNs() + 2 * client_deadline_ns;
         while (!st.survived.load(.acquire)) {
             // `done` is what orders the read of `err`.
             if (st.done.load(.acquire)) return st.err orelse error.ClientEndedWithoutAck;
-            if (nowNs() >= read_stop) return error.ClientNeverFinishedRead;
+            if (support.nowNs() >= read_stop) return error.ClientNeverFinishedRead;
             zio.sleep(.fromMilliseconds(5)) catch {};
         }
         try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
@@ -1154,10 +1120,10 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
         .deadline => {
             const stop = t0 + deadline_ns + 3 * std.time.ns_per_s;
             while (server.active_connections.load(.acquire) != 0) {
-                if (nowNs() >= stop) return error.HeldPastDeadline;
+                if (support.nowNs() >= stop) return error.HeldPastDeadline;
                 zio.sleep(.fromMilliseconds(5)) catch {};
             }
-            const held_ms = (nowNs() - t0) / std.time.ns_per_ms;
+            const held_ms = (support.nowNs() - t0) / std.time.ns_per_ms;
             std.debug.print("{s}: closed {d} ms after the connection error (deadline {d} ms)\n", .{ label, held_ms, deadline_ns / std.time.ns_per_ms });
             // Not before the deadline: the GOAWAY could not be written, so the
             // phase had to wait for it. Not long after: the margin covers the
@@ -1169,10 +1135,10 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
             // Let the phase begin and park, then cancel the connection.
             zio.sleep(.fromMilliseconds(300)) catch {};
             try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
-            const t_cancel = nowNs();
+            const t_cancel = support.nowNs();
             serve_handle.cancel();
             serving = false;
-            const cancel_ms = (nowNs() - t_cancel) / std.time.ns_per_ms;
+            const cancel_ms = (support.nowNs() - t_cancel) / std.time.ns_per_ms;
             std.debug.print("{s}: canceled connection ended in {d} ms (deadline {d} ms)\n", .{ label, cancel_ms, deadline_ns / std.time.ns_per_ms });
             try std.testing.expectEqual(@as(usize, 0), server.active_connections.load(.acquire));
             // Far below the 30 s deadline.
@@ -1192,7 +1158,7 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
 
 fn runStalledCase(transport: Transport, stall: Stall, check_kind: StalledCheck, label: []const u8) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runStalled, .{ rt, gpa, transport, stall, check_kind, label });
     try h.join();
@@ -1382,11 +1348,11 @@ fn idleSendRequest(gpa: std.mem.Allocator, wire: *Wire, sid: u31, path: []const 
 /// The first GOAWAY must be phase 1 of a graceful close, and must come when the
 /// connection has had nothing to do for `wait_ms` since `from_ns`.
 fn idleExpectGoaway(wire: *Wire, from_ns: u64, wait_ms: u64, label: []const u8) !void {
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     while (true) {
         const s = try wire.next(deadline) orelse return error.ClosedBeforeGoaway;
         if (s.ftype != ftype_goaway) continue;
-        const ms = (nowNs() - from_ns) / std.time.ns_per_ms;
+        const ms = (support.nowNs() - from_ns) / std.time.ns_per_ms;
         std.debug.print("{s}: first GOAWAY after {d} ms (expected about {d} ms)\n", .{ label, ms, wait_ms });
         // The server's clock starts just before the client's on a new connection.
         if (ms + 100 < wait_ms) return error.GoawayTooEarly;
@@ -1400,7 +1366,7 @@ fn idleExpectGoaway(wire: *Wire, from_ns: u64, wait_ms: u64, label: []const u8) 
 /// Reads to the close. The last GOAWAY names the last stream the server took.
 /// `seen` is a GOAWAY that came while the caller was reading.
 fn idleExpectClose(wire: *Wire, last_stream: u32, answer_ping: bool, seen: ?Seen) !void {
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     var last_goaway: ?Seen = seen;
     while (try wire.next(deadline)) |s| {
         if (s.ftype == ftype_goaway) last_goaway = s;
@@ -1414,7 +1380,7 @@ fn idleExpectClose(wire: *Wire, last_stream: u32, answer_ping: bool, seen: ?Seen
 /// Reads until the stream's response ends. A refusal is a failure. A GOAWAY goes
 /// in `goaway`, or is a failure with none: the connection was not idle.
 fn idleReadResponse(wire: *Wire, sid: u32, goaway: ?*?Seen) !void {
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     while (true) {
         const s = try wire.next(deadline) orelse return error.ClosedBeforeResponse;
         if (s.ftype == ftype_goaway) {
@@ -1427,7 +1393,7 @@ fn idleReadResponse(wire: *Wire, sid: u32, goaway: ?*?Seen) !void {
 }
 
 fn idleReadFirstData(wire: *Wire, sid: u32) !void {
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     while (true) {
         const s = try wire.next(deadline) orelse return error.ClosedBeforeData;
         if (s.ftype == ftype_goaway) return error.GoawayWhileBusy;
@@ -1456,7 +1422,7 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
             defer fpre.deinit(gpa);
             try fw.send(fpre.items);
             try idleSendRequest(gpa, fw, 1, "/sse", true);
-            const deadline = nowNs() + client_deadline_ns;
+            const deadline = support.nowNs() + client_deadline_ns;
             while (true) {
                 const fs = try fw.next(deadline) orelse return error.FillerClosed;
                 if (fs.ftype == 0 and fs.sid == 1) break;
@@ -1468,7 +1434,7 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
     var req = try h2c.buildClientPrefaceAndSettings(gpa);
     defer req.deinit(gpa);
     try wire.send(req.items);
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     switch (case) {
         .silent => {
             try idleExpectGoaway(wire, t0, idle_limit_ms, label);
@@ -1485,9 +1451,9 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
                     if (s.ftype == ftype_ping and s.flags & 0x1 != 0) break;
                 }
                 answered += 1;
-                sleepMs(50);
+                support.sleepMs(50);
             }
-            const ms = (nowNs() - t0) / std.time.ns_per_ms;
+            const ms = (support.nowNs() - t0) / std.time.ns_per_ms;
             std.debug.print("{s}: first GOAWAY after {d} ms, with {d} PINGs answered before it\n", .{ label, ms, answered });
             if (answered < 2) return error.TooFewPingsAnswered;
             if (ms + 100 < idle_limit_ms) return error.GoawayTooEarly;
@@ -1496,19 +1462,19 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
         },
         .open_stream => {
             // The idle time has started before the stream opens, on both transports.
-            sleepMs(100);
+            support.sleepMs(100);
             try idleSendRequest(gpa, wire, 1, "/sse", true);
             try idleReadFirstData(wire, 1);
-            sleepMs(3 * idle_limit_ms);
+            support.sleepMs(3 * idle_limit_ms);
             try idleSendRst(wire, 1);
-            try idleExpectGoaway(wire, nowNs(), idle_limit_ms, label);
+            try idleExpectGoaway(wire, support.nowNs(), idle_limit_ms, label);
             try idleExpectClose(wire, 1, true, null);
         },
         .unfinished_request => {
             try idleSendRequest(gpa, wire, 1, "/sse", false);
-            sleepMs(3 * idle_limit_ms);
+            support.sleepMs(3 * idle_limit_ms);
             try idleSendRst(wire, 1);
-            try idleExpectGoaway(wire, nowNs(), idle_limit_ms, label);
+            try idleExpectGoaway(wire, support.nowNs(), idle_limit_ms, label);
             try idleExpectClose(wire, 1, true, null);
         },
         .handler_outlives_reset => {
@@ -1516,7 +1482,7 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
             try idleReadFirstData(wire, 1);
             try idleSendRst(wire, 1);
             // From the reset, not from the handler's end.
-            try idleExpectGoaway(wire, nowNs(), idle_limit_ms, label);
+            try idleExpectGoaway(wire, support.nowNs(), idle_limit_ms, label);
             try idleExpectClose(wire, 1, true, null);
         },
         .requests => {
@@ -1525,11 +1491,11 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
             while (true) {
                 try idleSendRequest(gpa, wire, sid, "/hello", true);
                 try idleReadResponse(wire, sid, null);
-                if (nowNs() >= t0 + 2 * idle_limit_ms * std.time.ns_per_ms) break;
-                sleepMs(50);
+                if (support.nowNs() >= t0 + 2 * idle_limit_ms * std.time.ns_per_ms) break;
+                support.sleepMs(50);
                 sid += 2;
             }
-            try idleExpectGoaway(wire, nowNs(), idle_limit_ms, label);
+            try idleExpectGoaway(wire, support.nowNs(), idle_limit_ms, label);
             try idleExpectClose(wire, sid, true, null);
         },
         .crosses_goaway => {
@@ -1550,12 +1516,12 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
             try wire.send(&hdr);
             try wire.send(block[0..half]);
             // Under the default 5 s `field_block_timeout_ns`.
-            sleepMs(3 * idle_limit_ms);
+            support.sleepMs(3 * idle_limit_ms);
             (frame.FrameHeader{ .length = @intCast(block.len - half), .type = .continuation, .flags = .{ .end_headers = true }, .stream_id = 1 }).encode(&hdr);
             try wire.send(&hdr);
             try wire.send(block[half..]);
             try idleReadResponse(wire, 1, null);
-            try idleExpectGoaway(wire, nowNs(), idle_limit_ms, label);
+            try idleExpectGoaway(wire, support.nowNs(), idle_limit_ms, label);
             try idleExpectClose(wire, 1, true, null);
         },
         .cut_after_goaway => {
@@ -1565,16 +1531,16 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
         },
         .stream_ends_with_no_wake, .stream_ends_with_no_wake_write_byte, .stream_ends_with_no_wake_pressure => {
             // Let the first writes finish, then hold the writer.
-            sleepMs(100);
+            support.sleepMs(100);
             wire_pump.test_hold_writes.store(true, .release);
-            sleepMs(50);
+            support.sleepMs(50);
             try idleSendRequest(gpa, wire, 1, "/send", true);
-            while (!run.release.load(.acquire)) sleepMs(5);
+            while (!run.release.load(.acquire)) support.sleepMs(5);
         },
         .off => {
-            sleepMs(3 * idle_limit_ms);
+            support.sleepMs(3 * idle_limit_ms);
             try idleSendPing(wire, false, "idleping");
-            const deadline = nowNs() + client_deadline_ns;
+            const deadline = support.nowNs() + client_deadline_ns;
             while (true) {
                 const s = try wire.next(deadline) orelse return error.ClosedWithLimitOff;
                 if (s.ftype == ftype_goaway) return error.GoawayWithLimitOff;
@@ -1587,8 +1553,8 @@ fn idleClient(port: u16, gpa: std.mem.Allocator, transport: Transport, case: Idl
 fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case: IdleCase, label: []const u8) !void {
     const io = rt.io();
     const routes = [_]starh2.Route{
-        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hangSse } } },
+        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = support.hangSse } } },
         .{ .method = .GET, .path = "/stubborn", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = stubborn } } },
         .{ .method = .GET, .path = "/record", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = recordCause } } },
         .{ .method = .GET, .path = "/send", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = sendThenRecordCause } } },
@@ -1663,10 +1629,10 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
         // the handler, two limits (`nextDeadlineNs`), the unanswered PING, the
         // drain, the close deadline. In the pressure case, timed from the
         // no-wake connection's admission (the fillers come first).
-        var t_start = nowNs();
+        var t_start = support.nowNs();
         const connect_deadline = t_start + client_deadline_ns;
         while (server.active_connections.load(.acquire) <= base) {
-            if (nowNs() >= connect_deadline) {
+            if (support.nowNs() >= connect_deadline) {
                 run.release.store(true, .release);
                 starh2.test_sleep.joinThread(t);
                 return error.ClientNeverConnected;
@@ -1674,21 +1640,21 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
             zio.sleep(.fromMilliseconds(1)) catch {};
         }
         if (pressure) {
-            t_start = nowNs();
+            t_start = support.nowNs();
             no_wake_admitted_with = server.active_connections.load(.acquire);
         }
         const stop = t_start + (slow_handler_ms + 2 * idle_limit_ms + 1000 + 300 + 500 + 1000 + @as(u64, if (case == .stream_ends_with_no_wake_write_byte) no_wake_write_byte_ms else 0)) * std.time.ns_per_ms;
         while (server.active_connections.load(.acquire) != base) {
-            if (nowNs() >= stop) {
+            if (support.nowNs() >= stop) {
                 wire_pump.test_hold_writes.store(false, .release);
                 run.release.store(true, .release);
                 starh2.test_sleep.joinThread(t);
-                std.debug.print("{s}: still open {d} ms after it was admitted\n", .{ label, (nowNs() - t_start) / std.time.ns_per_ms });
+                std.debug.print("{s}: still open {d} ms after it was admitted\n", .{ label, (support.nowNs() - t_start) / std.time.ns_per_ms });
                 return error.HeldPastIdleTimeout;
             }
             zio.sleep(.fromMilliseconds(5)) catch {};
         }
-        no_wake_gone_ms = (nowNs() - t_start) / std.time.ns_per_ms;
+        no_wake_gone_ms = (support.nowNs() - t_start) / std.time.ns_per_ms;
         std.debug.print("{s}: connection gone {d} ms after it opened\n", .{ label, no_wake_gone_ms });
         wire_pump.test_hold_writes.store(false, .release);
         run.release.store(true, .release);
@@ -1698,9 +1664,9 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
     starh2.test_sleep.joinThread(t);
     if (run.err) |err| return err;
     // The client saw the close; the server's slot goes back just after it.
-    const stop = nowNs() + 2 * std.time.ns_per_s;
+    const stop = support.nowNs() + 2 * std.time.ns_per_s;
     while (server.active_connections.load(.acquire) != 0) {
-        if (nowNs() >= stop) return error.ConnectionStillCounted;
+        if (support.nowNs() >= stop) return error.ConnectionStillCounted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     const expiries = starh2.edge.connection.response_wire_expiries.load(.acquire) - expiries_before;
@@ -1719,9 +1685,9 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
         try std.testing.expectEqual(@as(u64, 1), expiries);
         try std.testing.expect(no_wake_gone_ms + 100 >= 150 + slow_handler_ms + no_wake_write_byte_ms);
         try std.testing.expect(no_wake_gone_ms < 150 + slow_handler_ms + no_wake_write_byte_ms + 600);
-        const seen_stop = nowNs() + 2 * std.time.ns_per_s;
+        const seen_stop = support.nowNs() + 2 * std.time.ns_per_s;
         while (!idle_cause_seen.load(.acquire)) {
-            if (nowNs() >= seen_stop) return error.HandlerNeverSawCause;
+            if (support.nowNs() >= seen_stop) return error.HandlerNeverSawCause;
             zio.sleep(.fromMilliseconds(5)) catch {};
         }
         // The handler learns why: the write-byte timeout, not a plain close.
@@ -1741,9 +1707,9 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
     }
     if (case == .cut_after_goaway or case == .stream_ends_with_no_wake or pressure) {
         // The handler stops on its own poll, just after the close.
-        const seen_stop = nowNs() + 2 * std.time.ns_per_s;
+        const seen_stop = support.nowNs() + 2 * std.time.ns_per_s;
         while (!idle_cause_seen.load(.acquire)) {
-            if (nowNs() >= seen_stop) return error.HandlerNeverSawCause;
+            if (support.nowNs() >= seen_stop) return error.HandlerNeverSawCause;
             zio.sleep(.fromMilliseconds(5)) catch {};
         }
         // The connection is closing; the server is not shutting down.
@@ -1753,7 +1719,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
 
 fn runIdleCase(transport: Transport, case: IdleCase, label: []const u8) !void {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runIdle, .{ rt, gpa, transport, case, label });
     try h.join();
@@ -1860,7 +1826,7 @@ fn outliveHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Respons
     var body = try resp.startSse(&.{});
     try body.writeAll("data: hi\n\n");
     outlive_started.store(true, .release);
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     switch (outlive_mode) {
         .honours_cancel => try zio.sleep(.fromMilliseconds(outlive_hold_ms)),
         .shielded => {
@@ -1868,7 +1834,7 @@ fn outliveHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Respons
             defer zio.endShield();
             zio.sleep(.fromMilliseconds(outlive_hold_ms)) catch {};
         },
-        .ignores_cancel => while (nowNs() < t0 + outlive_hold_ms * std.time.ns_per_ms) {
+        .ignores_cancel => while (support.nowNs() < t0 + outlive_hold_ms * std.time.ns_per_ms) {
             zio.sleep(.fromMilliseconds(20)) catch {};
         },
     }
@@ -1931,14 +1897,14 @@ fn runOutlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !v
     starh2.test_sleep.joinThread(t);
     if (run.err) |err| return err;
     try std.testing.expect(outlive_started.load(.acquire));
-    const t_gone = nowNs();
+    const t_gone = support.nowNs();
     // The connection ends, and gives its slot back, without waiting for the
     // handler.
     while (server.active_connections.load(.acquire) != 0) {
-        if (nowNs() >= t_gone + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandler;
+        if (support.nowNs() >= t_gone + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandler;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    const gone_ms = (nowNs() - t_gone) / std.time.ns_per_ms;
+    const gone_ms = (support.nowNs() - t_gone) / std.time.ns_per_ms;
     std.debug.print("outlive {s} {s}: connection gone after {d} ms, handler done={}\n", .{ @tagName(transport), @tagName(outlive_mode), gone_ms, outlive_done.load(.acquire) });
     // .honours_cancel may end early if teardown cancels it; the other two
     // cannot, so the connection really did end first.
@@ -1946,7 +1912,7 @@ fn runOutlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !v
     // The handler ends on its own; its memory must come back (the testing
     // allocator reports a leak otherwise).
     while (!outlive_done.load(.acquire)) {
-        if (nowNs() >= t_gone + (outlive_hold_ms + 5000) * std.time.ns_per_ms) return error.HandlerNeverEnded;
+        if (support.nowNs() >= t_gone + (outlive_hold_ms + 5000) * std.time.ns_per_ms) return error.HandlerNeverEnded;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 }
@@ -1956,7 +1922,7 @@ fn outliveCase(transport: Transport, mode: OutliveMode) !void {
     outlive_started.store(false, .release);
     outlive_done.store(false, .release);
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runOutlive, .{ rt, gpa, transport });
     try h.join();
@@ -2050,7 +2016,7 @@ fn h1OutliveHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Res
     // flush (t-3784); the client waits for this event.
     try body.flush();
     h1o_started.store(true, .release);
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     switch (h1o_mode) {
         .honours_cancel => try zio.sleep(.fromMilliseconds(h1o_hold_ms)),
         .shielded => {
@@ -2058,7 +2024,7 @@ fn h1OutliveHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Res
             defer zio.endShield();
             zio.sleep(.fromMilliseconds(h1o_hold_ms)) catch {};
         },
-        .ignores_cancel => while (nowNs() < t0 + h1o_hold_ms * std.time.ns_per_ms) {
+        .ignores_cancel => while (support.nowNs() < t0 + h1o_hold_ms * std.time.ns_per_ms) {
             zio.sleep(.fromMilliseconds(20)) catch {};
         },
         .waits_shielded => {
@@ -2067,10 +2033,10 @@ fn h1OutliveHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Res
             const now = std.Io.Clock.awake.now(resp.io).nanoseconds;
             const deadline: std.Io.Timestamp = .{ .nanoseconds = now + @as(i96, h1o_hold_ms) * std.time.ns_per_ms };
             const code: u8 = if (body.waitUntil(deadline)) |_| 1 else |err| if (err == error.ConnectionClosed) 2 else 3;
-            h1o_wait_ms.store((nowNs() - t0) / std.time.ns_per_ms, .release);
+            h1o_wait_ms.store((support.nowNs() - t0) / std.time.ns_per_ms, .release);
             h1o_wait.store(code, .release);
             // Then hold, as the shielded mode, so the connection ended first.
-            while (nowNs() < t0 + h1o_hold_ms * std.time.ns_per_ms) zio.sleep(.fromMilliseconds(20)) catch {};
+            while (support.nowNs() < t0 + h1o_hold_ms * std.time.ns_per_ms) zio.sleep(.fromMilliseconds(20)) catch {};
         },
     }
     // The connection ended (and poisoned its buffers) a while ago.
@@ -2098,7 +2064,7 @@ fn h1WireTransport(t: H1Transport) Transport {
 
 fn h1ReadUntil(w: *Wire, needle: []const u8, deadline: u64) !void {
     while (std.mem.indexOf(u8, w.plain.items, needle) == null) {
-        if (nowNs() >= deadline) return error.Deadline;
+        if (support.nowNs() >= deadline) return error.Deadline;
         const more = w.pump() catch |err| switch (err) {
             error.WouldBlock => continue,
             else => {
@@ -2140,7 +2106,7 @@ const H1OutliveClient = struct {
         var buf: [512]u8 = undefined;
         const req = try std.fmt.bufPrint(&buf, "POST {s}?{s} HTTP/1.1\r\nHost: localhost\r\nx-probe: {s}\r\ncontent-length: {d}\r\n\r\n{s}", .{ h1o_path, h1o_query, h1o_header_value, h1o_body.len, h1o_body });
         try w.send(req);
-        try h1ReadUntil(w, "data: hi", nowNs() + client_deadline_ns);
+        try h1ReadUntil(w, "data: hi", support.nowNs() + client_deadline_ns);
         c.ready.store(true, .release);
         // Closed (`peer_close`) or let go (`shutdown`) when the test says, so
         // the handler's first event has been acknowledged to it first.
@@ -2169,7 +2135,7 @@ const H1OkClient = struct {
         const w = try Wire.openAlpn(gpa, h1WireTransport(c.transport), c.port, null, "http/1.1");
         defer w.close();
         try w.send("GET /ok HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n\r\n");
-        try h1ReadUntil(w, "\r\n\r\nok", nowNs() + client_deadline_ns);
+        try h1ReadUntil(w, "\r\n\r\nok", support.nowNs() + client_deadline_ns);
         if (!std.mem.startsWith(u8, w.plain.items, "HTTP/1.1 200")) return error.NotOk;
     }
 };
@@ -2220,21 +2186,21 @@ fn runH1Outlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Transport
     try server.waitUntilListening(5 * std.time.ns_per_s);
     const port = server.localAddress(0).getPort();
     client.port = port;
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     client_thread = try std.Thread.spawn(.{}, H1OutliveClient.main, .{&client});
     while (!client.ready.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
     if (client.err) |err| return err;
     // The client can read the first event before the handler's write
     // returns (TLS acks it after the record went out).
     while (!h1o_started.load(.acquire)) {
-        if (nowNs() >= t0 + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
+        if (support.nowNs() >= t0 + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 
     // A second client is served while the handler runs.
     try h1ServedOk(port, transport);
 
-    const t_trigger = nowNs();
+    const t_trigger = support.nowNs();
     switch (trigger) {
         .peer_close => {
             client.release.store(true, .release);
@@ -2246,10 +2212,10 @@ fn runH1Outlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Transport
     // The connection ends, and gives its slot back, without waiting for the
     // handler.
     while (server.active_connections.load(.acquire) != 0) {
-        if (nowNs() >= t_trigger + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandler;
+        if (support.nowNs() >= t_trigger + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandler;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    const gone_ms = (nowNs() - t_trigger) / std.time.ns_per_ms;
+    const gone_ms = (support.nowNs() - t_trigger) / std.time.ns_per_ms;
     const done_at_gone = h1o_done.load(.acquire);
     const orphans_at_gone = server.accounting.orphaned_handlers.load(.acquire);
     const slots = server.slots.snapshot();
@@ -2272,7 +2238,7 @@ fn runH1Outlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Transport
     // `serve` does not return while the handler runs.
     while (!h1o_done.load(.acquire)) {
         if (serve_handle.hasResult()) return error.ServeReturnedUnderHandler;
-        if (nowNs() >= t_trigger + (h1o_hold_ms + 5000) * std.time.ns_per_ms) return error.HandlerNeverEnded;
+        if (support.nowNs() >= t_trigger + (h1o_hold_ms + 5000) * std.time.ns_per_ms) return error.HandlerNeverEnded;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     if (h1o_mode != .honours_cancel) {
@@ -2314,7 +2280,7 @@ fn h1OutliveCase(transport: H1Transport, trigger: H1Trigger, mode: H1OutliveMode
     h1o_late_cause.store(0, .release);
     h1o_request.store(0, .release);
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runH1Outlive, .{ rt, gpa, transport, trigger });
     try h.join();
@@ -2466,23 +2432,23 @@ fn runH1BlockedWrite(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Tran
     client_thread = try std.Thread.spawn(.{}, H1StalledClient.main, .{&client});
     while (!client.ready.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
     if (client.err) |err| return err;
-    const t_start = nowNs();
+    const t_start = support.nowNs();
     while (!h1w_started.load(.acquire)) {
-        if (nowNs() >= t_start + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
+        if (support.nowNs() >= t_start + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     // Let the writes fill every buffer between the handler and the peer.
     zio.sleep(.fromMilliseconds(500)) catch {};
     try std.testing.expect(!h1w_done.load(.acquire));
-    const t_trigger = nowNs();
+    const t_trigger = support.nowNs();
     server.requestShutdown();
     while (server.active_connections.load(.acquire) != 0) {
-        if (nowNs() >= t_trigger + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandlerWrite;
+        if (support.nowNs() >= t_trigger + 3 * std.time.ns_per_s) return error.ConnectionWaitedForHandlerWrite;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    const gone_ms = (nowNs() - t_trigger) / std.time.ns_per_ms;
+    const gone_ms = (support.nowNs() - t_trigger) / std.time.ns_per_ms;
     while (!h1w_done.load(.acquire)) {
-        if (nowNs() >= t_trigger + 5 * std.time.ns_per_s) return error.HandlerNeverEnded;
+        if (support.nowNs() >= t_trigger + 5 * std.time.ns_per_s) return error.HandlerNeverEnded;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     std.debug.print("h1 blocked write {s}: connection gone after {d} ms; the write failed closed={} cause={d}\n", .{
@@ -2498,7 +2464,7 @@ fn h1BlockedWriteCase(transport: H1Transport) !void {
     h1w_closed.store(false, .release);
     h1w_cause.store(0, .release);
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runH1BlockedWrite, .{ rt, gpa, transport });
     try h.join();
@@ -2554,7 +2520,7 @@ const H1Exchange = struct {
         const w = try Wire.openAlpn(tsan_allocator.pageAllocator(), .h2c, c.port, null, "http/1.1");
         defer w.close();
         try w.send(c.req);
-        h1ReadUntil(w, c.want, nowNs() + client_deadline_ns) catch |err| switch (err) {
+        h1ReadUntil(w, c.want, support.nowNs() + client_deadline_ns) catch |err| switch (err) {
             error.ClosedBeforeExpected => {},
             else => return err,
         };
@@ -2635,9 +2601,9 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
                 first.release.store(true, .release);
                 starh2.test_sleep.joinThread(t1);
             }
-            const deadline = nowNs() + 5 * std.time.ns_per_s;
+            const deadline = support.nowNs() + 5 * std.time.ns_per_s;
             while (h1r_running.load(.acquire) != 1) {
-                if (nowNs() >= deadline) return error.HandlerNeverStarted;
+                if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
                 zio.sleep(.fromMilliseconds(5)) catch {};
             }
             var second: H1Exchange = .{ .port = port, .req = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n", .want = "connection: close\r\n\r\n" };
@@ -2667,7 +2633,7 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
 fn h1RefusalCase(kind: H1Refusal) !void {
     h1r_running.store(0, .release);
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runH1Refusal, .{ rt, gpa, kind });
     try h.join();
@@ -2760,11 +2726,11 @@ const H1Drainer = struct {
     }
 
     fn run(c: *H1Drainer) !void {
-        const deadline = nowNs() + 5 * std.time.ns_per_s;
+        const deadline = support.nowNs() + 5 * std.time.ns_per_s;
         const w = while (true) {
             break Wire.openAlpn(tsan_allocator.pageAllocator(), .tls, c.port, null, "http/1.1") catch |err| switch (err) {
                 error.Connect => {
-                    if (!c.connect_retry or nowNs() >= deadline) return err;
+                    if (!c.connect_retry or support.nowNs() >= deadline) return err;
                     starh2.test_sleep.threadSleepMs(2);
                     continue;
                 },
@@ -2844,7 +2810,7 @@ fn runH1MultiChunk(rt: *zio.Runtime, gpa: std.mem.Allocator, trigger: H1MultiTri
         if (client_thread) |t| starh2.test_sleep.joinThread(t);
         serve_deadline.join(&server, &serve_handle);
     }
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     if (trigger == .canceled_serve) {
         client.port = held_port;
     } else {
@@ -2854,7 +2820,7 @@ fn runH1MultiChunk(rt: *zio.Runtime, gpa: std.mem.Allocator, trigger: H1MultiTri
     client_thread = try std.Thread.spawn(.{}, H1Drainer.main, .{&client});
     while (!h1m_started.load(.acquire)) {
         if (client.done.load(.acquire)) return client.err orelse error.ClientEndedBeforeHandler;
-        if (nowNs() >= t0 + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
+        if (support.nowNs() >= t0 + 5 * std.time.ns_per_s) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
     // Let a few chunks go by, then end the connection under the write.
@@ -2872,7 +2838,7 @@ fn runH1MultiChunk(rt: *zio.Runtime, gpa: std.mem.Allocator, trigger: H1MultiTri
         .canceled_serve => server_mod.test_accept_spawn_gate.store(true, .release),
     }
     while (!h1m_done.load(.acquire)) {
-        if (nowNs() >= t0 + 10 * std.time.ns_per_s) return error.HandlerNeverEnded;
+        if (support.nowNs() >= t0 + 10 * std.time.ns_per_s) return error.HandlerNeverEnded;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
     // The write under test is one after at least one that went out whole.
@@ -2896,7 +2862,7 @@ fn h1MultiChunkCase(trigger: H1MultiTrigger) !void {
     const gpa = tsan_allocator.allocator();
     var tally: H1MultiTally = .{};
     for (0..h1m_rounds) |_| {
-        const rt = try newRuntime(gpa);
+        const rt = try support.newRuntime(gpa);
         defer rt.deinit();
         var h = try rt.spawn(runH1MultiChunk, .{ rt, gpa, trigger, &tally });
         try h.join();
@@ -2954,7 +2920,7 @@ const H1Resetter = struct {
             try w.send("GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
             // Even rounds: reset once the head is in, with the body still
             // being written. Odd rounds: reset at once.
-            if (i % 2 == 0) h1ReadUntil(w, "\r\n\r\n", nowNs() + client_deadline_ns) catch {};
+            if (i % 2 == 0) h1ReadUntil(w, "\r\n\r\n", support.nowNs() + client_deadline_ns) catch {};
             const lg: std.c.linger = .{ .onoff = 1, .linger = 0 };
             _ = std.c.setsockopt(w.fd, std.c.SOL.SOCKET, std.c.SO.LINGER, std.mem.asBytes(&lg), @sizeOf(std.c.linger));
         }
@@ -2993,9 +2959,9 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     starh2.test_sleep.joinThread(t);
     if (c.err) |err| return err;
     // Every reset connection is gone, and the server still serves.
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     while (server.active_connections.load(.acquire) != 0) {
-        if (nowNs() >= t0 + 5 * std.time.ns_per_s) return error.ResetConnectionsStayed;
+        if (support.nowNs() >= t0 + 5 * std.time.ns_per_s) return error.ResetConnectionsStayed;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     try h1ServedOk(port, .tls);
@@ -3012,7 +2978,7 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 test "h1 tls: clients that reset during a response do not crash the server (t-3759 round 2)" {
     const gpa = tsan_allocator.allocator();
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runH1Reset, .{ rt, gpa });
     try h.join();

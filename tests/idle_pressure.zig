@@ -40,10 +40,11 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const accounts = starh2.edge.accounts;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
@@ -75,12 +76,8 @@ fn pressured(n: usize) bool {
     return n -| 1 >= mark;
 }
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
 };
 
 fn testLimits() starh2.Limits {
@@ -267,96 +264,55 @@ const Client = struct {
 // ---------------------------------------------------------------------------
 // The test's side, on a zio task: it waits with zio.sleep.
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    /// Endpoint 0 on 127.0.0.1, endpoint 1 on ::1.
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, ep0: Tr, ep1: Tr) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        const tls_on = ep0 == .tls or ep0 == .tls_h1 or ep1 == .tls or ep1 == .tls_h1;
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tls_on) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
+/// Endpoint 0 on 127.0.0.1, endpoint 1 on ::1.
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, ep0: Tr, ep1: Tr) !void {
+    const tls_on = ep0 == .tls or ep0 == .tls_h1 or ep1 == .tls or ep1 == .tls_h1;
+    const eps = [2]starh2.EndpointConfig{
+        endpoint(ep0, try starh2.EndpointAddress.parseIp4("127.0.0.1", 0)),
+        endpoint(ep1, try starh2.EndpointAddress.parseIp6("::1", 0)),
+    };
+    try rig.start(rt, gpa, .{ .endpoints = &eps, .routes = &routes, .limits = testLimits(), .tls = tls_on, .release = null });
+}
+
+fn endpoint(tr: Tr, a: starh2.EndpointAddress) starh2.EndpointConfig {
+    return switch (tr) {
+        .h2c => .{ .h2c_prior_knowledge = .{ .address = a } },
+        .tls, .tls_h1 => .{ .tls = .{ .address = a } },
+        .h1c => .{ .h1c = .{ .address = a } },
+    };
+}
+
+/// Start `c` (registered in `started` before any wait, so it is joined
+/// on every exit) and wait until it could be idle and the server counts
+/// `want` connections, then a little longer as margin. Returns the
+/// count then.
+fn begin(rig: *Rig, started: *Started, c: *Client, want: usize) !usize {
+    try started.start(c);
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
+    while (!c.ready.load(.acquire) or rig.connections() < want) {
+        if (c.done.load(.acquire)) return c.err orelse error.ClientEndedEarly;
+        if (support.nowNs() >= deadline) {
+            std.debug.print("idle-pressure: {s} not ready with {d} connections (want {d})\n", .{ c.name, rig.connections(), want });
+            return error.StateNotReached;
         }
-        errdefer {
-            if (self.cert.len != 0) gpa.free(self.cert);
-            if (self.key.len != 0) gpa.free(self.key);
+        zio.sleep(.fromMilliseconds(2)) catch {};
+    }
+    zio.sleep(.fromMilliseconds(100)) catch {};
+    return rig.connections();
+}
+
+fn waitConnections(rig: *Rig, want: usize) !void {
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
+    while (rig.connections() != want) {
+        if (support.nowNs() >= deadline) {
+            std.debug.print("idle-pressure: {d} connections, want {d}\n", .{ rig.connections(), want });
+            return error.StateNotReached;
         }
-        const eps = [2]starh2.EndpointConfig{
-            endpoint(ep0, try starh2.EndpointAddress.parseIp4("127.0.0.1", 0)),
-            endpoint(ep1, try starh2.EndpointAddress.parseIp6("::1", 0)),
-        };
-        self.server = try starh2.Server.init(gpa, io, .{
-            .endpoints = &eps,
-            .routes = &routes,
-            .tls = tls_cfg,
-            .limits = testLimits(),
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
+        zio.sleep(.fromMilliseconds(2)) catch {};
     }
-
-    fn endpoint(tr: Tr, a: starh2.EndpointAddress) starh2.EndpointConfig {
-        return switch (tr) {
-            .h2c => .{ .h2c_prior_knowledge = .{ .address = a } },
-            .tls, .tls_h1 => .{ .tls = .{ .address = a } },
-            .h1c => .{ .h1c = .{ .address = a } },
-        };
-    }
-
-    fn port(self: *Rig, i: usize) u16 {
-        return self.server.localAddress(i).getPort();
-    }
-
-    fn connections(self: *Rig) usize {
-        return self.server.active_connections.load(.seq_cst);
-    }
-
-    fn stop(self: *Rig) void {
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-
-    /// Start `c` (registered in `started` before any wait, so it is joined
-    /// on every exit) and wait until it could be idle and the server counts
-    /// `want` connections, then a little longer as margin. Returns the
-    /// count then.
-    fn begin(self: *Rig, started: *Started, c: *Client, want: usize) !usize {
-        try started.start(c);
-        const deadline = nowNs() + 5 * std.time.ns_per_s;
-        while (!c.ready.load(.acquire) or self.connections() < want) {
-            if (c.done.load(.acquire)) return c.err orelse error.ClientEndedEarly;
-            if (nowNs() >= deadline) {
-                std.debug.print("idle-pressure: {s} not ready with {d} connections (want {d})\n", .{ c.name, self.connections(), want });
-                return error.StateNotReached;
-            }
-            zio.sleep(.fromMilliseconds(2)) catch {};
-        }
-        zio.sleep(.fromMilliseconds(100)) catch {};
-        return self.connections();
-    }
-
-    fn waitConnections(self: *Rig, want: usize) !void {
-        const deadline = nowNs() + 5 * std.time.ns_per_s;
-        while (self.connections() != want) {
-            if (nowNs() >= deadline) {
-                std.debug.print("idle-pressure: {d} connections, want {d}\n", .{ self.connections(), want });
-                return error.StateNotReached;
-            }
-            zio.sleep(.fromMilliseconds(2)) catch {};
-        }
-    }
-};
+}
 
 /// Every client thread a test started. `joinAll` runs on every exit
 /// (`defer`): a client's own deadlines bound how long it can run, so the
@@ -414,7 +370,7 @@ fn expectPressure(tr: Tr, comptime what: []const u8, n: usize, want: bool) !void
 
 fn h2Run(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, tr);
+    try startRig(&rig, rt, gpa, tr, tr);
     defer rig.stop();
     const p4 = rig.port(0);
     const p6 = rig.port(1);
@@ -423,12 +379,12 @@ fn h2Run(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
 
     // Control: alone on the server, never under pressure.
     var ctl: Client = .{ .gpa = gpa, .name = "control", .tr = tr, .v6 = false, .port = p4 };
-    const at_ctl = try rig.begin(&started, &ctl, 1);
+    const at_ctl = try begin(&rig, &started, &ctl, 1);
     try started.finish();
     std.debug.print("idle-pressure {t}: control {d} ms ({d} in all)\n", .{ tr, ctl.elapsed_ms, at_ctl });
     try expectPressure(tr, "control", at_ctl, false);
     try expectWindow(tr, &ctl, normal_ms, "no pressure: the normal limit");
-    try rig.waitConnections(0);
+    try waitConnections(&rig, 0);
 
     // A1, A2 and A4 go idle with fewer others than the mark and stay idle:
     // the accepted tail. A3 goes idle the same way, then makes a request
@@ -443,7 +399,7 @@ fn h2Run(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var b1: Client = .{ .gpa = gpa, .name = "B1 (idle under pressure)", .tr = tr, .v6 = true, .port = p6 };
     var b2: Client = .{ .gpa = gpa, .name = "B2 (idle under pressure)", .tr = tr, .v6 = true, .port = p6 };
     var at: [6]usize = undefined;
-    for ([_]*Client{ &a1, &a2, &a3, &a4, &b1, &b2 }, 0..) |c, i| at[i] = try rig.begin(&started, c, i + 1);
+    for ([_]*Client{ &a1, &a2, &a3, &a4, &b1, &b2 }, 0..) |c, i| at[i] = try begin(&rig, &started, c, i + 1);
     go.store(true, .release);
     try started.finish();
 
@@ -467,7 +423,7 @@ fn h2Run(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
 
 fn h2Reverse(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, tr);
+    try startRig(&rig, rt, gpa, tr, tr);
     defer rig.stop();
     var started: Started = .{};
     defer started.joinAll();
@@ -481,16 +437,16 @@ fn h2Reverse(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var fill: [mark]Client = undefined;
     for (&fill, 0..) |*f, i| {
         f.* = .{ .gpa = gpa, .name = "filler", .tr = tr, .v6 = false, .port = rig.port(0) };
-        _ = try rig.begin(&started, f, i + 1);
+        _ = try begin(&rig, &started, f, i + 1);
     }
     var c: Client = .{ .gpa = gpa, .name = "C (idle under pressure, then idle again after it)", .tr = tr, .v6 = true, .port = rig.port(1), .request_on = &go, .server_connections = &rig.server.active_connections };
-    const at = try rig.begin(&started, &c, mark + 1);
+    const at = try begin(&rig, &started, &c, mark + 1);
     const t_end_fill = nowNs();
     for (&fill) |*f| {
         f.closing.store(true, .release);
         _ = std.c.shutdown(f.fd.load(.acquire), std.c.SHUT.RDWR);
     }
-    try rig.waitConnections(1);
+    try waitConnections(&rig, 1);
     const fill_gone_ms = (nowNs() - t_end_fill) / ms;
     go.store(true, .release);
     try started.finish();
@@ -506,7 +462,7 @@ fn h2Reverse(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
 
 fn h2Teardown(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, tr);
+    try startRig(&rig, rt, gpa, tr, tr);
     defer rig.stop();
     var started: Started = .{};
     defer started.joinAll();
@@ -515,7 +471,7 @@ fn h2Teardown(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // Released on every exit, so the client's thread can end.
     defer release.store(true, .release);
     var c: Client = .{ .gpa = gpa, .name = "holder (keeps its socket open)", .tr = tr, .v6 = false, .port = rig.port(0), .hold = &release };
-    _ = try rig.begin(&started, &c, 1);
+    _ = try begin(&rig, &started, &c, 1);
     const goaway_deadline = nowNs() + (normal_ms + late_ms + 2000) * ms;
     while (!c.goaway_seen.load(.acquire)) {
         if (c.done.load(.acquire)) return c.err orelse error.ClientEndedEarly;
@@ -554,17 +510,17 @@ fn h1Run(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // HTTP/2 connections from 127.0.0.1 hold the server at the mark; the
     // HTTP/1.1 client is ::1, the first connection under pressure.
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, .h2c, tr);
+    try startRig(&rig, rt, gpa, .h2c, tr);
     defer rig.stop();
     var started: Started = .{};
     defer started.joinAll();
     var fill: [mark]Client = undefined;
     for (&fill, 0..) |*f, i| {
         f.* = .{ .gpa = gpa, .name = "filler", .tr = .h2c, .v6 = false, .port = rig.port(0) };
-        _ = try rig.begin(&started, f, i + 1);
+        _ = try begin(&rig, &started, f, i + 1);
     }
     var c: Client = .{ .gpa = gpa, .name = "keep-alive", .tr = tr, .v6 = true, .port = rig.port(1) };
-    const at = try rig.begin(&started, &c, mark + 1);
+    const at = try begin(&rig, &started, &c, mark + 1);
     try started.finish();
     std.debug.print("idle-pressure {t}: the wait for the next request closed after {d} ms with {d} connections in all (mark {d} of the others); field_block_timeout {d} ms, pressure limit {d} ms\n", .{ tr, c.elapsed_ms, at, mark, field_block_ms, short_ms });
     try expectPressure(tr, "the keep-alive connection", at, true);

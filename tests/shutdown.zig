@@ -6,6 +6,7 @@
 //! a child process, `tests/shutdown_child.zig`, which `build.zig` runs and
 //! checks; so do `deinit` on a live server and an accounting underflow.
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -15,7 +16,7 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 

@@ -1,6 +1,7 @@
 //! HTTP/1.1 edge-channel battery. Fixtures live in testdata/h1/.
 //! Every category prints `category=<name> fixtures=<n>` and a zero count fails (I8).
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -130,10 +131,6 @@ fn echo(_: *anyopaque, req: *const starh2.Request, resp: *starh2.CompleteRespons
 fn echoTask(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Response) anyerror!void {
     observed.record(req);
     try resp.send(200, &.{}, req.body);
-}
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
 }
 
 fn queryH(_: *anyopaque, req: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
@@ -308,9 +305,9 @@ fn uploadAbort(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) 
 
 fn routes() [24]starh2.Route {
     return .{
-        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .HEAD, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .OPTIONS, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .HEAD, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .OPTIONS, .path = "/", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
         .{ .method = .POST, .path = "/echo", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = echo } } },
         .{ .method = .GET, .path = "/echo", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = echo } } },
         .{ .method = .POST, .path = "/echo-task", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = echoTask } } },
@@ -330,8 +327,8 @@ fn routes() [24]starh2.Route {
         .{ .method = .GET, .path = "/task-err-after", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = taskErrAfter } } },
         .{ .method = .GET, .path = "/sse-abort", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = sseAbort } } },
         .{ .method = .POST, .path = "/upload", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = uploadAbort, .stream_request = true } } },
-        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
-        .{ .method = .HEAD, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+        .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
+        .{ .method = .HEAD, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     };
 }
 

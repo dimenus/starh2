@@ -4,6 +4,7 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const dummy: u8 = 0;
 const frame = starh2.core.frame;
@@ -13,14 +14,6 @@ const token_early = "data: token-early\n\n";
 const token_late = "data: token-late\n\n";
 
 var t3_err: std.atomic.Value(u8) = .init(0);
-
-fn writeAllStream(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = try stream.write(bytes[off..], .none);
-        off += n;
-    }
-}
 
 const Capture = struct {
     gpa: std.mem.Allocator,
@@ -162,7 +155,7 @@ test "T1: 1 executor, ingest stays ready, waitUntil fires" {
                     defer stream.close();
                     const hello = try h2c.buildClientHello(a, "/sse-token");
                     defer a.free(hello);
-                    try writeAllStream(stream, hello);
+                    try support.writeAll(stream, hello);
 
                     var cap = try Capture.init(a);
                     defer cap.deinit();
@@ -173,7 +166,7 @@ test "T1: 1 executor, ingest stays ready, waitUntil fires" {
                         var req: std.ArrayList(u8) = .empty;
                         defer req.deinit(a);
                         try h2c.appendHeaders(a, &req, sid, "/", true);
-                        try writeAllStream(stream, req.items);
+                        try support.writeAll(stream, req.items);
                         sid += 2;
                         const n = stream.read(&buf, .{ .duration = .fromMilliseconds(5) }) catch |err| switch (err) {
                             error.Timeout => 0,
@@ -213,7 +206,7 @@ test "T2: two deadlines keep order; RST of one does not strand the other" {
                     defer wire.deinit(a);
                     try h2c.appendHeaders(a, &wire, 1, "/early", true);
                     try h2c.appendHeaders(a, &wire, 3, "/late", true);
-                    try writeAllStream(stream, wire.items);
+                    try support.writeAll(stream, wire.items);
 
                     var cap = try Capture.init(a);
                     defer cap.deinit();
@@ -231,7 +224,7 @@ test "T2: two deadlines keep order; RST of one does not strand the other" {
 
                     var rst: [13]u8 = undefined;
                     const rn = try frame.Serializer.rstStream(&rst, 1, .cancel);
-                    try writeAllStream(stream, rst[0..rn]);
+                    try support.writeAll(stream, rst[0..rn]);
 
                     const t1 = zio.Timestamp.now(.monotonic).toNanoseconds();
                     while (zio.Timestamp.now(.monotonic).toNanoseconds() -% t1 < 80 * std.time.ns_per_ms) {
@@ -273,7 +266,7 @@ test "T3: terminal during waitUntil returns exact error and frees the heap" {
                     defer stream.close();
                     const hello = try h2c.buildClientHello(a, "/far");
                     defer a.free(hello);
-                    try writeAllStream(stream, hello);
+                    try support.writeAll(stream, hello);
 
                     var cap = try Capture.init(a);
                     defer cap.deinit();
@@ -298,7 +291,7 @@ test "T3: terminal during waitUntil returns exact error and frees the heap" {
 
                     var rst: [13]u8 = undefined;
                     const rn = try frame.Serializer.rstStream(&rst, 1, .cancel);
-                    try writeAllStream(stream, rst[0..rn]);
+                    try support.writeAll(stream, rst[0..rn]);
 
                     waited = 0;
                     while (waited < 3000) : (waited += 10) {
@@ -425,7 +418,7 @@ test "T4: deadline slack rounds the wait up, and never holds back a late handler
                 defer stream.close();
                 const hello = try h2c.buildClientHello(a, "/slack");
                 defer a.free(hello);
-                try writeAllStream(stream, hello);
+                try support.writeAll(stream, hello);
                 try t4ReadUntilToken(stream);
                 try t4Check();
             }
@@ -435,7 +428,7 @@ test "T4: deadline slack rounds the wait up, and never holds back a late handler
                 const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", server.localAddress(1).getPort());
                 var stream = try peer.connect(.{});
                 defer stream.close();
-                try writeAllStream(stream, "GET /slack HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                try support.writeAll(stream, "GET /slack HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
                 try t4ReadUntilToken(stream);
                 try t4Check();
             }
@@ -512,7 +505,7 @@ test "T5: a deadline before zero returns at once on both wait paths (h2c and h1c
                 defer stream.close();
                 const hello = try h2c.buildClientHello(a, "/past");
                 defer a.free(hello);
-                try writeAllStream(stream, hello);
+                try support.writeAll(stream, hello);
                 try t5ReadUntilToken(stream);
                 try std.testing.expect(t5_wait_ns.load(.acquire) < 100 * std.time.ns_per_ms);
             }
@@ -521,7 +514,7 @@ test "T5: a deadline before zero returns at once on both wait paths (h2c and h1c
                 const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", server.localAddress(1).getPort());
                 var stream = try peer.connect(.{});
                 defer stream.close();
-                try writeAllStream(stream, "GET /past HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                try support.writeAll(stream, "GET /past HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
                 try t5ReadUntilToken(stream);
                 try std.testing.expect(t5_wait_ns.load(.acquire) < 100 * std.time.ns_per_ms);
             }
@@ -624,7 +617,7 @@ test "T6: a handler write that starts a response-rate clock wakes the parked act
             // peer from its first byte.
             const hello = try h2c.buildClientHelloWindow(a, "/late", 1, 0, &.{});
             defer a.free(hello);
-            try writeAllStream(stream, hello);
+            try support.writeAll(stream, hello);
 
             var cap = try Capture.init(a);
             defer cap.deinit();

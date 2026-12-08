@@ -15,6 +15,7 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const hpack = starh2.core.hpack;
@@ -23,7 +24,7 @@ const conn_mod = starh2.edge.connection;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
@@ -77,67 +78,15 @@ const routes = [_]starh2.Route{
 // ---------------------------------------------------------------------------
 // The server.
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, limits: starh2.Limits) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tr == .tls) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        errdefer {
-            if (self.cert.len != 0) gpa.free(self.cert);
-            if (self.key.len != 0) gpa.free(self.key);
-        }
-        const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        const ep: starh2.EndpointConfig = switch (tr) {
-            .h2c => .{ .h2c_prior_knowledge = .{ .address = a4 } },
-            .tls => .{ .tls = .{ .address = a4 } },
-        };
-        self.server = try starh2.Server.init(gpa, io, .{ .endpoints = &.{ep}, .routes = &routes, .tls = tls_cfg, .limits = limits });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
-
-    fn port(self: *Rig) u16 {
-        return self.server.localAddress(0).getPort();
-    }
-
-    fn stop(self: *Rig) void {
-        release.store(true, .release);
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-};
-
-fn testLimits() starh2.Limits {
-    var l = starh2.Limits.defaults;
-    l.graceful_drain_timeout_ns = 300 * ms;
-    return l;
-}
-
-fn runIn(comptime f: anytype, executors: u8, tr: Transport) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(executors) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa, tr });
-    try h.join();
-}
-
-fn blocking(comptime f: anytype, args: anytype) !void {
-    var h = try zio.spawnBlocking(f, args);
-    return h.join();
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, limits: starh2.Limits) !void {
+    const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    const ep: starh2.EndpointConfig = switch (tr) {
+        .h2c => .{ .h2c_prior_knowledge = .{ .address = a4 } },
+        .tls => .{ .tls = .{ .address = a4 } },
+    };
+    try rig.start(rt, gpa, .{ .endpoints = &.{ep}, .routes = &routes, .limits = limits, .tls = tr == .tls, .release = &release });
 }
 
 fn expectExactly(comptime what: []const u8, got: anytype, want: anytype) !void {
@@ -341,13 +290,13 @@ fn floodInner(gpa: std.mem.Allocator, tr: Transport, port: u16, kind: FloodKind,
 /// client is served before and after.
 fn bodylessFloods(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, testLimits());
+    try startRig(&rig, rt, gpa, tr, support.shortDrainLimits());
     defer rig.stop();
     inline for (.{ FloodKind.empty, FloodKind.all_padding, FloodKind.closed_stream }) |kind| {
         var r: Flood = .{};
-        try blocking(floodClient, .{ gpa, tr, rig.port(), kind, 5_000, &r });
+        try support.blocking(floodClient, .{ gpa, tr, rig.port(0), kind, 5_000, &r });
         var ok = false;
-        try blocking(goodGet, .{ gpa, tr, rig.port(), &ok });
+        try support.blocking(goodGet, .{ gpa, tr, rig.port(0), &ok });
         std.debug.print("protocol work flood ({s}) {s}: ended {s} code {d} after {d} ms and {d} frames sent; a second client served 200: {}; err {?}\n", .{ @tagName(tr), @tagName(kind), @tagName(r.end), r.code, r.elapsed_ms, r.frames, ok, r.err });
         try std.testing.expect(r.err == null);
         try expectExactly("the flood's end (goaway)", @backingInt(r.end), @backingInt(End.goaway));
@@ -364,10 +313,10 @@ fn floodsH2c(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "flood of zero-length DATA and of DATA on a closed stream ends with GOAWAY ENHANCE_YOUR_CALM (h2c)" {
-    try runIn(floodsH2c, 2, .h2c);
+    try support.runIn(2, floodsH2c, .{.h2c});
 }
 test "flood of zero-length DATA and of DATA on a closed stream ends with GOAWAY ENHANCE_YOUR_CALM (TLS)" {
-    try runIn(floodsH2c, 2, .tls);
+    try support.runIn(2, floodsH2c, .{.tls});
 }
 
 /// 1-byte DATA as fast as flow control allows, on one executor. It is not
@@ -377,11 +326,11 @@ test "flood of zero-length DATA and of DATA on a closed stream ends with GOAWAY 
 /// rate rule (240 B/s) does not end it: the flood delivers far more.
 fn oneByteFlood(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    const limits = testLimits();
-    try rig.start(rt, gpa, tr, limits);
+    const limits = support.shortDrainLimits();
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var r: Flood = .{};
-    try blocking(floodClient, .{ gpa, tr, rig.port(), FloodKind.one_byte, 20_000, &r });
+    try support.blocking(floodClient, .{ gpa, tr, rig.port(0), FloodKind.one_byte, 20_000, &r });
     const per_frame_ns = if (r.frames == 0) 0 else r.elapsed_ms * ms / r.frames;
     std.debug.print("protocol work 1-byte flood ({s}, one executor): ended {s} after {d} ms; {d} frames ({d} body bytes) sent before the end was read, about {d} ns a frame; the body cap is {d} bytes; err {?}\n", .{ @tagName(tr), @tagName(r.end), r.elapsed_ms, r.frames, r.body_bytes, per_frame_ns, limits.request_body_bytes, r.err });
     try std.testing.expect(r.err == null);
@@ -391,10 +340,10 @@ fn oneByteFlood(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a 1-byte DATA flood on one executor ends at the stream's body cap, and what it costs (h2c)" {
-    try runIn(oneByteFlood, 1, .h2c);
+    try support.runIn(1, oneByteFlood, .{.h2c});
 }
 test "a 1-byte DATA flood on one executor ends at the stream's body cap, and what it costs (TLS)" {
-    try runIn(oneByteFlood, 1, .tls);
+    try support.runIn(1, oneByteFlood, .{.tls});
 }
 
 /// The 1-byte flood, going on after the 413. The server resets the stream
@@ -404,11 +353,11 @@ test "a 1-byte DATA flood on one executor ends at the stream's body cap, and wha
 /// frames and the time from the RST to the GOAWAY.
 fn floodAfterAnswer(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    const limits = testLimits();
-    try rig.start(rt, gpa, tr, limits);
+    const limits = support.shortDrainLimits();
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var r: Flood = .{};
-    try blocking(floodClient, .{ gpa, tr, rig.port(), FloodKind.one_byte_on, 5_000, &r });
+    try support.blocking(floodClient, .{ gpa, tr, rig.port(0), FloodKind.one_byte_on, 5_000, &r });
     std.debug.print("protocol work flood after the 413 ({s}, one executor): answered after {d} ms and {d} frames; stream reset code {?d} after {d} ms and {d} frames (after the answer: {}); ended {s} code {d} after {d} ms and {d} frames, {d} ms and {d} frames after the reset; err {?}\n", .{
         @tagName(tr), r.answered_ms, r.answered_frames, r.rst_code, r.rst_ms, r.rst_frames, r.rst_after_answer, @tagName(r.end), r.code, r.elapsed_ms, r.frames, r.elapsed_ms -| r.rst_ms, r.frames -| r.rst_frames, r.err,
     });
@@ -423,10 +372,10 @@ fn floodAfterAnswer(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !vo
 }
 
 test "a 1-byte DATA flood that goes on after its 413 meets RST_STREAM NO_ERROR, then GOAWAY ENHANCE_YOUR_CALM (h2c)" {
-    try runIn(floodAfterAnswer, 1, .h2c);
+    try support.runIn(1, floodAfterAnswer, .{.h2c});
 }
 test "a 1-byte DATA flood that goes on after its 413 meets RST_STREAM NO_ERROR, then GOAWAY ENHANCE_YOUR_CALM (TLS)" {
-    try runIn(floodAfterAnswer, 1, .tls);
+    try support.runIn(1, floodAfterAnswer, .{.tls});
 }
 
 const RefusedResult = struct {
@@ -472,12 +421,12 @@ fn refusedInner(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *RefusedRes
 /// RST_STREAM NO_ERROR, and its connection serves the next request.
 fn refusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.request_body_bytes = 16 * kib;
-    try rig.start(rt, gpa, tr, limits);
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var r: RefusedResult = .{};
-    try blocking(refusedClient, .{ gpa, tr, rig.port(), &r });
+    try support.blocking(refusedClient, .{ gpa, tr, rig.port(0), &r });
     std.debug.print("protocol work refused upload ({s}): 32000 bytes against a 16 KiB cap: status {?d}, then rst {?d}; next request on the connection: status {?d}; GOAWAY {} closed {}; err {?}\n", .{
         @tagName(tr), r.seen.status[0], r.seen.rst[0], r.seen.status[1], r.seen.goaway, r.seen.closed, r.err,
     });
@@ -492,10 +441,10 @@ fn refusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void 
 }
 
 test "a refused upload that stops sending gets its 413 and RST_STREAM NO_ERROR, and its connection serves the next request (h2c)" {
-    try runIn(refusedUpload, 2, .h2c);
+    try support.runIn(2, refusedUpload, .{.h2c});
 }
 test "a refused upload that stops sending gets its 413 and RST_STREAM NO_ERROR, and its connection serves the next request (TLS)" {
-    try runIn(refusedUpload, 2, .tls);
+    try support.runIn(2, refusedUpload, .{.tls});
 }
 
 fn holdEmit(on: bool) void {
@@ -559,13 +508,13 @@ fn heldRefusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !v
     }
     const waited0 = resetWaited();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.request_body_bytes = 16 * kib;
-    try rig.start(rt, gpa, tr, limits);
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     defer holdEmit(false);
     var r: RefusedResult = .{};
-    try blocking(heldRefusedClient, .{ gpa, tr, rig.port(), &r });
+    try support.blocking(heldRefusedClient, .{ gpa, tr, rig.port(0), &r });
     const waited = resetWaited() - waited0;
     std.debug.print("protocol work refused upload, drain held ({s}): during the hold HEADERS {d} RST {d}, reset sweeps that found the 413 queued {d}; then status {?d} (HEADERS {d}), rst {?d} x{d}; next request: status {?d}; GOAWAY {} closed {}; err {?}\n", .{
         @tagName(tr), r.held_headers, r.held_rst, waited, r.seen.status[0], r.seen.headers[0], r.seen.rst[0], r.seen.rst_n[0], r.seen.status[1], r.seen.goaway, r.seen.closed, r.err,
@@ -587,10 +536,10 @@ fn heldRefusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !v
 }
 
 test "a 413 still queued when its turn ends goes out before its RST_STREAM NO_ERROR (h2c)" {
-    try runIn(heldRefusedUpload, 2, .h2c);
+    try support.runIn(2, heldRefusedUpload, .{.h2c});
 }
 test "a 413 still queued when its turn ends goes out before its RST_STREAM NO_ERROR (TLS)" {
-    try runIn(heldRefusedUpload, 2, .tls);
+    try support.runIn(2, heldRefusedUpload, .{.tls});
 }
 
 /// A well-behaved GET on a connection of its own: true when answered 200.
@@ -702,10 +651,10 @@ fn runInner(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *RunResult) !vo
 /// END_STREAM DATA on a live stream is not charged, so none meets the bucket.
 fn endStreamRun(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, testLimits());
+    try startRig(&rig, rt, gpa, tr, support.shortDrainLimits());
     defer rig.stop();
     var r: RunResult = .{};
-    try blocking(runClient, .{ gpa, tr, rig.port(), &r });
+    try support.blocking(runClient, .{ gpa, tr, rig.port(0), &r });
     const per_s = if (r.elapsed_ms == 0) 0 else r.ok * 1000 / r.elapsed_ms;
     std.debug.print("protocol work empty END_STREAM run ({s}): {d} requests sent on one connection, {d} answered 200, {d} otherwise, in {d} ms ({d} a second); GOAWAY {} code {d}; err {?}\n", .{ @tagName(tr), r.sent, r.ok, r.not_ok, r.elapsed_ms, per_s, r.goaway, r.goaway_code, r.err });
     try std.testing.expect(r.err == null);
@@ -720,10 +669,10 @@ fn endStreamRun(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "20,000 requests ending in an empty END_STREAM DATA, well above 1,000 a second on one connection, get no GOAWAY (h2c)" {
-    try runIn(endStreamRun, 2, .h2c);
+    try support.runIn(2, endStreamRun, .{.h2c});
 }
 test "20,000 requests ending in an empty END_STREAM DATA, well above 1,000 a second on one connection, get no GOAWAY (TLS)" {
-    try runIn(endStreamRun, 2, .tls);
+    try support.runIn(2, endStreamRun, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -792,10 +741,10 @@ fn pageInner(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *PageResult) !
 
 fn browserLoad(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, testLimits());
+    try startRig(&rig, rt, gpa, tr, support.shortDrainLimits());
     defer rig.stop();
     var r: PageResult = .{};
-    try blocking(pageLoads, .{ gpa, tr, rig.port(), &r });
+    try support.blocking(pageLoads, .{ gpa, tr, rig.port(0), &r });
     std.debug.print("protocol work browser load ({s}): {d} page loads of {d} streams on one connection: {d} answered, {d} empty END_STREAM DATA sent, GOAWAY {}; err {?}\n", .{ @tagName(tr), page_loads, page_streams, r.answered, r.empty_data, r.goaway, r.err });
     try std.testing.expect(r.err == null);
     try std.testing.expect(!r.goaway);
@@ -803,10 +752,10 @@ fn browserLoad(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a browser loading a Datastar page fifty times on one connection never meets the bucket (h2c)" {
-    try runIn(browserLoad, 2, .h2c);
+    try support.runIn(2, browserLoad, .{.h2c});
 }
 test "a browser loading a Datastar page fifty times on one connection never meets the bucket (TLS)" {
-    try runIn(browserLoad, 2, .tls);
+    try support.runIn(2, browserLoad, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -877,15 +826,15 @@ fn padInner(gpa: std.mem.Allocator, tr: Transport, port: u16, padded: bool, limi
 }
 
 fn padding(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.request_body_min_rate_grace_ns = 1 * std.time.ns_per_s;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, limits);
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var pad: PadResult = .{};
     var plain: PadResult = .{};
-    try blocking(padClient, .{ gpa, tr, rig.port(), true, 3_000, &pad });
-    try blocking(padClient, .{ gpa, tr, rig.port(), false, 3_000, &plain });
+    try support.blocking(padClient, .{ gpa, tr, rig.port(0), true, 3_000, &pad });
+    try support.blocking(padClient, .{ gpa, tr, rig.port(0), false, 3_000, &plain });
     std.debug.print("protocol work padding ({s}): 251 bytes of DATA payload every 100 ms, rate 240 B/s after a 1 s grace: padded (1 body byte each) ended {s} code {d} at {d} ms; unpadded (251 body bytes each) ended {s} at {d} ms; errs {?} {?}\n", .{ @tagName(tr), @tagName(pad.end), pad.code, pad.elapsed_ms, @tagName(plain.end), plain.elapsed_ms, pad.err, plain.err });
     try std.testing.expect(pad.err == null and plain.err == null);
     try expectExactly("the padded body's end (reset)", @backingInt(pad.end), @backingInt(End.rst));
@@ -896,10 +845,10 @@ fn padding(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a padded body does not satisfy the body minimum rate; the same bytes as body do (h2c)" {
-    try runIn(padding, 2, .h2c);
+    try support.runIn(2, padding, .{.h2c});
 }
 test "a padded body does not satisfy the body minimum rate; the same bytes as body do (TLS)" {
-    try runIn(padding, 2, .tls);
+    try support.runIn(2, padding, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -913,13 +862,9 @@ fn waitStarted(n: usize, timeout_ms: u64) bool {
     const deadline = nowNs() + timeout_ms * ms;
     while (started.load(.acquire) < n) {
         if (nowNs() >= deadline) return false;
-        osSleepMs(1);
+        support.sleepMs(1);
     }
     return true;
-}
-
-fn osSleepMs(n: u64) void {
-    starh2.test_sleep.threadSleepMs(n);
 }
 
 /// What one connection saw, frame by frame.
@@ -996,7 +941,7 @@ const block = 64 * kib;
 /// 3 slots, and a connection whose request memory holds 5 first blocks: 3
 /// running requests and 2 parked fill it.
 fn parkLimits() starh2.Limits {
-    var l = testLimits();
+    var l = support.shortDrainLimits();
     l.max_streams_per_connection = 3;
     l.request_bytes_per_server = 4 * 1024 * kib;
     l.request_bytes_per_connection = 5 * block;
@@ -1034,7 +979,7 @@ fn heldIs(rig: *Rig, want: usize, timeout_ms: u64) bool {
     const deadline = nowNs() + timeout_ms * ms;
     while (rig.server.requests.held_bytes.load(.acquire) != want) {
         if (nowNs() >= deadline) return false;
-        osSleepMs(1);
+        support.sleepMs(1);
     }
     return true;
 }
@@ -1061,7 +1006,7 @@ fn routeBytes(rig: *Rig) usize {
 /// still be in it. Then the slots free: 5, 7 and 13 are answered, 9 and 11
 /// never.
 fn parkInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, r: *ParkResult) !void {
-    const w = try openQuick(gpa, tr, rig.port());
+    const w = try openQuick(gpa, tr, rig.port(0));
     defer w.close();
     var dec = try hpack.Decoder.init(gpa);
     defer dec.deinit();
@@ -1106,11 +1051,11 @@ fn parkInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, r: *ParkResult) !
 fn parkedLease(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     resetHandlers();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, parkLimits());
+    try startRig(&rig, rt, gpa, tr, parkLimits());
     defer rig.stop();
     const p0 = parkedReleased();
     var r: ParkResult = .{};
-    try blocking(parkClient, .{ gpa, tr, &rig, &r });
+    try support.blocking(parkClient, .{ gpa, tr, &rig, &r });
     const d = nowNs() + 3 * std.time.ns_per_s;
     while (rig.server.accounting.task_handlers.load(.acquire) != 0 and nowNs() < d) zio.sleep(.fromMilliseconds(2)) catch {};
     std.debug.print("protocol work parked lease ({s}): 3 running (2 of their streams reset) + 7 and 9 parked hold {d} KiB; 9 reset behind 7: {d} KiB {d} ms later, with {d} handlers ended (client {d} KiB, route {d} KiB); 11 parks: {d} KiB; 11 reset: {d} KiB; 13 parks: {d} KiB; released on RST {d}; answers 5:{?d} 7:{?d} 13:{?d} (9 and 11 never: {?d} {?d}, resets {?d} {?d}); err {?}\n", .{
@@ -1139,10 +1084,10 @@ fn parkedLease(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a parked request whose stream is reset gives its lease back at once, before any slot frees, and only once (h2c)" {
-    try runIn(parkedLease, 2, .h2c);
+    try support.runIn(2, parkedLease, .{.h2c});
 }
 test "a parked request whose stream is reset gives its lease back at once, before any slot frees, and only once (TLS)" {
-    try runIn(parkedLease, 2, .tls);
+    try support.runIn(2, parkedLease, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1131,7 @@ fn waitClient(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, r: *WaitResult) 
 /// a limit later, and its lease must come back; then the slots free, and 7 is
 /// not answered again.
 fn waitInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, r: *WaitResult) !void {
-    const w = try openQuick(gpa, tr, rig.port());
+    const w = try openQuick(gpa, tr, rig.port(0));
     defer w.close();
     var dec = try hpack.Decoder.init(gpa);
     defer dec.deinit();
@@ -1220,12 +1165,12 @@ fn waitInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, r: *WaitResult) !
 fn parkedWait(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     resetHandlers();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, waitLimits());
+    try startRig(&rig, rt, gpa, tr, waitLimits());
     defer rig.stop();
     const e0 = parkedExpired();
     const p0 = parkedReleased();
     var r: WaitResult = .{};
-    try blocking(waitClient, .{ gpa, tr, &rig, &r });
+    try support.blocking(waitClient, .{ gpa, tr, &rig, &r });
     const d = nowNs() + 3 * std.time.ns_per_s;
     while (rig.server.accounting.task_handlers.load(.acquire) != 0 and nowNs() < d) zio.sleep(.fromMilliseconds(2)) catch {};
     std.debug.print("protocol work parked wait ({s}): 3 slots held by handlers that ignore cancel, every stream reset, 7 parked ({d} KiB held), wait limit {d} ms: 7 got status {?d} (HEADERS {d}, rst {?d}) {d} ms after it was sent; then {d} KiB held (client {d} KiB, route {d} KiB), {d} handlers ended; expired {d}, released on RST {d}; err {?}\n", .{
@@ -1256,10 +1201,10 @@ fn parkedWait(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "a parked request that no slot frees for is answered 503 after the wait limit, and its lease released once (h2c)" {
-    try runIn(parkedWait, 2, .h2c);
+    try support.runIn(2, parkedWait, .{.h2c});
 }
 test "a parked request that no slot frees for is answered 503 after the wait limit, and its lease released once (TLS)" {
-    try runIn(parkedWait, 2, .tls);
+    try support.runIn(2, parkedWait, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,12 +1289,12 @@ fn crossInner(gpa: std.mem.Allocator, tr: Transport, port: u16, how: Cross, r: *
 /// upload's stream gets one 413 and one RST, and the connection stays up.
 fn crossRst(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, how: Cross) !void {
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.request_body_bytes = 16 * kib;
-    try rig.start(rt, gpa, tr, limits);
+    try startRig(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var r: RefusedResult = .{};
-    try blocking(crossClient, .{ gpa, tr, rig.port(), how, &r });
+    try support.blocking(crossClient, .{ gpa, tr, rig.port(0), how, &r });
     std.debug.print("protocol work trailers crossing the RST ({s}, {s}): upload status {?d} (HEADERS {d}), rst {?d} x{d}; next request (uses the trailers' HPACK entry): status {?d}; GOAWAY {} code {d}, closed {}; err {?}\n", .{
         @tagName(tr), @tagName(how), r.seen.status[0], r.seen.headers[0], r.seen.rst[0], r.seen.rst_n[0], r.seen.status[1], r.seen.goaway, r.seen.goaway_code, r.seen.closed, r.err,
     });
@@ -1373,22 +1318,22 @@ fn crossResetMidBlock(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !
 }
 
 test "trailers that cross the RST after a 413 are decoded and dropped; the connection stays up (h2c)" {
-    try runIn(crossAfterRst, 2, .h2c);
+    try support.runIn(2, crossAfterRst, .{.h2c});
 }
 test "trailers that cross the RST after a 413 are decoded and dropped; the connection stays up (TLS)" {
-    try runIn(crossAfterRst, 2, .tls);
+    try support.runIn(2, crossAfterRst, .{.tls});
 }
 test "fragmented trailers that cross the RST after a 413 are decoded and dropped (h2c)" {
-    try runIn(crossAfterRstFragmented, 2, .h2c);
+    try support.runIn(2, crossAfterRstFragmented, .{.h2c});
 }
 test "fragmented trailers that cross the RST after a 413 are decoded and dropped (TLS)" {
-    try runIn(crossAfterRstFragmented, 2, .tls);
+    try support.runIn(2, crossAfterRstFragmented, .{.tls});
 }
 test "a stream reset inside its open trailer block gets one RST, and the block is decoded and dropped (h2c)" {
-    try runIn(crossResetMidBlock, 2, .h2c);
+    try support.runIn(2, crossResetMidBlock, .{.h2c});
 }
 test "a stream reset inside its open trailer block gets one RST, and the block is decoded and dropped (TLS)" {
-    try runIn(crossResetMidBlock, 2, .tls);
+    try support.runIn(2, crossResetMidBlock, .{.tls});
 }
 
 const PeerClosed = enum {
@@ -1436,11 +1381,11 @@ fn peerClosedInner(gpa: std.mem.Allocator, tr: Transport, port: u16, how: PeerCl
 /// 5.1/12). Only a stream this side reset discards it.
 fn peerClosedHeaders(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, testLimits());
+    try startRig(&rig, rt, gpa, tr, support.shortDrainLimits());
     defer rig.stop();
     inline for (.{ PeerClosed.peer_reset, PeerClosed.ended }) |how| {
         var r: RefusedResult = .{};
-        try blocking(peerClosedClient, .{ gpa, tr, rig.port(), how, &r });
+        try support.blocking(peerClosedClient, .{ gpa, tr, rig.port(0), how, &r });
         std.debug.print("protocol work HEADERS on a stream the peer closed ({s}, {s}): GOAWAY {} code {d}; err {?}\n", .{ @tagName(tr), @tagName(how), r.seen.goaway, r.seen.goaway_code, r.err });
         try std.testing.expect(r.err == null);
         try std.testing.expect(r.seen.goaway);
@@ -1449,10 +1394,10 @@ fn peerClosedHeaders(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !v
 }
 
 test "HEADERS on a stream the peer reset or ended is still a connection error STREAM_CLOSED (h2c)" {
-    try runIn(peerClosedHeaders, 2, .h2c);
+    try support.runIn(2, peerClosedHeaders, .{.h2c});
 }
 test "HEADERS on a stream the peer reset or ended is still a connection error STREAM_CLOSED (TLS)" {
-    try runIn(peerClosedHeaders, 2, .tls);
+    try support.runIn(2, peerClosedHeaders, .{.tls});
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,7 +1422,7 @@ fn lateClient(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: LateData, r
 /// holds the response. Then a DATA on that stream, which RFC 9113 section
 /// 5.1 makes a stream error STREAM_CLOSED. Then a GET / on stream 3.
 fn lateInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: LateData, r: *LateResult) !void {
-    const w = try openQuick(gpa, tr, rig.port());
+    const w = try openQuick(gpa, tr, rig.port(0));
     defer w.close();
     var dec = try hpack.Decoder.init(gpa);
     defer dec.deinit();
@@ -1504,10 +1449,10 @@ fn lateInner(gpa: std.mem.Allocator, tr: Transport, rig: *Rig, how: LateData, r:
 fn lateData(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, how: LateData) !void {
     resetHandlers();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, tr, testLimits());
+    try startRig(&rig, rt, gpa, tr, support.shortDrainLimits());
     defer rig.stop();
     var r: LateResult = .{};
-    try blocking(lateClient, .{ gpa, tr, &rig, how, &r });
+    try support.blocking(lateClient, .{ gpa, tr, &rig, how, &r });
     // Let the held handler go; it must return on its own.
     release.store(true, .release);
     const d = nowNs() + 3 * std.time.ns_per_s;
@@ -1539,14 +1484,14 @@ fn lateBody(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
 }
 
 test "an empty DATA on a dispatched request's stream is RST STREAM_CLOSED, and nothing else is harmed (h2c)" {
-    try runIn(lateEmpty, 2, .h2c);
+    try support.runIn(2, lateEmpty, .{.h2c});
 }
 test "an empty DATA on a dispatched request's stream is RST STREAM_CLOSED, and nothing else is harmed (TLS)" {
-    try runIn(lateEmpty, 2, .tls);
+    try support.runIn(2, lateEmpty, .{.tls});
 }
 test "a DATA with a body on a dispatched request's stream is RST STREAM_CLOSED, and nothing else is harmed (h2c)" {
-    try runIn(lateBody, 2, .h2c);
+    try support.runIn(2, lateBody, .{.h2c});
 }
 test "a DATA with a body on a dispatched request's stream is RST STREAM_CLOSED, and nothing else is harmed (TLS)" {
-    try runIn(lateBody, 2, .tls);
+    try support.runIn(2, lateBody, .{.tls});
 }

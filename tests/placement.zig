@@ -10,6 +10,7 @@
 //! Under work_stealing the same scenarios run, but the placement is `.auto` by
 //! design and the check is compiled out, so those builds assert that instead.
 const std = @import("std");
+const support = @import("support.zig");
 /// Under ThreadSanitizer, allocators that never call `mremap` (t-3837).
 const tsan_allocator = @import("tsan_allocator.zig");
 const zio = @import("zio");
@@ -21,17 +22,6 @@ const conn_mod = starh2.edge.connection;
 const pinned = conn_mod.zio_scheduling == .pinned;
 
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        off += try stream.write(bytes[off..], .none);
-    }
-}
 
 fn hangSse(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerror!void {
     var body = try resp.startSse(&.{});
@@ -73,11 +63,11 @@ fn runH2cSsePlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     while (i < sse_streams) : (i += 1) {
         try h2c.appendHeaders(gpa, &wire, @intCast(1 + 2 * i), "/sse", true);
     }
-    try writeAll(stream, wire.items);
+    try support.writeAll(stream, wire.items);
 
-    const deadline = nowNs() +% 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (server.accounting.active_streams.load(.acquire) < sse_streams) {
-        if (nowNs() >= deadline) return error.SseStreamsNotOpen;
+        if (support.nowNs() >= deadline) return error.SseStreamsNotOpen;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 
@@ -214,21 +204,21 @@ fn runH1HandlerPlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // round-robin, so over two executors one of them must land away from the
     // connection; with only one spawn, `.auto` can match by luck.
     var quick_buf: [512]u8 = undefined;
-    try writeAll(client, "GET /quick HTTP/1.1\r\nHost: t\r\n\r\n");
+    try support.writeAll(client, "GET /quick HTTP/1.1\r\nHost: t\r\n\r\n");
     try readUntilSuffix(client, &quick_buf, "quick");
-    try writeAll(client, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n");
+    try support.writeAll(client, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n");
 
-    var deadline = nowNs() +% 5 * std.time.ns_per_s;
+    var deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (!h1_handler_started.load(.acquire)) {
-        if (nowNs() >= deadline) return error.HandlerNeverStarted;
+        if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
     client.close();
     client_open = false;
 
-    deadline = nowNs() +% 5 * std.time.ns_per_s;
+    deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (!serve.hasResult()) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             serve.cancel();
             return error.ConnectionNeverFinished;
         }
@@ -237,9 +227,9 @@ fn runH1HandlerPlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try serve.join();
     // The handler's link lives in the request pool: it must be back before
     // the pool goes.
-    deadline = nowNs() +% 5 * std.time.ns_per_s;
+    deadline = support.nowNs() +% 5 * std.time.ns_per_s;
     while (!h1_handler_ended.load(.acquire) or requests.held_bytes.load(.acquire) != 0) {
-        if (nowNs() >= deadline) return error.HandlerNeverEnded;
+        if (support.nowNs() >= deadline) return error.HandlerNeverEnded;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
 

@@ -10,6 +10,7 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const dummy: u8 = 0;
 const BODY_70K = 70 * 1024;
@@ -67,14 +68,6 @@ fn codeOf(err: anyerror) u8 {
         error.SlowConsumer => 4,
         else => 5,
     };
-}
-
-fn writeAllStream(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = try stream.write(bytes[off..], .none);
-        off += n;
-    }
 }
 
 fn readAvailable(stream: zio.net.Stream, bytes: []u8) !usize {
@@ -324,7 +317,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
 
     const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, initial_win, &.{});
     defer gpa.free(open);
-    try writeAllStream(stream, open);
+    try support.writeAll(stream, open);
 
     // Wait until handler entered and still blocked (no result yet).
     var waited: u64 = 0;
@@ -352,7 +345,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
         };
         const acks = client.takeSettingsAcks();
         defer if (acks.len != 0) gpa.free(acks);
-        if (acks.len != 0) try writeAllStream(stream, acks);
+        if (acks.len != 0) try support.writeAll(stream, acks);
     }
 
     const need: u32 = BODY_70K - initial_win;
@@ -366,7 +359,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
         try h2c.appendWindowUpdate(gpa, &boost, 0, incr);
         client.noteWindowUpdate(stream_id, incr);
         client.noteWindowUpdate(0, incr);
-        try writeAllStream(stream, boost.items);
+        try support.writeAll(stream, boost.items);
         sent += incr;
 
         const n = try readAvailable(stream, rbuf[0..]);
@@ -376,7 +369,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
             };
             const acks = client.takeSettingsAcks();
             defer if (acks.len != 0) gpa.free(acks);
-            if (acks.len != 0) try writeAllStream(stream, acks);
+            if (acks.len != 0) try support.writeAll(stream, acks);
         }
         // Delayed writer: handler must not return before final ticket completion.
         if (result_ch.w.load(.acquire) > result_ch.r.load(.acquire) and
@@ -463,13 +456,13 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     defer starh2.edge.connection.test_write_delay_ms = 0;
     const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
-    try writeAllStream(stream, open);
+    try support.writeAll(stream, open);
     // SETTINGS enlarges only the per-stream send window. Raise the connection
     // window as well so the 192KiB response can drain after its first 65,535B.
     var conn_boost: std.ArrayList(u8) = .empty;
     defer conn_boost.deinit(gpa);
     try h2c.appendWindowUpdate(gpa, &conn_boost, 0, BODY_192K);
-    try writeAllStream(stream, conn_boost.items);
+    try support.writeAll(stream, conn_boost.items);
 
     // Wait until sparse capacity waiter is observed for this stream.
     var waited: u64 = 0;
@@ -490,7 +483,7 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
             client.ingest(rbuf[0..n]) catch |err| return err;
             const acks = client.takeSettingsAcks();
             defer if (acks.len != 0) gpa.free(acks);
-            if (acks.len != 0) try writeAllStream(stream, acks);
+            if (acks.len != 0) try support.writeAll(stream, acks);
         }
         if (client.end_stream_count >= 1 and result_ch.w.load(.acquire) > result_ch.r.load(.acquire)) break;
         zio.sleep(.fromMilliseconds(10)) catch {};
@@ -551,7 +544,7 @@ fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: 
     defer starh2.edge.connection.test_write_delay_ms = 0;
     const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
-    try writeAllStream(stream, open);
+    try support.writeAll(stream, open);
 
     var waited: u64 = 0;
     while (waited < 3000) : (waited += 10) {
@@ -563,7 +556,7 @@ fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: 
     var rst: std.ArrayList(u8) = .empty;
     defer rst.deinit(gpa);
     try h2c.appendRst(gpa, &rst, stream_id);
-    try writeAllStream(stream, rst.items);
+    try support.writeAll(stream, rst.items);
 
     const evt = try result_ch.waitOne(3000);
     try std.testing.expectEqual(@as(u8, 3), evt.code); // PeerReset while capacity-waiting
@@ -611,7 +604,7 @@ fn runExactRst(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     // Keep socket open until result received (defer close after wait).
     const open = try h2c.buildClientHelloWindow(gpa, "/rstblock", stream_id, 256, &.{});
     defer gpa.free(open);
-    try writeAllStream(stream, open);
+    try support.writeAll(stream, open);
 
     var waited: u64 = 0;
     while (waited < 2000) : (waited += 10) {
@@ -623,7 +616,7 @@ fn runExactRst(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     var rst: std.ArrayList(u8) = .empty;
     defer rst.deinit(gpa);
     try h2c.appendRst(gpa, &rst, stream_id);
-    try writeAllStream(stream, rst.items);
+    try support.writeAll(stream, rst.items);
 
     const evt = try result_ch.waitOne(3000);
     stream.close();
@@ -678,7 +671,7 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         // Tiny stream window so handler blocks inside send after HEADERS/DATA start.
         const open = try h2c.buildClientHelloWindow(gpa, "/wf", 1, 256, &.{});
         defer gpa.free(open);
-        try writeAllStream(stream, open);
+        try support.writeAll(stream, open);
 
         var waited: u64 = 0;
         while (waited < 2000) : (waited += 5) {
@@ -692,7 +685,7 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         defer boost.deinit(gpa);
         try h2c.appendWindowUpdate(gpa, &boost, 1, 64 * 1024);
         try h2c.appendWindowUpdate(gpa, &boost, 0, 64 * 1024);
-        writeAllStream(stream, boost.items) catch {};
+        support.writeAll(stream, boost.items) catch {};
 
         const evt = result_ch.waitOne(2000) catch |err| {
             return err;
@@ -746,7 +739,7 @@ fn runExactSlowConsumer(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         defer stream.close();
         const open = try h2c.buildClientHelloWindow(gpa, "/slow", 1, 256, &.{});
         defer gpa.free(open);
-        try writeAllStream(stream, open);
+        try support.writeAll(stream, open);
         const evt = try result_ch.waitOne(3000);
         try std.testing.expectEqual(@as(u8, 4), evt.code);
     }
@@ -761,7 +754,7 @@ fn runExactSlowConsumer(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         defer stream.close();
         const open = try h2c.buildClientHelloWindow(gpa, "/ok", 1, 64 * 1024, &.{});
         defer gpa.free(open);
-        try writeAllStream(stream, open);
+        try support.writeAll(stream, open);
         var buf: [4096]u8 = undefined;
         var got = false;
         var i: usize = 0;
@@ -813,7 +806,7 @@ fn runExactShutdownBlocked(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     defer stream.close();
     const open = try h2c.buildClientHelloWindow(gpa, "/big", 1, 256, &.{});
     defer gpa.free(open);
-    try writeAllStream(stream, open);
+    try support.writeAll(stream, open);
 
     var waited: u64 = 0;
     while (waited < 2000) : (waited += 10) {

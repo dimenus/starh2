@@ -30,6 +30,7 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const hpack = starh2.core.hpack;
@@ -40,17 +41,13 @@ const server_mod = starh2.edge.server;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 
 // ---------------------------------------------------------------------------
 // Routes.
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
 
 var upload_seen: std.atomic.Value(usize) = .init(0);
 
@@ -120,7 +117,7 @@ fn sparseSse(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) an
 }
 
 const routes = [_]starh2.Route{
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     .{ .method = .POST, .path = "/upload", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = upload } } },
     .{ .method = .GET, .path = "/big", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = big } } },
     .{ .method = .GET, .path = "/sse", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = sparseSse } } },
@@ -248,13 +245,6 @@ fn finishWrite(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) 
 
 // ---------------------------------------------------------------------------
 // Server.
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
 
 const Endpoint = enum { h2c, tls, h1c };
 
@@ -496,7 +486,7 @@ test "hardening: tls streams opened with HEADERS and then silence are reset by t
 
 fn runOnRuntime(comptime f: anytype, transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(f, .{ rt, gpa, transport });
     try h.join();
@@ -735,7 +725,7 @@ test "hardening: h1c a body dripped below the minimum rate gets 408, an honest s
 
 fn runBodyRateOn(ep: Endpoint) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runBodyRate, .{ rt, gpa, ep });
     try h.join();
@@ -1536,7 +1526,7 @@ fn goodUnix(gpa: std.mem.Allocator, transport: Transport, path: []const u8) !voi
 
 fn runWriteByteOn(t: WbTransport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runWriteByte, .{ rt, gpa, t });
     try h.join();
@@ -2001,7 +1991,7 @@ fn runTailOn(t: Transport, shape: TailShape, reader: TailReader) !void {
         return error.SkipZigTest;
     }
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runTail, .{ rt, gpa, t, shape, reader });
     try h.join();
@@ -2301,7 +2291,7 @@ test "hardening: EMFILE on accept does not end the accept loop, and the endpoint
 test "hardening: Server.init refuses max_connections above what RLIMIT_NOFILE allows" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     const lim = try std.posix.getrlimit(.NOFILE);
     // The most the process could raise its soft limit to. Above every

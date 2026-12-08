@@ -84,6 +84,7 @@ const starh2 = @import("starh2");
 const no_core = @import("no_core.zig");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
+const support = @import("support.zig");
 
 const dummy: u8 = 0;
 var started: std.atomic.Value(bool) = .init(false);
@@ -279,7 +280,7 @@ fn okClient(port: u16, ok: *std.atomic.Value(bool), done: *std.atomic.Value(bool
     defer req.deinit(gpa);
     h2c.appendHeaders(gpa, &req, 1, "/ok", true) catch return;
     w.send(req.items) catch return;
-    const deadline = wire_client.nowNs() + 3 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 3 * std.time.ns_per_s;
     while (true) {
         const f = (w.next(deadline) catch return) orelse return;
         if (f.sid == 1 and f.flags & 1 != 0) {

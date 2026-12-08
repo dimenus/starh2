@@ -20,6 +20,7 @@ const serve_deadline = @import("serve_deadline.zig");
 const route_share = @import("route_share.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const hpack = starh2.core.hpack;
@@ -28,16 +29,8 @@ const conn_mod = starh2.edge.connection;
 
 const dummy: u8 = 0;
 
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
 // ---------------------------------------------------------------------------
 // Handlers.
-
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
 
 /// Takes `req.arena` memory and answers. The size is in the path's suffix of
 /// the route that owns it: see `routes`.
@@ -155,7 +148,7 @@ fn route(method: starh2.Method, path: []const u8, comptime f: anytype) starh2.Ro
 }
 
 const routes = [_]starh2.Route{
-    route(.GET, "/hello", hello),
+    route(.GET, "/hello", support.hello),
     route(.GET, "/big", takes1MiB),
     route(.GET, "/take100k", takes100KiB),
     route(.GET, "/render", renders300KiB),
@@ -219,7 +212,7 @@ const Client = struct {
     /// (their HEADERS too, so a client table would stay in step).
     fn await(self: *Client, sid: u31, timeout_ms: u64) !Result {
         var result: Result = .{};
-        const deadline = nowNs() + timeout_ms * std.time.ns_per_ms;
+        const deadline = support.nowNs() + timeout_ms * std.time.ns_per_ms;
         while (true) {
             while (self.inbuf.items.len >= frame.FRAME_HEADER_LEN) {
                 const h = self.inbuf.items;
@@ -257,7 +250,7 @@ const Client = struct {
                 if (finished) return result;
             }
             if (self.closed or self.goaway != null) return result;
-            if (nowNs() >= deadline) return result;
+            if (support.nowNs() >= deadline) return result;
             var tmp: [16 * 1024]u8 = undefined;
             const n = self.stream.read(&tmp, .{ .duration = .fromMilliseconds(20) }) catch |err| switch (err) {
                 error.Timeout => continue,
@@ -392,11 +385,11 @@ fn runScenario(comptime run: fn (*starh2.Server, std.mem.Allocator, u16) anyerro
 
 /// Wait until every block is back in the pool and no handler slot is held.
 fn waitHome(server: *starh2.Server) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (true) {
         if (server.requests.held_bytes.load(.acquire) == 0 and
             conn_mod.test_observed_slots_in_use.load(.acquire) == 0) return;
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("request blocks not home: held={d} slots_in_use={d}\n", .{
                 server.requests.held_bytes.load(.acquire),
                 conn_mod.test_observed_slots_in_use.load(.acquire),
@@ -570,9 +563,9 @@ test "server cap: a refused first block still decodes its header block, and answ
 }
 
 fn waitCount(counter: *std.atomic.Value(usize), n: usize) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (counter.load(.acquire) < n) {
-        if (nowNs() >= deadline) return error.HandlerNeverStarted;
+        if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
         try zio.sleep(.fromMilliseconds(5));
     }
 }
@@ -745,9 +738,9 @@ test "a header block that decodes to tens of megabytes is a 431 and takes no mor
 // Blocks come home.
 
 fn waitHeldZero(server: *starh2.Server, what: []const u8) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (server.requests.held_bytes.load(.acquire) != 0) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("{s}: {d} request bytes still held\n", .{ what, server.requests.held_bytes.load(.acquire) });
             return error.BlocksNotHome;
         }

@@ -34,6 +34,7 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const tls = @import("tls");
+const support = @import("support.zig");
 
 const event_bytes = 16 * 1024;
 const event_count = 32;
@@ -45,10 +46,6 @@ const complete_stream_count = 8;
 const client_deadline_ns = 10 * std.time.ns_per_s;
 const max_client_streams = 64;
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
 
 /// Byte `off` of a /big body. Each event has its own byte, so a client that
 /// gets a stream's DATA out of order sees the wrong byte at that offset.
@@ -139,19 +136,6 @@ const Client = struct {
     }
 };
 
-/// Length of the first record in `bytes` when it is all there.
-fn recordLen(bytes: []const u8) ?usize {
-    if (bytes.len < 5) return null;
-    const len = 5 + @as(usize, std.mem.readInt(u16, bytes[3..5], .big));
-    return if (bytes.len < len) null else len;
-}
-
-fn realNow() std.Io.Timestamp {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return .fromNanoseconds(@as(i96, ts.sec) * std.time.ns_per_s + ts.nsec);
-}
-
 /// Blocking TLS h2 client. Plain OS thread and libc sockets on purpose: it
 /// must keep running while the server's executor is wedged.
 fn clientMain(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult) void {
@@ -187,10 +171,10 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     const client = try gpa.create(Client);
     defer gpa.destroy(client);
     client.* = .{ .fd = fd };
-    var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, realNow().nanoseconds)))));
+    var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, support.realNow().nanoseconds)))));
     var hs = tls.nonblock.Client.init(.{
         .rng = prng.random(),
-        .now = realNow(),
+        .now = support.realNow(),
         .host = "localhost",
         .root_ca = .empty,
         .insecure_skip_verify = true,
@@ -235,7 +219,7 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     // a wedged server from blocking this thread past the deadline.
     const tv: std.c.timeval = .{ .sec = 1, .usec = 0 };
     _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
-    const deadline = nowNs() + client_deadline_ns;
+    const deadline = support.nowNs() + client_deadline_ns;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     // Room for any record payload, and one record per decrypt: a smaller
@@ -246,12 +230,12 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     var body_off: [max_client_streams]usize = @splat(0);
     std.debug.assert(shape.streams <= max_client_streams);
     while (out.ended_n < shape.streams) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.panic("tls backpressure: {s}: stream did not end within {d} s ({d} of {d} body bytes)", .{
                 shape.path, client_deadline_ns / std.time.ns_per_s, out.data_bytes, shape.streams * shape.body_bytes_per_stream,
             });
         }
-        const rec_len = recordLen(client.in[0..client.in_len]) orelse 0;
+        const rec_len = support.recordLen(client.in[0..client.in_len]) orelse 0;
         if (rec_len == 0) {
             client.fill() catch |err| switch (err) {
                 error.WouldBlock => continue,

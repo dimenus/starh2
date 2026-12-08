@@ -44,6 +44,7 @@ const starh2 = @import("starh2");
 const serve_deadline = @import("serve_deadline.zig");
 const route_share = @import("route_share.zig");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const accounts = starh2.edge.accounts;
 const proxy = starh2.edge.proxy_protocol;
@@ -68,83 +69,34 @@ fn hold(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerro
     try resp.send(200, &.{}, "held");
 }
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/hold", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hold } } },
     .{ .method = .GET, .path = "/hold2", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = hold } } },
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
 };
 
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
+const Rig = support.Rig;
+
+/// `whole_server`: every task route may hold the whole server, so no
+/// route share refuses before a server bound (`tests/route_share.zig`).
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, limits: starh2.Limits, ep: Ep, whole_server: bool) !void {
+    release.store(false, .release);
+    started.store(0, .release);
+    const rs = if (whole_server) route_share.wholeServer(routes.len, routes, limits) else routes;
+    const a = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    const endpoint: starh2.EndpointConfig = switch (ep) {
+        .h1c_none => .{ .h1c = .{ .address = a, .client_identity = .none } },
+        .h1c_peer => .{ .h1c = .{ .address = a, .client_identity = .peer } },
+        .h2c => .{ .h2c_prior_knowledge = .{ .address = a, .client_identity = .none } },
+        .tls_proxy => .{ .tls = .{ .address = a, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } },
+    };
+    try rig.start(rt, gpa, .{ .endpoints = &.{endpoint}, .routes = &rs, .limits = limits, .tls = ep == .tls_proxy, .release = &release });
 }
-
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    routes: [routes.len]starh2.Route = routes,
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
-
-    /// `whole_server`: every task route may hold the whole server, so no
-    /// route share refuses before a server bound (`tests/route_share.zig`).
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, limits: starh2.Limits, ep: Ep, whole_server: bool) !void {
-        release.store(false, .release);
-        started.store(0, .release);
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        if (whole_server) self.routes = route_share.wholeServer(routes.len, routes, limits);
-        const a = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (ep == .tls_proxy) {
-            const io = rt.io();
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        const endpoint: starh2.EndpointConfig = switch (ep) {
-            .h1c_none => .{ .h1c = .{ .address = a, .client_identity = .none } },
-            .h1c_peer => .{ .h1c = .{ .address = a, .client_identity = .peer } },
-            .h2c => .{ .h2c_prior_knowledge = .{ .address = a, .client_identity = .none } },
-            .tls_proxy => .{ .tls = .{ .address = a, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } },
-        };
-        self.server = try starh2.Server.init(gpa, rt.io(), .{
-            .endpoints = &.{endpoint},
-            .routes = &self.routes,
-            .tls = tls_cfg,
-            .limits = limits,
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
-
-    fn stop(self: *Rig) void {
-        release.store(true, .release);
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-
-    fn connect(self: *Rig) !zio.net.Stream {
-        const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", self.server.localAddress(0).getPort());
-        return peer.connect(.{});
-    }
-};
 
 const Ep = enum { h1c_none, h1c_peer, h2c, tls_proxy };
 const Proto = enum { h1c, h2c };
 
 const trusted_loopback = [_]proxy.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
-
-fn writeAll(stream: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) off += try stream.write(bytes[off..], .none);
-}
 
 /// GET `path` on a new connection's first request (HTTP/2: stream 1).
 fn request(gpa: std.mem.Allocator, stream: zio.net.Stream, p: Proto, path: []const u8) !void {
@@ -154,7 +106,7 @@ fn request(gpa: std.mem.Allocator, stream: zio.net.Stream, p: Proto, path: []con
             var req = try h2c.buildClientPrefaceAndSettings(gpa);
             defer req.deinit(gpa);
             try h2c.appendHeaders(gpa, &req, 1, path, true);
-            try writeAll(stream, req.items);
+            try support.writeAll(stream, req.items);
         },
     }
 }
@@ -175,7 +127,7 @@ fn h2Answer(gpa: std.mem.Allocator, stream: zio.net.Stream, timeout_ms: u64) !An
     defer dec.deinit();
     var buf: [64 * 1024]u8 = undefined;
     var n: usize = 0;
-    const deadline = nowNs() + timeout_ms * ms;
+    const deadline = support.nowNs() + timeout_ms * ms;
     while (true) {
         while (n >= 9) {
             const len = (@as(usize, buf[0]) << 16) | (@as(usize, buf[1]) << 8) | buf[2];
@@ -195,7 +147,7 @@ fn h2Answer(gpa: std.mem.Allocator, stream: zio.net.Stream, timeout_ms: u64) !An
             std.mem.copyForwards(u8, buf[0 .. n - 9 - len], buf[9 + len .. n]);
             n -= 9 + len;
         }
-        if (nowNs() >= deadline) return error.NoResponse;
+        if (support.nowNs() >= deadline) return error.NoResponse;
         if (n == buf.len) return error.FrameTooLarge;
         const got = stream.read(buf[n..], .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
             error.Timeout => continue,
@@ -229,9 +181,9 @@ fn sendGet(stream: zio.net.Stream, path: []const u8) !void {
 fn readStatus(stream: zio.net.Stream, timeout_ms: u64) !?u16 {
     var buf: [512]u8 = undefined;
     var n: usize = 0;
-    const deadline = nowNs() + timeout_ms * ms;
+    const deadline = support.nowNs() + timeout_ms * ms;
     while (n < 12) {
-        if (nowNs() >= deadline) return error.NoResponse;
+        if (support.nowNs() >= deadline) return error.NoResponse;
         const got = stream.read(buf[n..], .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
             error.Timeout => continue,
             error.ConnectionResetByPeer => return null,
@@ -245,9 +197,9 @@ fn readStatus(stream: zio.net.Stream, timeout_ms: u64) !?u16 {
 }
 
 fn waitStarted(want: usize) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (started.load(.acquire) < want) {
-        if (nowNs() >= deadline) return error.HandlerNeverStarted;
+        if (support.nowNs() >= deadline) return error.HandlerNeverStarted;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
 }
@@ -268,17 +220,17 @@ fn streamBound(rt: *zio.Runtime, gpa: std.mem.Allocator, p: Proto) !void {
     limits.max_streams_per_connection = 1;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
+    try startRig(&rig, rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
     defer rig.stop();
     const before = rig.server.stats();
 
-    const first = try rig.connect();
+    const first = try rig.connect(0);
     defer first.close();
     try request(gpa, first, p, "/hold");
     try waitStarted(1);
     try std.testing.expectEqual(@as(usize, 1), rig.server.stats().active_streams);
 
-    const second = try rig.connect();
+    const second = try rig.connect(0);
     defer second.close();
     try request(gpa, second, p, "/hello");
     const got = try answer(gpa, second, p, 5000);
@@ -303,20 +255,20 @@ fn taskBound(rt: *zio.Runtime, gpa: std.mem.Allocator, p: Proto) !void {
     limits.max_task_handlers = 2;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
+    try startRig(&rig, rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
     defer rig.stop();
     const before = rig.server.stats();
 
     var held: [2]zio.net.Stream = undefined;
     for (&held, [_][]const u8{ "/hold", "/hold2" }, 0..) |*s, path, i| {
-        s.* = try rig.connect();
+        s.* = try rig.connect(0);
         try request(gpa, s.*, p, path);
         try waitStarted(i + 1);
     }
     defer for (held) |s| s.close();
     try std.testing.expectEqual(@as(usize, 2), rig.server.stats().task_handlers);
 
-    const third = try rig.connect();
+    const third = try rig.connect(0);
     defer third.close();
     try request(gpa, third, p, "/hold");
     const got = try answer(gpa, third, p, 5000);
@@ -340,13 +292,13 @@ fn connectionBound(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.max_connections = 1;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h1c_none, true);
+    try startRig(&rig, rt, gpa, limits, .h1c_none, true);
     defer rig.stop();
     const before = rig.server.stats();
 
     // The first connection fills the server: the accept loop begins to wait
     // for room (it checks before it accepts), with no client waiting yet.
-    const first = try rig.connect();
+    const first = try rig.connect(0);
     try sendGet(first, "/hold");
     try waitStarted(1);
     try waitStat("one accept loop waiting", &rig, 1);
@@ -355,7 +307,7 @@ fn connectionBound(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try expectDelta("connection_bound_waits (server full)", before.connection_bound_waits, now.connection_bound_waits, 1);
 
     // The kernel completes this connect; it waits in the listen queue.
-    const second = try rig.connect();
+    const second = try rig.connect(0);
     defer second.close();
     try sendGet(second, "/hello");
     zio.sleep(.fromMilliseconds(100)) catch {};
@@ -377,9 +329,9 @@ fn connectionBound(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 /// Until `admission_waiters` is `want`.
 fn waitStat(comptime what: []const u8, rig: *Rig, want: usize) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (rig.server.stats().admission_waiters != want) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("stats: {s}: admission_waiters {d}, want {d}\n", .{ what, rig.server.stats().admission_waiters, want });
             return error.StateNotReached;
         }
@@ -396,20 +348,20 @@ fn clientShare(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.max_connections = 8;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h1c_peer, true);
+    try startRig(&rig, rt, gpa, limits, .h1c_peer, true);
     defer rig.stop();
     const res = @backingInt(accounts.Resource.connections);
     const before = rig.server.stats();
 
     var held: [2]zio.net.Stream = undefined;
     for (&held, 0..) |*s, i| {
-        s.* = try rig.connect();
+        s.* = try rig.connect(0);
         try sendGet(s.*, "/hold");
         try waitStarted(i + 1);
     }
     defer for (held) |s| s.close();
     try std.testing.expectEqual(@as(usize, 2), rig.server.stats().connections);
-    const third = try rig.connect();
+    const third = try rig.connect(0);
     defer third.close();
     // Refused at accept: the server may have closed it before this write.
     sendGet(third, "/hello") catch |err| switch (err) {
@@ -431,19 +383,19 @@ fn routeShare(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.max_task_handlers = 4;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h1c_none, false);
+    try startRig(&rig, rt, gpa, limits, .h1c_none, false);
     defer rig.stop();
     const res = @backingInt(accounts.RouteResource.task_handlers);
     const before = rig.server.stats();
 
     var held: [2]zio.net.Stream = undefined;
     for (&held, 0..) |*s, i| {
-        s.* = try rig.connect();
+        s.* = try rig.connect(0);
         try sendGet(s.*, "/hold");
         try waitStarted(i + 1);
     }
     defer for (held) |s| s.close();
-    const third = try rig.connect();
+    const third = try rig.connect(0);
     defer third.close();
     try sendGet(third, "/hold");
     try std.testing.expectEqual(@as(?u16, 503), try readStatus(third, 5000));
@@ -465,25 +417,25 @@ fn handshakeWait(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.concurrent_tls_handshakes = 1;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .tls_proxy, true);
+    try startRig(&rig, rt, gpa, limits, .tls_proxy, true);
     defer rig.stop();
     const before = rig.server.stats();
     var hb: [64]u8 = undefined;
 
     // A: its header, then nothing: it holds the only handshake slot.
-    const a = try rig.connect();
+    const a = try rig.connect(0);
     defer a.close();
-    try writeAll(a, hb[0..proxy.encode(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 7 } } })]);
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    try support.writeAll(a, hb[0..proxy.encode(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 7 } } })]);
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (rig.server.stats().active_handshakes != 1) {
-        if (nowNs() >= deadline) return error.HandshakeSlotNeverTaken;
+        if (support.nowNs() >= deadline) return error.HandshakeSlotNeverTaken;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
     // B: admitted (the server now at max_connections), its header read, then
     // it waits for a handshake slot. The accept loop waits for room too.
-    const b = try rig.connect();
+    const b = try rig.connect(0);
     defer b.close();
-    try writeAll(b, hb[0..proxy.encode(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 8 } } })]);
+    try support.writeAll(b, hb[0..proxy.encode(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 8 } } })]);
     try waitStat("the accept loop and B waiting", &rig, 2);
     zio.sleep(.fromMilliseconds(50)) catch {};
     const after = rig.server.stats();
@@ -508,9 +460,9 @@ fn closeTotal(st: starh2.Server.Stats) u64 {
 /// Reads and drops what the server sends until it closes `stream`.
 fn readUntilClosed(stream: zio.net.Stream, timeout_ms: u64) !void {
     var buf: [16 * 1024]u8 = undefined;
-    const deadline = nowNs() + timeout_ms * ms;
+    const deadline = support.nowNs() + timeout_ms * ms;
     while (true) {
-        if (nowNs() >= deadline) return error.ServerDidNotClose;
+        if (support.nowNs() >= deadline) return error.ServerDidNotClose;
         const got = stream.read(&buf, .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
             error.Timeout => continue,
             error.ConnectionResetByPeer => return,
@@ -523,9 +475,9 @@ fn readUntilClosed(stream: zio.net.Stream, timeout_ms: u64) !void {
 /// Waits until the server holds no connection: a connection is counted at
 /// its teardown, which can come just after the client sees the close.
 fn waitNoConnections(server: *starh2.Server) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (server.stats().connections != 0) {
-        if (nowNs() >= deadline) return error.ConnectionsNotReleased;
+        if (support.nowNs() >= deadline) return error.ConnectionsNotReleased;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
 }
@@ -547,15 +499,15 @@ fn idleClose(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = starh2.Limits.defaults;
     limits.connection_idle_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h2c, false);
+    try startRig(&rig, rt, gpa, limits, .h2c, false);
     defer rig.stop();
     const before = rig.server.stats();
 
-    const c = try rig.connect();
+    const c = try rig.connect(0);
     defer c.close();
     var preface = try h2c.buildClientPrefaceAndSettings(gpa);
     defer preface.deinit(gpa);
-    try writeAll(c, preface.items);
+    try support.writeAll(c, preface.items);
     // No request: the server ends it at the idle limit.
     try readUntilClosed(c, 5000);
     try expectOneClose(&rig, before, .h2_idle);
@@ -565,7 +517,7 @@ fn idleClose(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 fn readUntilGoaway(stream: zio.net.Stream, timeout_ms: u64) !void {
     var buf: [16 * 1024]u8 = undefined;
     var n: usize = 0;
-    const deadline = nowNs() + timeout_ms * ms;
+    const deadline = support.nowNs() + timeout_ms * ms;
     while (true) {
         while (n >= 9) {
             const len = (@as(usize, buf[0]) << 16) | (@as(usize, buf[1]) << 8) | buf[2];
@@ -574,7 +526,7 @@ fn readUntilGoaway(stream: zio.net.Stream, timeout_ms: u64) !void {
             std.mem.copyForwards(u8, buf[0 .. n - 9 - len], buf[9 + len .. n]);
             n -= 9 + len;
         }
-        if (nowNs() >= deadline) return error.NoGoaway;
+        if (support.nowNs() >= deadline) return error.NoGoaway;
         const got = stream.read(buf[n..], .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
             error.Timeout => continue,
             else => return err,
@@ -591,21 +543,21 @@ fn idleThenReset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = starh2.Limits.defaults;
     limits.connection_idle_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h2c, false);
+    try startRig(&rig, rt, gpa, limits, .h2c, false);
     defer rig.stop();
     const before = rig.server.stats();
 
-    const c = try rig.connect();
+    const c = try rig.connect(0);
     var preface = try h2c.buildClientPrefaceAndSettings(gpa);
     defer preface.deinit(gpa);
-    try writeAll(c, preface.items);
+    try support.writeAll(c, preface.items);
     try readUntilGoaway(c, 5000);
     const lg: std.c.linger = .{ .onoff = 1, .linger = 0 };
     _ = std.c.setsockopt(c.socket.handle, std.c.SOL.SOCKET, std.c.SO.LINGER, std.mem.asBytes(&lg), @sizeOf(std.c.linger));
     c.close();
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (rig.server.stats().connections != 0) {
-        if (nowNs() >= deadline) return error.ConnectionNotReleased;
+        if (support.nowNs() >= deadline) return error.ConnectionNotReleased;
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
     try expectOneClose(&rig, before, .h2_idle);
@@ -613,11 +565,11 @@ fn idleThenReset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 fn settingsFlood(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, starh2.Limits.defaults, .h2c, false);
+    try startRig(&rig, rt, gpa, starh2.Limits.defaults, .h2c, false);
     defer rig.stop();
     const before = rig.server.stats();
 
-    const c = try rig.connect();
+    const c = try rig.connect(0);
     defer c.close();
     var wire = try h2c.buildClientPrefaceAndSettings(gpa);
     defer wire.deinit(gpa);
@@ -627,7 +579,7 @@ fn settingsFlood(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const n = try starh2.core.frame.Serializer.settingsFrame(&sbuf, false, &.{});
         try wire.appendSlice(gpa, sbuf[0..n]);
     }
-    try writeAll(c, wire.items);
+    try support.writeAll(c, wire.items);
     try readUntilClosed(c, 5000);
     try expectOneClose(&rig, before, .h2_goaway_enhance_your_calm);
 }
@@ -636,13 +588,13 @@ fn bodyTooLarge(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = starh2.Limits.defaults;
     limits.request_body_bytes = 1024;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, .h1c_none, false);
+    try startRig(&rig, rt, gpa, limits, .h1c_none, false);
     defer rig.stop();
     const before = rig.server.stats();
 
-    const c = try rig.connect();
+    const c = try rig.connect(0);
     defer c.close();
-    try writeAll(c, "POST /hello HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4096\r\n\r\n");
+    try support.writeAll(c, "POST /hello HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4096\r\n\r\n");
     try std.testing.expectEqual(@as(?u16, 413), try readStatus(c, 5000));
     try readUntilClosed(c, 5000);
     try expectOneClose(&rig, before, .h1_413);
@@ -700,7 +652,7 @@ fn mixedEnds(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     {
         const c = try h2_peer.connect(.{});
         defer c.close();
-        try writeAll(c, preface.items);
+        try support.writeAll(c, preface.items);
         try readUntilClosed(c, 5000);
     }
     prev = try expectStep(&server, prev, &.{.h2_idle}, &bad);
@@ -708,7 +660,7 @@ fn mixedEnds(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     {
         const c = try h2_peer.connect(.{});
         defer c.close();
-        try writeAll(c, preface.items);
+        try support.writeAll(c, preface.items);
         try c.shutdown(.send);
         try readUntilClosed(c, 5000);
     }
@@ -721,10 +673,10 @@ fn mixedEnds(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // this end during the next step (t-3913).
     {
         const c = try h2_peer.connect(.{});
-        try writeAll(c, preface.items);
-        const held_deadline = nowNs() + 5 * std.time.ns_per_s;
+        try support.writeAll(c, preface.items);
+        const held_deadline = support.nowNs() + 5 * std.time.ns_per_s;
         while (server.stats().connections != 1) {
-            if (nowNs() >= held_deadline) {
+            if (support.nowNs() >= held_deadline) {
                 c.close();
                 return error.ResetConnectionNeverAccepted;
             }
@@ -739,7 +691,7 @@ fn mixedEnds(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     {
         const c = try h1_peer.connect(.{});
         defer c.close();
-        try writeAll(c, "POST /hello HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4096\r\n\r\n");
+        try support.writeAll(c, "POST /hello HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4096\r\n\r\n");
         try std.testing.expectEqual(@as(?u16, 413), try readStatus(c, 5000));
         try readUntilClosed(c, 5000);
     }
@@ -792,9 +744,9 @@ fn expectStep(server: *starh2.Server, prev: starh2.Server.Stats, allowed: []cons
 // Orphans (t-3900): per route, and the oldest one's age.
 
 fn waitOrphans(rig: *Rig, want: usize) !void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
     while (rig.server.stats().orphaned_handlers != want) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("stats: orphans {d}, want {d}\n", .{ rig.server.stats().orphaned_handlers, want });
             return error.OrphansNeverReached;
         }
@@ -811,7 +763,7 @@ fn orphans(rt: *zio.Runtime, gpa: std.mem.Allocator, p: Proto) !void {
     var limits = starh2.Limits.defaults;
     limits.graceful_drain_timeout_ns = 200 * ms;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
+    try startRig(&rig, rt, gpa, limits, if (p == .h1c) .h1c_none else .h2c, true);
     defer rig.stop();
     ignore_cancel.store(true, .release);
     defer ignore_cancel.store(false, .release);
@@ -822,13 +774,13 @@ fn orphans(rt: *zio.Runtime, gpa: std.mem.Allocator, p: Proto) !void {
     try std.testing.expectEqualStrings("GET /hold2", rig.server.routeStats(1).label);
     try std.testing.expectEqual(@as(u64, 0), rig.server.stats().oldest_orphan_age_ns);
 
-    const a = try rig.connect();
+    const a = try rig.connect(0);
     var a_open = true;
     defer if (a_open) a.close();
     try request(gpa, a, p, "/hold");
     try waitStarted(1);
     zio.sleep(.fromMilliseconds(300)) catch {};
-    const b = try rig.connect();
+    const b = try rig.connect(0);
     var b_open = true;
     defer if (b_open) b.close();
     try request(gpa, b, p, "/hold2");
@@ -878,14 +830,6 @@ fn runProto(comptime f: anytype, p: Proto) !void {
     try h.join();
 }
 
-fn runIn(comptime f: anytype) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(2) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa });
-    try h.join();
-}
-
 test "stats: a request past the server's stream bound counts stream_bound_refusals, HTTP/1.1 (t-3759 step 9b)" {
     try runProto(streamBound, .h1c);
 }
@@ -903,39 +847,39 @@ test "stats: a task request past the server's task-handler bound counts task_bou
 }
 
 test "stats: a PROXY TLS connection waiting for a handshake slot at max_connections is not a connection-bound wait (t-3759 step 9b)" {
-    try runIn(handshakeWait);
+    try support.runIn(2, handshakeWait, .{});
 }
 
 test "stats: each time the server reaches max_connections counts connection_bound_waits, and a queued connection is served later (t-3759 step 9b)" {
-    try runIn(connectionBound);
+    try support.runIn(2, connectionBound, .{});
 }
 
 test "stats: a client-share refusal shows in client_share_refusals (t-3759 step 9b)" {
-    try runIn(clientShare);
+    try support.runIn(2, clientShare, .{});
 }
 
 test "stats: a route-share refusal shows in route_share_refusals (t-3759 step 9b)" {
-    try runIn(routeShare);
+    try support.runIn(2, routeShare, .{});
 }
 
 test "stats: an HTTP/2 connection idle past its limit counts close_reasons.h2_idle, once (t-3900 item 5)" {
-    try runIn(idleClose);
+    try support.runIn(2, idleClose, .{});
 }
 
 test "stats: an HTTP/2 idle close followed by a client reset counts close_reasons.h2_idle only (t-3900 item 5)" {
-    try runIn(idleThenReset);
+    try support.runIn(2, idleThenReset, .{});
 }
 
 test "stats: an HTTP/2 SETTINGS flood counts close_reasons.h2_goaway_enhance_your_calm, once (t-3900 item 5)" {
-    try runIn(settingsFlood);
+    try support.runIn(2, settingsFlood, .{});
 }
 
 test "stats: an HTTP/1.1 request over request_body_bytes counts close_reasons.h1_413, once (t-3900 item 5)" {
-    try runIn(bodyTooLarge);
+    try support.runIn(2, bodyTooLarge, .{});
 }
 
 test "stats: six connections ended six ways, the peer's included, move close_reasons by six, one in each reason (t-3900 item 5, round 2)" {
-    try runIn(mixedEnds);
+    try support.runIn(2, mixedEnds, .{});
 }
 
 test "stats: orphans per route and the oldest orphan's age, HTTP/1.1 (t-3900)" {

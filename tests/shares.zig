@@ -37,6 +37,7 @@ const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const route_share = @import("route_share.zig");
+const support = @import("support.zig");
 
 const accounts = starh2.edge.accounts;
 const proxy = starh2.edge.proxy_protocol;
@@ -47,15 +48,6 @@ const Peer = starh2.Peer;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-/// Off a zio task (the clients run on blocking threads).
-fn osSleepMs(n: u64) void {
-    starh2.test_sleep.threadSleepMs(n);
-}
 
 // ---------------------------------------------------------------------------
 // Routes.
@@ -154,78 +146,25 @@ const routes = [_]starh2.Route{
 
 const Tr = enum { h2c, tls, h1c };
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, endpoints: []const starh2.EndpointConfig, limits: starh2.Limits, tls_on: bool) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tls_on) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        errdefer {
-            if (self.cert.len != 0) gpa.free(self.cert);
-            if (self.key.len != 0) gpa.free(self.key);
-        }
-        // The client shares are under test, not the route shares
-        // (`tests/routes.zig`): every route may hold the whole server.
-        const whole = route_share.wholeServer(routes.len, routes, limits);
-        self.server = try starh2.Server.init(gpa, io, .{
-            .endpoints = endpoints,
-            .routes = &whole,
-            .tls = tls_cfg,
-            .limits = limits,
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, endpoints: []const starh2.EndpointConfig, limits: starh2.Limits, tls_on: bool) !void {
+    // The client shares are under test, not the route shares
+    // (`tests/routes.zig`): every route may hold the whole server.
+    const whole = route_share.wholeServer(routes.len, routes, limits);
+    try rig.start(rt, gpa, .{ .endpoints = endpoints, .routes = &whole, .limits = limits, .tls = tls_on, .release = &release });
+}
 
-    /// The pair every row uses: endpoint 0 on 127.0.0.1, endpoint 1 on ::1.
-    fn startPair(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, limits: starh2.Limits) !void {
-        const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-        const a6 = try starh2.EndpointAddress.parseIp6("::1", 0);
-        const eps: [2]starh2.EndpointConfig = switch (tr) {
-            .h2c => .{ .{ .h2c_prior_knowledge = .{ .address = a4 } }, .{ .h2c_prior_knowledge = .{ .address = a6 } } },
-            .tls => .{ .{ .tls = .{ .address = a4 } }, .{ .tls = .{ .address = a6 } } },
-            .h1c => .{ .{ .h1c = .{ .address = a4 } }, .{ .h1c = .{ .address = a6 } } },
-        };
-        try self.start(rt, gpa, &eps, limits, tr == .tls);
-    }
-
-    fn port(self: *Rig, i: usize) u16 {
-        return self.server.localAddress(i).getPort();
-    }
-
-    fn stop(self: *Rig) void {
-        release.store(true, .release);
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-
-    fn count(self: *Rig, k: accounts.Key, res: accounts.Resource) usize {
-        const e = self.server.clients.lookup(k) orelse return 0;
-        return e.count(res);
-    }
-
-    /// Charges refused by share for `res`.
-    fn refusals(self: *Rig, res: accounts.Resource) u64 {
-        return self.server.clients.shareRefusals(res);
-    }
-};
-
-fn v4Key(a: [4]u8) accounts.Key {
-    var buf: [accounts.max_refs]accounts.Key = undefined;
-    return accounts.keysFor(.{ .ip4 = a }, 48, &buf)[0];
+/// The pair every row uses: endpoint 0 on 127.0.0.1, endpoint 1 on ::1.
+fn startPair(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, limits: starh2.Limits) !void {
+    const a4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
+    const a6 = try starh2.EndpointAddress.parseIp6("::1", 0);
+    const eps: [2]starh2.EndpointConfig = switch (tr) {
+        .h2c => .{ .{ .h2c_prior_knowledge = .{ .address = a4 } }, .{ .h2c_prior_knowledge = .{ .address = a6 } } },
+        .tls => .{ .{ .tls = .{ .address = a4 } }, .{ .tls = .{ .address = a6 } } },
+        .h1c => .{ .{ .h1c = .{ .address = a4 } }, .{ .h1c = .{ .address = a6 } } },
+    };
+    try startRig(rig, rt, gpa, &eps, limits, tr == .tls);
 }
 
 fn v6Key(a: [16]u8) accounts.Key {
@@ -243,34 +182,14 @@ fn ip6(text: []const u8) [16]u8 {
     return a.ip6.bytes;
 }
 
-const attacker = v4Key(.{ 127, 0, 0, 1 });
+const attacker = support.v4Key(.{ 127, 0, 0, 1 });
 const defender = v6Key(ip6("::1"));
-
-fn testLimits() starh2.Limits {
-    var l = starh2.Limits.defaults;
-    l.graceful_drain_timeout_ns = 300 * ms;
-    return l;
-}
-
-fn runIn(comptime f: anytype) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(4) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa });
-    try h.join();
-}
-
-/// Run `f(args)` on a blocking thread (the clients block) and wait for it.
-fn blocking(comptime f: anytype, args: anytype) !void {
-    var h = try zio.spawnBlocking(f, args);
-    return h.join();
-}
 
 /// Poll from the test's task until `done` holds, or fail naming `what`.
 fn waitFor(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, timeout_ns: u64) !void {
-    const deadline = nowNs() + timeout_ns;
+    const deadline = support.nowNs() + timeout_ns;
     while (!done(ctx)) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("shares: timed out waiting for {s}\n", .{what});
             return error.StateNotReached;
         }
@@ -345,7 +264,7 @@ const H2 = struct {
 
     /// Read what arrives for `for_ms`, or until the server closes.
     fn poll(self: *H2, for_ms: u64) !void {
-        const deadline = nowNs() + for_ms * ms;
+        const deadline = support.nowNs() + for_ms * ms;
         while (!self.closed) {
             const seen = self.w.next(deadline) catch |err| switch (err) {
                 error.Deadline => return,
@@ -403,16 +322,6 @@ fn rawConnect(v6: bool, port: u16) !std.c.fd_t {
     return fd;
 }
 
-fn rawSend(fd: std.c.fd_t, bytes: []const u8) bool {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = std.c.send(fd, bytes[off..].ptr, bytes.len - off, 0);
-        if (n <= 0) return false;
-        off += @intCast(n);
-    }
-    return true;
-}
-
 /// What a raw socket saw within `for_ms`: nothing yet, bytes (the first ones
 /// kept), or the server's close with nothing before it.
 const Raw = struct {
@@ -430,9 +339,9 @@ const Raw = struct {
 };
 
 fn rawRead(fd: std.c.fd_t, for_ms: u64, out: *Raw) void {
-    const deadline = nowNs() + for_ms * ms;
+    const deadline = support.nowNs() + for_ms * ms;
     while (!out.closed) {
-        const left = deadline -| nowNs();
+        const left = deadline -| support.nowNs();
         if (left == 0) return;
         var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
         const r = std.c.poll(&pfd, 1, @intCast(@max(1, left / ms)));
@@ -495,7 +404,7 @@ const Conns = struct {
 /// Let every holder go and wait until the table holds nothing.
 fn letGo(rig: *Rig, conns: []const *Conns) !void {
     release.store(true, .release);
-    for (conns) |c| try blocking(Conns.closeAll, .{c});
+    for (conns) |c| try support.blocking(Conns.closeAll, .{c});
     try waitFor("the table to empty", rig, tableQuiet, 10 * std.time.ns_per_s);
     release.store(false, .release);
     started.store(0, .release);
@@ -532,7 +441,7 @@ fn connAttempt(conns: *Conns, tr: Tr, port: u16, v6: bool) !bool {
         .h1c => {
             const fd = try rawConnect(v6, port);
             conns.addRaw(fd);
-            _ = rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            _ = support.rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
             var r: Raw = .{};
             rawRead(fd, 300, &r);
             return !r.closed and r.len == 0;
@@ -566,7 +475,7 @@ fn connAtOnce(conns: *Conns, tr: Tr, port: u16, v6: bool, n: usize) void {
             .h1c => {
                 const fd = rawConnect(v6, port) catch continue;
                 conns.addRaw(fd);
-                _ = rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                _ = support.rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
             },
         }
     }
@@ -574,13 +483,13 @@ fn connAtOnce(conns: *Conns, tr: Tr, port: u16, v6: bool, n: usize) void {
 
 fn connectionsRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Share 2, mark (and cap) 4.
     limits.max_connections = 16;
     const share = 2;
     const cap = 4;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -589,44 +498,44 @@ fn connectionsRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
         a.closeAll();
         d.closeAll();
     }
-    const r0 = rig.refusals(.connections);
+    const r0 = rig.clientRefusals(.connections);
 
     // 1. Serially: ten, one at a time, each kept.
     var serial: Tally = .{};
-    try blocking(connSerial, .{ &a, tr, rig.port(0), false, 10, &serial });
-    const held_serial = rig.count(attacker, .connections);
+    try support.blocking(connSerial, .{ &a, tr, rig.port(0), false, 10, &serial });
+    const held_serial = rig.clientCount(attacker, .connections);
     // 2. The second identity, during the attack: a full share, then refused.
     var second: Tally = .{};
-    try blocking(connSerial, .{ &d, tr, rig.port(1), true, share + 1, &second });
-    const held_second = rig.count(defender, .connections);
-    std.debug.print("shares connections {s} serial: 127.0.0.1 admitted {d} refused {d} (holds {d}, cap {d}); ::1 admitted {d} refused {d} (holds {d}, share {d}); refusals {d}\n", .{ @tagName(tr), serial.admitted, serial.refused, held_serial, cap, second.admitted, second.refused, held_second, share, rig.refusals(.connections) - r0 });
+    try support.blocking(connSerial, .{ &d, tr, rig.port(1), true, share + 1, &second });
+    const held_second = rig.clientCount(defender, .connections);
+    std.debug.print("shares connections {s} serial: 127.0.0.1 admitted {d} refused {d} (holds {d}, cap {d}); ::1 admitted {d} refused {d} (holds {d}, share {d}); refusals {d}\n", .{ @tagName(tr), serial.admitted, serial.refused, held_serial, cap, second.admitted, second.refused, held_second, share, rig.clientRefusals(.connections) - r0 });
     try expectExactly("127.0.0.1 connections, serially", held_serial, cap);
     try expectExactly("127.0.0.1 admitted, serially", serial.admitted, cap);
     try expectExactly("::1 connections during the attack", held_second, share);
     try expectExactly("::1 admitted during the attack", second.admitted, share);
     // One refusal per refused attempt, counted once.
-    try expectExactly("connection refusals", rig.refusals(.connections) - r0, serial.refused + second.refused);
+    try expectExactly("connection refusals", rig.clientRefusals(.connections) - r0, serial.refused + second.refused);
     try letGo(&rig, &.{ &a, &d });
 
     // 3. At once: twelve sent before any is read.
-    const r1 = rig.refusals(.connections);
-    try blocking(connAtOnce, .{ &a, tr, rig.port(0), false, 12 });
+    const r1 = rig.clientRefusals(.connections);
+    try support.blocking(connAtOnce, .{ &a, tr, rig.port(0), false, 12 });
     const Settled = struct {
         rig: *Rig,
         r1: u64,
         fn f(s: @This()) bool {
-            return s.rig.count(attacker, .connections) + (s.rig.refusals(.connections) - s.r1) >= 12 or
-                (s.rig.count(attacker, .connections) >= 12);
+            return s.rig.clientCount(attacker, .connections) + (s.rig.clientRefusals(.connections) - s.r1) >= 12 or
+                (s.rig.clientCount(attacker, .connections) >= 12);
         }
     };
     waitFor("every attempt admitted or refused", Settled{ .rig = &rig, .r1 = r1 }, Settled.f, 5 * std.time.ns_per_s) catch {};
-    const held_once = rig.count(attacker, .connections);
+    const held_once = rig.clientCount(attacker, .connections);
     var second2: Tally = .{};
-    try blocking(connSerial, .{ &d, tr, rig.port(1), true, share + 1, &second2 });
-    std.debug.print("shares connections {s} at once: 127.0.0.1 holds {d} of 12 (cap {d}, one accept loop admits one at a time); ::1 admitted {d}; refusals {d}\n", .{ @tagName(tr), held_once, cap, second2.admitted, rig.refusals(.connections) - r1 });
+    try support.blocking(connSerial, .{ &d, tr, rig.port(1), true, share + 1, &second2 });
+    std.debug.print("shares connections {s} at once: 127.0.0.1 holds {d} of 12 (cap {d}, one accept loop admits one at a time); ::1 admitted {d}; refusals {d}\n", .{ @tagName(tr), held_once, cap, second2.admitted, rig.clientRefusals(.connections) - r1 });
     try expectExactly("127.0.0.1 connections, at once", held_once, cap);
     try expectExactly("::1 admitted during the attack, at once", second2.admitted, share);
-    try expectExactly("connection refusals, at once", rig.refusals(.connections) - r1, (12 - cap) + (share + 1 - second2.admitted));
+    try expectExactly("connection refusals, at once", rig.clientRefusals(.connections) - r1, (12 - cap) + (share + 1 - second2.admitted));
     try letGo(&rig, &.{ &a, &d });
 }
 
@@ -641,13 +550,13 @@ fn connectionsH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share connections (h2c): one identity holds its cap; a second gets a full share; the rest close at accept" {
-    try runIn(connectionsH2c);
+    try support.runIn(4, connectionsH2c, .{});
 }
 test "share connections (TLS): one identity holds its cap; a second gets a full share; the rest close at accept" {
-    try runIn(connectionsTls);
+    try support.runIn(4, connectionsTls, .{});
 }
 test "share connections (HTTP/1.1): one identity holds its cap; a second gets a full share; the rest close at accept" {
-    try runIn(connectionsH1c);
+    try support.runIn(4, connectionsH1c, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -680,7 +589,7 @@ fn hsAtOnce(conns: *Conns, port: u16, v6: bool, n: usize) void {
 
 fn handshakesTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Share 2, mark (and cap) 4. Long enough that no handshake times out
     // during the test.
     limits.concurrent_tls_handshakes = 16;
@@ -688,7 +597,7 @@ fn handshakesTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const share = 2;
     const cap = 4;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, .tls, limits);
+    try startPair(&rig, rt, gpa, .tls, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -696,43 +605,43 @@ fn handshakesTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         a.closeAll();
         d.closeAll();
     }
-    const r0 = rig.refusals(.handshakes);
+    const r0 = rig.clientRefusals(.handshakes);
 
     var serial: Tally = .{};
-    try blocking(hsSerial, .{ &a, rig.port(0), false, 10, &serial });
-    const held_serial = rig.count(attacker, .handshakes);
+    try support.blocking(hsSerial, .{ &a, rig.port(0), false, 10, &serial });
+    const held_serial = rig.clientCount(attacker, .handshakes);
     var second: Tally = .{};
-    try blocking(hsSerial, .{ &d, rig.port(1), true, share + 1, &second });
-    const held_second = rig.count(defender, .handshakes);
-    std.debug.print("shares handshakes TLS serial: 127.0.0.1 admitted {d} refused {d} (holds {d}, cap {d}); ::1 admitted {d} refused {d} (holds {d}, share {d}); server {d}; refusals {d}\n", .{ serial.admitted, serial.refused, held_serial, cap, second.admitted, second.refused, held_second, share, rig.server.accounting.active_handshakes.load(.acquire), rig.refusals(.handshakes) - r0 });
+    try support.blocking(hsSerial, .{ &d, rig.port(1), true, share + 1, &second });
+    const held_second = rig.clientCount(defender, .handshakes);
+    std.debug.print("shares handshakes TLS serial: 127.0.0.1 admitted {d} refused {d} (holds {d}, cap {d}); ::1 admitted {d} refused {d} (holds {d}, share {d}); server {d}; refusals {d}\n", .{ serial.admitted, serial.refused, held_serial, cap, second.admitted, second.refused, held_second, share, rig.server.accounting.active_handshakes.load(.acquire), rig.clientRefusals(.handshakes) - r0 });
     try expectExactly("127.0.0.1 handshakes, serially", held_serial, cap);
     try expectExactly("127.0.0.1 still open, serially", serial.admitted, cap);
     try expectExactly("::1 handshakes during the attack", held_second, share);
-    try expectExactly("handshake refusals", rig.refusals(.handshakes) - r0, serial.refused + second.refused);
+    try expectExactly("handshake refusals", rig.clientRefusals(.handshakes) - r0, serial.refused + second.refused);
     try letGo(&rig, &.{ &a, &d });
 
-    const r1 = rig.refusals(.handshakes);
-    try blocking(hsAtOnce, .{ &a, rig.port(0), false, 12 });
+    const r1 = rig.clientRefusals(.handshakes);
+    try support.blocking(hsAtOnce, .{ &a, rig.port(0), false, 12 });
     const Settled = struct {
         rig: *Rig,
         r1: u64,
         fn f(s: @This()) bool {
-            return s.rig.count(attacker, .handshakes) + (s.rig.refusals(.handshakes) - s.r1) >= 12 or
-                s.rig.count(attacker, .handshakes) >= 12;
+            return s.rig.clientCount(attacker, .handshakes) + (s.rig.clientRefusals(.handshakes) - s.r1) >= 12 or
+                s.rig.clientCount(attacker, .handshakes) >= 12;
         }
     };
     waitFor("every attempt admitted or refused", Settled{ .rig = &rig, .r1 = r1 }, Settled.f, 5 * std.time.ns_per_s) catch {};
-    const held_once = rig.count(attacker, .handshakes);
+    const held_once = rig.clientCount(attacker, .handshakes);
     var second2: Tally = .{};
-    try blocking(hsSerial, .{ &d, rig.port(1), true, share + 1, &second2 });
-    std.debug.print("shares handshakes TLS at once: 127.0.0.1 holds {d} of 12 (cap {d}); ::1 admitted {d}; refusals {d}\n", .{ held_once, cap, second2.admitted, rig.refusals(.handshakes) - r1 });
+    try support.blocking(hsSerial, .{ &d, rig.port(1), true, share + 1, &second2 });
+    std.debug.print("shares handshakes TLS at once: 127.0.0.1 holds {d} of 12 (cap {d}); ::1 admitted {d}; refusals {d}\n", .{ held_once, cap, second2.admitted, rig.clientRefusals(.handshakes) - r1 });
     try expectExactly("127.0.0.1 handshakes, at once", held_once, cap);
-    try expectExactly("::1 handshakes during the attack, at once", rig.count(defender, .handshakes), share);
+    try expectExactly("::1 handshakes during the attack, at once", rig.clientCount(defender, .handshakes), share);
     try letGo(&rig, &.{ &a, &d });
 }
 
 test "share TLS handshakes in progress: one identity holds its cap of open handshakes; a second gets a full share" {
-    try runIn(handshakesTls);
+    try support.runIn(4, handshakesTls, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -791,7 +700,7 @@ fn streamsRunInner(conns: *Conns, plan: *StreamPlan) !void {
             for (0..plan.n) |_| {
                 const fd = try rawConnect(plan.v6, plan.port);
                 conns.addRaw(fd);
-                _ = rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                _ = support.rawSend(fd, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
                 if (!plan.serial) continue;
                 var r: Raw = .{};
                 rawRead(fd, 200, &r);
@@ -810,7 +719,7 @@ fn streamsRunInner(conns: *Conns, plan: *StreamPlan) !void {
 
 fn countRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, res: accounts.Resource) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Share 8, mark (and cap) 16, of the resource under test; the other one
     // is far from its mark.
     switch (res) {
@@ -821,7 +730,7 @@ fn countRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, res: accounts.Reso
     const share = 8;
     const cap = 16;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -833,35 +742,35 @@ fn countRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr, res: accounts.Reso
     const per_conn: usize = if (tr == .h1c) 1 else 8;
 
     // 1. Serially: thirty requests over four connections, one at a time.
-    const r0 = rig.refusals(res);
+    const r0 = rig.clientRefusals(res);
     var serial: StreamPlan = .{ .tr = tr, .port = rig.port(0), .v6 = false, .n = 30, .per_conn = per_conn, .serial = true };
-    try blocking(streamsRun, .{ &a, &serial });
-    const held_serial = rig.count(attacker, res);
+    try support.blocking(streamsRun, .{ &a, &serial });
+    const held_serial = rig.clientCount(attacker, res);
     // 2. The second identity during the attack: a full share, then refused.
     var second: StreamPlan = .{ .tr = tr, .port = rig.port(1), .v6 = true, .n = share + 2, .per_conn = if (tr == .h1c) 1 else share + 2, .serial = true };
-    try blocking(streamsRun, .{ &d, &second });
-    const held_second = rig.count(defender, res);
-    std.debug.print("shares {s} {s} serial: 127.0.0.1 holds {d} of 30 (cap {d}), {d} refused; ::1 holds {d} of {d} (share {d}), {d} refused; other answers {d}; refusals {d}\n", .{ @tagName(res), @tagName(tr), held_serial, cap, serial.refused, held_second, share + 2, share, second.refused, serial.other + second.other, rig.refusals(res) - r0 });
+    try support.blocking(streamsRun, .{ &d, &second });
+    const held_second = rig.clientCount(defender, res);
+    std.debug.print("shares {s} {s} serial: 127.0.0.1 holds {d} of 30 (cap {d}), {d} refused; ::1 holds {d} of {d} (share {d}), {d} refused; other answers {d}; refusals {d}\n", .{ @tagName(res), @tagName(tr), held_serial, cap, serial.refused, held_second, share + 2, share, second.refused, serial.other + second.other, rig.clientRefusals(res) - r0 });
     try expectExactly("127.0.0.1, serially", held_serial, cap);
     try expectExactly("127.0.0.1 refused, serially", serial.refused, 30 - cap);
     try expectExactly("::1 during the attack", held_second, share);
     try expectExactly("::1 refused during the attack", second.refused, 2);
     try expectExactly("answers other than a hold or the refusal", serial.other + second.other, 0);
-    try expectExactly("refusals", rig.refusals(res) - r0, serial.refused + second.refused);
+    try expectExactly("refusals", rig.clientRefusals(res) - r0, serial.refused + second.refused);
     try letGo(&rig, &.{ &a, &d });
 
     // 3. At once: thirty requests over four connections, sent before any is
     // read. The connections' actors admit concurrently, so the mark can be
     // passed by the admissions in flight: at most one per executor.
-    const r1 = rig.refusals(res);
+    const r1 = rig.clientRefusals(res);
     var once: StreamPlan = .{ .tr = tr, .port = rig.port(0), .v6 = false, .n = 30, .per_conn = per_conn, .serial = false };
-    try blocking(streamsRun, .{ &a, &once });
-    const held_once = rig.count(attacker, res);
+    try support.blocking(streamsRun, .{ &a, &once });
+    const held_once = rig.clientCount(attacker, res);
     const in_flight: usize = executors;
-    std.debug.print("shares {s} {s} at once: 127.0.0.1 holds {d} of 30 (cap {d}, plus at most {d} in flight), {d} refused; refusals {d}\n", .{ @tagName(res), @tagName(tr), held_once, cap, in_flight, once.refused, rig.refusals(res) - r1 });
+    std.debug.print("shares {s} {s} at once: 127.0.0.1 holds {d} of 30 (cap {d}, plus at most {d} in flight), {d} refused; refusals {d}\n", .{ @tagName(res), @tagName(tr), held_once, cap, in_flight, once.refused, rig.clientRefusals(res) - r1 });
     try expectAtMost("127.0.0.1, at once", held_once, cap + in_flight);
     try expectExactly("127.0.0.1 held or refused, at once", held_once + once.refused, 30);
-    try expectExactly("refusals, at once", rig.refusals(res) - r1, once.refused);
+    try expectExactly("refusals, at once", rig.clientRefusals(res) - r1, once.refused);
     try letGo(&rig, &.{ &a, &d });
 }
 
@@ -885,22 +794,22 @@ fn tasksH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share streams (h2c): REFUSED_STREAM past the cap; a second identity gets a full share" {
-    try runIn(streamsH2c);
+    try support.runIn(4, streamsH2c, .{});
 }
 test "share streams (TLS): REFUSED_STREAM past the cap; a second identity gets a full share" {
-    try runIn(streamsTls);
+    try support.runIn(4, streamsTls, .{});
 }
 test "share streams (HTTP/1.1): 503 past the cap; a second identity gets a full share" {
-    try runIn(streamsH1c);
+    try support.runIn(4, streamsH1c, .{});
 }
 test "share task handlers (h2c): REFUSED_STREAM past the cap; a second identity gets a full share" {
-    try runIn(tasksH2c);
+    try support.runIn(4, tasksH2c, .{});
 }
 test "share task handlers (TLS): REFUSED_STREAM past the cap; a second identity gets a full share" {
-    try runIn(tasksTls);
+    try support.runIn(4, tasksTls, .{});
 }
 test "share task handlers (HTTP/1.1): 503 past the cap; a second identity gets a full share" {
-    try runIn(tasksH1c);
+    try support.runIn(4, tasksH1c, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +820,7 @@ const kib = 1024;
 const holder_bytes = 192 * kib;
 
 fn memLimits() starh2.Limits {
-    var l = testLimits();
+    var l = support.shortDrainLimits();
     // Share 256 KiB, mark (and cap) 512 KiB; nested, so a connection and a
     // request hold at most a share.
     l.request_bytes_per_server = 2 * 1024 * kib;
@@ -937,7 +846,7 @@ fn memAttempt(conns: *Conns, tr: Tr, port: u16, v6: bool) !?u16 {
         .h1c => {
             const fd = try rawConnect(v6, port);
             conns.addRaw(fd);
-            _ = rawSend(fd, "GET /hold100k HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            _ = support.rawSend(fd, "GET /hold100k HTTP/1.1\r\nHost: localhost\r\n\r\n");
             var r: Raw = .{};
             rawRead(fd, 250, &r);
             if (r.len == 0) return null;
@@ -980,7 +889,7 @@ fn memAtOnce(conns: *Conns, tr: Tr, port: u16, n: usize) void {
             .h1c => {
                 const fd = rawConnect(false, port) catch continue;
                 conns.addRaw(fd);
-                _ = rawSend(fd, "GET /hold100k HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                _ = support.rawSend(fd, "GET /hold100k HTTP/1.1\r\nHost: localhost\r\n\r\n");
             },
         }
     }
@@ -992,7 +901,7 @@ const Settle = struct {
     r0: u64,
     n: usize,
     fn f(x: @This()) bool {
-        return started.load(.acquire) + (x.rig.refusals(x.res) - x.r0) >= x.n;
+        return started.load(.acquire) + (x.rig.clientRefusals(x.res) - x.r0) >= x.n;
     }
 };
 
@@ -1001,7 +910,7 @@ fn requestBytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     const limits = memLimits();
     const mark = 512 * kib;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1010,29 +919,29 @@ fn requestBytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
         a.closeAll();
         d.closeAll();
     }
-    const r0 = rig.refusals(.request_bytes);
+    const r0 = rig.clientRefusals(.request_bytes);
 
     // 1. Serially: eight holders, one at a time. Three are admitted below
     // the mark (192, 384, then 448 KiB before the last block: 576 KiB);
     // from then on the server is at the mark and the client over its share.
     var serial: MemTally = .{};
-    try blocking(memSerial, .{ &a, tr, rig.port(0), false, 8, &serial });
-    const held_serial = rig.count(attacker, .request_bytes);
+    try support.blocking(memSerial, .{ &a, tr, rig.port(0), false, 8, &serial });
+    const held_serial = rig.clientCount(attacker, .request_bytes);
     // 2. ::1 during the attack: one holder (192 KiB) fits its share
     // (256 KiB); a second takes its first block (the share, exactly) and is
     // refused the next one.
     var second: MemTally = .{};
-    try blocking(memSerial, .{ &d, tr, rig.port(1), true, 2, &second });
+    try support.blocking(memSerial, .{ &d, tr, rig.port(1), true, 2, &second });
     // The refused request's first block goes back after its 503 is written
     // (on HTTP/1.1, as its connection closes): let it.
     const Back = struct {
         fn f(r: *Rig) bool {
-            return r.count(defender, .request_bytes) <= holder_bytes;
+            return r.clientCount(defender, .request_bytes) <= holder_bytes;
         }
     };
     waitFor("the refused request's block to come back", &rig, Back.f, 2 * std.time.ns_per_s) catch {};
-    const held_second = rig.count(defender, .request_bytes);
-    std.debug.print("shares request bytes {s} serial: 127.0.0.1 holds {d} KiB in {d} holders ({d} refused, mark {d} KiB, one charge at most 128 KiB past it); ::1 holds {d} KiB ({d} held, {d} refused, share 256 KiB); other answers {d}; refusals {d}\n", .{ @tagName(tr), held_serial / kib, serial.held, serial.refused, mark / kib, held_second / kib, second.held, second.refused, serial.other + second.other, rig.refusals(.request_bytes) - r0 });
+    const held_second = rig.clientCount(defender, .request_bytes);
+    std.debug.print("shares request bytes {s} serial: 127.0.0.1 holds {d} KiB in {d} holders ({d} refused, mark {d} KiB, one charge at most 128 KiB past it); ::1 holds {d} KiB ({d} held, {d} refused, share 256 KiB); other answers {d}; refusals {d}\n", .{ @tagName(tr), held_serial / kib, serial.held, serial.refused, mark / kib, held_second / kib, second.held, second.refused, serial.other + second.other, rig.clientRefusals(.request_bytes) - r0 });
     try expectExactly("127.0.0.1 holders, serially", serial.held, 3);
     try expectExactly("127.0.0.1 refused, serially", serial.refused, 5);
     try expectAtMost("127.0.0.1 request bytes, serially", held_serial, mark + 128 * kib);
@@ -1040,16 +949,16 @@ fn requestBytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     try expectExactly("::1 refused during the attack", second.refused, 1);
     try expectExactly("::1 request bytes during the attack", held_second, holder_bytes);
     try expectExactly("answers other than a hold or a 503", serial.other + second.other, 0);
-    try expectExactly("request byte refusals", rig.refusals(.request_bytes) - r0, serial.refused + second.refused);
+    try expectExactly("request byte refusals", rig.clientRefusals(.request_bytes) - r0, serial.refused + second.refused);
     try letGo(&rig, &.{ &a, &d });
 
     // 3. At once: twelve holders on twelve connections, sent before any is
     // read: 2.3 MiB asked of a 2 MiB pool.
-    const r1 = rig.refusals(.request_bytes);
-    try blocking(memAtOnce, .{ &a, tr, rig.port(0), 12 });
+    const r1 = rig.clientRefusals(.request_bytes);
+    try support.blocking(memAtOnce, .{ &a, tr, rig.port(0), 12 });
     waitFor("every holder held or refused", Settle{ .rig = &rig, .res = .request_bytes, .r0 = r1, .n = 12 }, Settle.f, 5 * std.time.ns_per_s) catch {};
-    const held_once = rig.count(attacker, .request_bytes);
-    std.debug.print("shares request bytes {s} at once: 127.0.0.1 holds {d} KiB from 12 holders sent at once (mark {d} KiB, plus at most {d} charges of 128 KiB in flight); refusals {d}\n", .{ @tagName(tr), held_once / kib, mark / kib, executors, rig.refusals(.request_bytes) - r1 });
+    const held_once = rig.clientCount(attacker, .request_bytes);
+    std.debug.print("shares request bytes {s} at once: 127.0.0.1 holds {d} KiB from 12 holders sent at once (mark {d} KiB, plus at most {d} charges of 128 KiB in flight); refusals {d}\n", .{ @tagName(tr), held_once / kib, mark / kib, executors, rig.clientRefusals(.request_bytes) - r1 });
     try expectAtMost("127.0.0.1 request bytes, at once", held_once, mark + executors * 128 * kib);
     try letGo(&rig, &.{ &a, &d });
 }
@@ -1065,13 +974,13 @@ fn requestBytesH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share request pool bytes (h2c): 503 past the cap; a second identity gets a full share" {
-    try runIn(requestBytesH2c);
+    try support.runIn(4, requestBytesH2c, .{});
 }
 test "share request pool bytes (TLS): 503 past the cap; a second identity gets a full share" {
-    try runIn(requestBytesTls);
+    try support.runIn(4, requestBytesTls, .{});
 }
 test "share request pool bytes (HTTP/1.1): 503 past the cap; a second identity gets a full share" {
-    try runIn(requestBytesH1c);
+    try support.runIn(4, requestBytesH1c, .{});
 }
 
 /// HTTP/1.1, the two places a request's memory can be refused after its
@@ -1083,7 +992,7 @@ test "share request pool bytes (HTTP/1.1): 503 past the cap; a second identity g
 fn h1ShareRefusal(rt: *zio.Runtime, gpa: std.mem.Allocator, complete: bool) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, .h1c, memLimits());
+    try startPair(&rig, rt, gpa, .h1c, memLimits());
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1093,19 +1002,19 @@ fn h1ShareRefusal(rt: *zio.Runtime, gpa: std.mem.Allocator, complete: bool) !voi
         d.closeAll();
     }
     var pressure: MemTally = .{};
-    try blocking(memSerial, .{ &d, .h1c, rig.port(1), true, 3, &pressure });
+    try support.blocking(memSerial, .{ &d, .h1c, rig.port(1), true, 3, &pressure });
     var mine: MemTally = .{};
-    try blocking(memSerial, .{ &a, .h1c, rig.port(0), false, 1, &mine });
+    try support.blocking(memSerial, .{ &a, .h1c, rig.port(0), false, 1, &mine });
     try expectExactly("::1 holders", pressure.held, 3);
     try expectExactly("127.0.0.1 holder", mine.held, 1);
-    const r0 = rig.refusals(.request_bytes);
+    const r0 = rig.clientRefusals(.request_bytes);
     complete_alloc = 100 * kib;
     const Probe = struct {
         fn run(port: u16, is_complete: bool, out: *Raw) void {
             const fd = rawConnect(false, port) catch return;
             defer _ = std.c.close(fd);
             if (is_complete) {
-                _ = rawSend(fd, "GET /alloc HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                _ = support.rawSend(fd, "GET /alloc HTTP/1.1\r\nHost: localhost\r\n\r\n");
             } else {
                 // With the request's fields, more than its first block
                 // holds: the copy needs a second block.
@@ -1113,7 +1022,7 @@ fn h1ShareRefusal(rt: *zio.Runtime, gpa: std.mem.Allocator, complete: bool) !voi
                 var req: [256 + body_len]u8 = undefined;
                 const head = std.fmt.bufPrint(&req, "POST /hold100k HTTP/1.1\r\nHost: localhost\r\ncontent-length: {d}\r\n\r\n", .{body_len}) catch return;
                 @memset(req[head.len..][0..body_len], 'b');
-                _ = rawSend(fd, req[0 .. head.len + body_len]);
+                _ = support.rawSend(fd, req[0 .. head.len + body_len]);
             }
             rawRead(fd, 2000, out);
             // The rest of the head, for the connection: close check.
@@ -1125,11 +1034,11 @@ fn h1ShareRefusal(rt: *zio.Runtime, gpa: std.mem.Allocator, complete: bool) !voi
         }
     };
     var got: Raw = .{};
-    try blocking(Probe.run, .{ rig.port(0), complete, &got });
-    std.debug.print("shares h1 {s} refusal: {s}; refusals {d}\n", .{ if (complete) "complete-handler" else "request-copy", got.text(), rig.refusals(.request_bytes) - r0 });
+    try support.blocking(Probe.run, .{ rig.port(0), complete, &got });
+    std.debug.print("shares h1 {s} refusal: {s}; refusals {d}\n", .{ if (complete) "complete-handler" else "request-copy", got.text(), rig.clientRefusals(.request_bytes) - r0 });
     try std.testing.expect(got.statusIs("503"));
     try std.testing.expect(std.mem.indexOf(u8, got.text(), "connection: close") != null);
-    try std.testing.expect(rig.refusals(.request_bytes) - r0 >= 1);
+    try std.testing.expect(rig.clientRefusals(.request_bytes) - r0 >= 1);
     try letGo(&rig, &.{ &a, &d });
 }
 
@@ -1141,10 +1050,10 @@ fn h1CompleteRefusal(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share request pool bytes (HTTP/1.1): a request whose copy the client's share refuses is answered 503 and closed" {
-    try runIn(h1CopyRefusal);
+    try support.runIn(4, h1CopyRefusal, .{});
 }
 test "share request pool bytes (HTTP/1.1): a complete handler whose allocation the client's share refuses answers 503" {
-    try runIn(h1CompleteRefusal);
+    try support.runIn(4, h1CompleteRefusal, .{});
 }
 
 /// A PROXY TLS connection takes its handshake slot after its header, charged
@@ -1152,13 +1061,13 @@ test "share request pool bytes (HTTP/1.1): a complete handler whose allocation t
 /// progress under pressure is closed there.
 fn proxyHandshakes(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Share 2, mark (and cap) 4.
     limits.concurrent_tls_handshakes = 16;
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
     var rig: Rig = undefined;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-    try rig.start(rt, gpa, &.{.{ .tls = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, true);
+    try startRig(&rig, rt, gpa, &.{.{ .tls = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, true);
     defer rig.stop();
     var c: Conns = .{ .gpa = gpa };
     defer c.closeAll();
@@ -1171,7 +1080,7 @@ fn proxyHandshakes(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
                 conns.addRaw(fd);
                 var buf: [proxy.fixed_bytes + 64]u8 = undefined;
                 const len = proxy.encode(&buf, .{ .peer = src });
-                _ = rawSend(fd, buf[0..len]);
+                _ = support.rawSend(fd, buf[0..len]);
                 var r: Raw = .{};
                 rawRead(fd, 250, &r);
                 if (!r.closed) open.* += 1;
@@ -1180,14 +1089,14 @@ fn proxyHandshakes(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     };
     const s_src: Peer = .{ .ip4 = .{ 198, 51, 100, 20 } };
     const t_src: Peer = .{ .ip4 = .{ 198, 51, 100, 21 } };
-    const r0 = rig.refusals(.handshakes);
+    const r0 = rig.clientRefusals(.handshakes);
     var s_open: usize = 0;
     var t_open: usize = 0;
-    try blocking(Run.run, .{ &c, rig.port(0), s_src, 8, &s_open });
-    try blocking(Run.run, .{ &c, rig.port(0), t_src, 3, &t_open });
-    const s_held = rig.count(v4Key(.{ 198, 51, 100, 20 }), .handshakes);
-    const t_held = rig.count(v4Key(.{ 198, 51, 100, 21 }), .handshakes);
-    std.debug.print("shares handshakes PROXY TLS: 198.51.100.20 holds {d} handshakes, {d} of 8 open (cap 4); 198.51.100.21 holds {d}, {d} of 3 open (share 2); server {d}; refusals {d}\n", .{ s_held, s_open, t_held, t_open, rig.server.accounting.active_handshakes.load(.acquire), rig.refusals(.handshakes) - r0 });
+    try support.blocking(Run.run, .{ &c, rig.port(0), s_src, 8, &s_open });
+    try support.blocking(Run.run, .{ &c, rig.port(0), t_src, 3, &t_open });
+    const s_held = rig.clientCount(support.v4Key(.{ 198, 51, 100, 20 }), .handshakes);
+    const t_held = rig.clientCount(support.v4Key(.{ 198, 51, 100, 21 }), .handshakes);
+    std.debug.print("shares handshakes PROXY TLS: 198.51.100.20 holds {d} handshakes, {d} of 8 open (cap 4); 198.51.100.21 holds {d}, {d} of 3 open (share 2); server {d}; refusals {d}\n", .{ s_held, s_open, t_held, t_open, rig.server.accounting.active_handshakes.load(.acquire), rig.clientRefusals(.handshakes) - r0 });
     try expectExactly("one PROXY source's handshakes", s_held, 4);
     try expectExactly("one PROXY source's open connections", s_open, 4);
     try expectExactly("a second PROXY source's handshakes", t_held, 2);
@@ -1195,7 +1104,7 @@ fn proxyHandshakes(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share TLS handshakes in progress (PROXY v2): a source over its share is closed after its header" {
-    try runIn(proxyHandshakes);
+    try support.runIn(4, proxyHandshakes, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,7 +1129,7 @@ fn outboundRun(conns: *Conns, tr: Tr, port: u16, v6: bool, n_conns: usize, per_c
 
 fn outboundRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Share 128 KiB, mark (and cap) 256 KiB: 4 and 8 writes of 32 KiB. A
     // connection's budget is a share (nested), 4 writes; the write-pool
     // floor fits under it.
@@ -1232,7 +1141,7 @@ fn outboundRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     const mark = 256 * kib;
     const share = 128 * kib;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1241,37 +1150,37 @@ fn outboundRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
         a.closeAll();
         d.closeAll();
     }
-    const r0 = rig.refusals(.outbound_bytes);
+    const r0 = rig.clientRefusals(.outbound_bytes);
 
     // 1. Serially: four connections of three writes each, one at a time.
     var serial: Tally = .{};
-    try blocking(outboundRun, .{ &a, tr, rig.port(0), false, 4, 3, &serial });
+    try support.blocking(outboundRun, .{ &a, tr, rig.port(0), false, 4, 3, &serial });
     const Done = struct {
         fn f(n: usize) bool {
             return big_written.load(.acquire) + big_refused.load(.acquire) >= n;
         }
     };
     try waitFor("every attacker write written or refused", @as(usize, 12), Done.f, 5 * std.time.ns_per_s);
-    const held_serial = rig.count(attacker, .outbound_bytes);
+    const held_serial = rig.clientCount(attacker, .outbound_bytes);
     const refused_serial = big_refused.load(.acquire);
     // 2. ::1 during the attack: two connections of three writes. Four fit
     // its share; the rest are refused (the connection's own budget, four
     // writes, is never the limit here).
     var second: Tally = .{};
-    try blocking(outboundRun, .{ &d, tr, rig.port(1), true, 2, 3, &second });
+    try support.blocking(outboundRun, .{ &d, tr, rig.port(1), true, 2, 3, &second });
     try waitFor("every ::1 write written or refused", @as(usize, 18), Done.f, 5 * std.time.ns_per_s);
-    const held_second = rig.count(defender, .outbound_bytes);
+    const held_second = rig.clientCount(defender, .outbound_bytes);
     const refused_second = big_refused.load(.acquire) - refused_serial;
     var resets: usize = 0;
     for (a.h2[0..a.n]) |*c| {
         for (c.*.?.rst) |r| resets += @intFromBool(r != null);
     }
-    std.debug.print("shares outbound bytes {s} serial: 127.0.0.1 holds {d} KiB, {d} of 12 writes refused, {d} streams reset (mark {d} KiB, one write at most 32 KiB past it); ::1 holds {d} KiB, {d} of 6 refused (share {d} KiB); refusals {d}\n", .{ @tagName(tr), held_serial / kib, refused_serial, resets, mark / kib, held_second / kib, refused_second, share / kib, rig.refusals(.outbound_bytes) - r0 });
+    std.debug.print("shares outbound bytes {s} serial: 127.0.0.1 holds {d} KiB, {d} of 12 writes refused, {d} streams reset (mark {d} KiB, one write at most 32 KiB past it); ::1 holds {d} KiB, {d} of 6 refused (share {d} KiB); refusals {d}\n", .{ @tagName(tr), held_serial / kib, refused_serial, resets, mark / kib, held_second / kib, refused_second, share / kib, rig.clientRefusals(.outbound_bytes) - r0 });
     try expectExactly("127.0.0.1 outbound bytes, serially", held_serial, mark);
     try expectExactly("127.0.0.1 writes refused, serially", refused_serial, 4);
     try expectExactly("::1 outbound bytes during the attack", held_second, share);
     try expectExactly("::1 writes refused during the attack", refused_second, 2);
-    try expectExactly("outbound refusals", rig.refusals(.outbound_bytes) - r0, refused_serial + refused_second);
+    try expectExactly("outbound refusals", rig.clientRefusals(.outbound_bytes) - r0, refused_serial + refused_second);
     try letGo(&rig, &.{ &a, &d });
 
     // 3. At once: four connections of four writes, every request sent
@@ -1287,9 +1196,9 @@ fn outboundRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     };
     big_written.store(0, .release);
     big_refused.store(0, .release);
-    try blocking(AtOnce.run, .{ &a, tr, rig.port(0) });
+    try support.blocking(AtOnce.run, .{ &a, tr, rig.port(0) });
     try waitFor("every write written or refused, at once", @as(usize, 16), Done.f, 5 * std.time.ns_per_s);
-    const held_once = rig.count(attacker, .outbound_bytes);
+    const held_once = rig.clientCount(attacker, .outbound_bytes);
     std.debug.print("shares outbound bytes {s} at once: 127.0.0.1 holds {d} KiB from 16 writes sent at once, {d} refused (mark {d} KiB, plus at most {d} writes of 32 KiB in flight)\n", .{ @tagName(tr), held_once / kib, big_refused.load(.acquire), mark / kib, executors });
     try expectAtMost("127.0.0.1 outbound bytes, at once", held_once, mark + executors * big_bytes);
     try letGo(&rig, &.{ &a, &d });
@@ -1303,10 +1212,10 @@ fn outboundTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share outbound bytes (h2c): the per-stream shed past the cap; a second identity gets a full share" {
-    try runIn(outboundH2c);
+    try support.runIn(4, outboundH2c, .{});
 }
 test "share outbound bytes (TLS): the per-stream shed past the cap; a second identity gets a full share" {
-    try runIn(outboundTls);
+    try support.runIn(4, outboundTls, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,12 +1239,12 @@ fn brotliRun(conns: *Conns, tr: Tr, port: u16, v6: bool, n: usize, out: *Tally) 
 
 fn compressionRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.response_compression = true;
     // Share 2, mark (and cap) 4.
     limits.compression_contexts_per_server = 16;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1344,20 +1253,20 @@ fn compressionRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
         a.closeAll();
         d.closeAll();
     }
-    const r0 = rig.refusals(.compression);
+    const r0 = rig.clientRefusals(.compression);
     var mine: Tally = .{};
-    try blocking(brotliRun, .{ &a, tr, rig.port(0), false, 10, &mine });
-    const held_a = rig.count(attacker, .compression);
+    try support.blocking(brotliRun, .{ &a, tr, rig.port(0), false, 10, &mine });
+    const held_a = rig.clientCount(attacker, .compression);
     var second: Tally = .{};
-    try blocking(brotliRun, .{ &d, tr, rig.port(1), true, 3, &second });
-    const held_d = rig.count(defender, .compression);
-    std.debug.print("shares compression {s}: 127.0.0.1 {d} compressed, {d} identity (holds {d}, cap 4); ::1 {d} compressed, {d} identity (holds {d}, share 2); refusals {d}\n", .{ @tagName(tr), mine.admitted, mine.refused, held_a, second.admitted, second.refused, held_d, rig.refusals(.compression) - r0 });
+    try support.blocking(brotliRun, .{ &d, tr, rig.port(1), true, 3, &second });
+    const held_d = rig.clientCount(defender, .compression);
+    std.debug.print("shares compression {s}: 127.0.0.1 {d} compressed, {d} identity (holds {d}, cap 4); ::1 {d} compressed, {d} identity (holds {d}, share 2); refusals {d}\n", .{ @tagName(tr), mine.admitted, mine.refused, held_a, second.admitted, second.refused, held_d, rig.clientRefusals(.compression) - r0 });
     try expectExactly("127.0.0.1 compressed", mine.admitted, 4);
     try expectExactly("127.0.0.1 identity", mine.refused, 6);
     try expectExactly("127.0.0.1 contexts", held_a, 4);
     try expectExactly("::1 compressed during the attack", second.admitted, 2);
     try expectExactly("::1 identity during the attack", second.refused, 1);
-    try expectExactly("compression refusals", rig.refusals(.compression) - r0, mine.refused + second.refused);
+    try expectExactly("compression refusals", rig.clientRefusals(.compression) - r0, mine.refused + second.refused);
     try letGo(&rig, &.{ &a, &d });
 
     // At once: two connections of six streams, sent before any is read.
@@ -1371,14 +1280,14 @@ fn compressionRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
             }
         }
     };
-    try blocking(AtOnce.run, .{ &a, tr, rig.port(0) });
+    try support.blocking(AtOnce.run, .{ &a, tr, rig.port(0) });
     const Started = struct {
         fn f(n: usize) bool {
             return started.load(.acquire) >= n;
         }
     };
     try waitFor("every response started, at once", @as(usize, 12), Started.f, 5 * std.time.ns_per_s);
-    const held_once = rig.count(attacker, .compression);
+    const held_once = rig.clientCount(attacker, .compression);
     std.debug.print("shares compression {s} at once: 127.0.0.1 holds {d} contexts from 12 responses started at once (cap 4, plus at most {d} in flight)\n", .{ @tagName(tr), held_once, executors });
     try expectAtMost("127.0.0.1 contexts, at once", held_once, 4 + executors);
     try letGo(&rig, &.{ &a, &d });
@@ -1392,10 +1301,10 @@ fn compressionTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share compression contexts (h2c): identity encoding past the cap; a second identity gets a full share" {
-    try runIn(compressionH2c);
+    try support.runIn(4, compressionH2c, .{});
 }
 test "share compression contexts (TLS): identity encoding past the cap; a second identity gets a full share" {
-    try runIn(compressionTls);
+    try support.runIn(4, compressionTls, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,10 +1341,10 @@ fn proxySerial(conns: *Conns, port: u16, src: Peer, n: usize, out: *Tally) void 
 }
 
 fn proxyRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, max_connections: usize) !void {
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_connections = max_connections;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-    try rig.start(rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
+    try startRig(rig, rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
 }
 
 /// One /48 holds what one address may: the aggregate's share is L/4, on the
@@ -1452,21 +1361,21 @@ fn aggregateRow(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         release.store(true, .release);
         a.closeAll();
     }
-    const r0 = rig.refusals(.connections);
+    const r0 = rig.clientRefusals(.connections);
     var per64: [6]Tally = @splat(.{});
     for (&per64, 0..) |*t, i| {
         var addr = ip6("2001:db8:1::5");
         addr[7] = @intCast(i + 1); // 2001:db8:1:N::5, one /64 each, one /48
-        try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip6 = addr }, 3, t });
+        try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip6 = addr }, 3, t });
     }
-    const agg = rig.count(v6AggKey(ip6("2001:db8:1::5")), .connections);
+    const agg = rig.clientCount(v6AggKey(ip6("2001:db8:1::5")), .connections);
     var other48: Tally = .{};
-    try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip6 = ip6("2001:db8:2::5") }, 3, &other48 });
+    try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip6 = ip6("2001:db8:2::5") }, 3, &other48 });
     var v4: Tally = .{};
-    try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, 40 } }, 3, &v4 });
+    try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, 40 } }, 3, &v4 });
     var admitted_48: usize = 0;
     for (per64) |t| admitted_48 += t.admitted;
-    std.debug.print("shares aggregate: 2001:db8:1::/48 over six /64s admitted {d} of 18 (aggregate holds {d}, cap 4); 2001:db8:2::/48 admitted {d} of 3 (share 2); 192.0.2.40 admitted {d} of 3 (share 2); refusals {d}\n", .{ admitted_48, agg, other48.admitted, v4.admitted, rig.refusals(.connections) - r0 });
+    std.debug.print("shares aggregate: 2001:db8:1::/48 over six /64s admitted {d} of 18 (aggregate holds {d}, cap 4); 2001:db8:2::/48 admitted {d} of 3 (share 2); 192.0.2.40 admitted {d} of 3 (share 2); refusals {d}\n", .{ admitted_48, agg, other48.admitted, v4.admitted, rig.clientRefusals(.connections) - r0 });
     try expectExactly("one /48's aggregate", agg, 4);
     try expectExactly("one /48 admitted over six /64s", admitted_48, 4);
     try expectExactly("another /48 during the attack", other48.admitted, 2);
@@ -1475,7 +1384,7 @@ fn aggregateRow(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share IPv6 aggregate (PROXY v2): one /48 over many /64s holds the cap of one address; others get a full share" {
-    try runIn(aggregateRow);
+    try support.runIn(4, aggregateRow, .{});
 }
 
 /// The NAT case, which the design does not promise to serve: one identity
@@ -1495,19 +1404,19 @@ fn natRow(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }
     const nat: Peer = .{ .ip4 = .{ 198, 51, 100, 7 } };
     var idle: Tally = .{};
-    try blocking(proxySerial, .{ &a, rig.port(0), nat, 15, &idle });
+    try support.blocking(proxySerial, .{ &a, rig.port(0), nat, 15, &idle });
     std.debug.print("shares NAT at idle: 198.51.100.7 admitted {d} of 15 (the mark is 10 of 40: 25%)\n", .{idle.admitted});
     try expectExactly("the NAT at idle", idle.admitted, 10);
     try letGo(&rig, &.{&a});
 
     var others: [3]Tally = @splat(.{});
     for (&others, 0..) |*t, i| {
-        try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, @intCast(1 + i) } }, 4, t });
+        try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, @intCast(1 + i) } }, 4, t });
         try expectExactly("an identity filling 30%", t.admitted, 4);
     }
     const before = rig.server.active_connections.load(.acquire);
     var busy: Tally = .{};
-    try blocking(proxySerial, .{ &a, rig.port(0), nat, 15, &busy });
+    try support.blocking(proxySerial, .{ &a, rig.port(0), nat, 15, &busy });
     std.debug.print("shares NAT at 30% use: {d} of 40 held by three others; 198.51.100.7 admitted {d} of 15 (its share, 5: 12.5%), with {d} of 40 still free after\n", .{ before, busy.admitted, 40 - rig.server.active_connections.load(.acquire) });
     try expectExactly("server use before the NAT", before, 12);
     try expectExactly("the NAT at 30% use", busy.admitted, 5);
@@ -1515,11 +1424,11 @@ fn natRow(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "share NAT case (PROXY v2): a crowd behind one address gets the cap at idle and only its share at 30% use" {
-    try runIn(natRow);
+    try support.runIn(4, natRow, .{});
 }
 
 test "share connections (PROXY v2): a source over its share is closed after its header" {
-    try runIn(struct {
+    try support.runIn(4, struct {
         fn f(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
             resetRoutes();
             var rig: Rig = undefined;
@@ -1531,17 +1440,17 @@ test "share connections (PROXY v2): a source over its share is closed after its 
                 release.store(true, .release);
                 a.closeAll();
             }
-            const r0 = rig.refusals(.connections);
+            const r0 = rig.clientRefusals(.connections);
             var src: Tally = .{};
-            try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 9 } }, 10, &src });
+            try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 9 } }, 10, &src });
             var other: Tally = .{};
-            try blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 10 } }, 3, &other });
-            std.debug.print("shares PROXY connections: 203.0.113.9 admitted {d} of 10 (cap 4); 203.0.113.10 admitted {d} of 3 (share 2); refusals {d}; server holds {d}\n", .{ src.admitted, other.admitted, rig.refusals(.connections) - r0, rig.server.active_connections.load(.acquire) });
+            try support.blocking(proxySerial, .{ &a, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 10 } }, 3, &other });
+            std.debug.print("shares PROXY connections: 203.0.113.9 admitted {d} of 10 (cap 4); 203.0.113.10 admitted {d} of 3 (share 2); refusals {d}; server holds {d}\n", .{ src.admitted, other.admitted, rig.clientRefusals(.connections) - r0, rig.server.active_connections.load(.acquire) });
             try expectExactly("one PROXY source", src.admitted, 4);
             try expectExactly("a second PROXY source", other.admitted, 2);
             try letGo(&rig, &.{&a});
         }
-    }.f);
+    }.f, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,8 +1468,8 @@ fn rateOnly(rig: *Rig, k: accounts.Key) bool {
 /// Wait, off a zio task, until the server's connections are `n` again (the
 /// last one closed and released).
 fn waitConnections(server: *starh2.Server, n: usize) void {
-    const deadline = nowNs() + 5 * std.time.ns_per_s;
-    while (server.active_connections.load(.acquire) != n and nowNs() < deadline) osSleepMs(2);
+    const deadline = support.nowNs() + 5 * std.time.ns_per_s;
+    while (server.active_connections.load(.acquire) != n and support.nowNs() < deadline) support.sleepMs(2);
 }
 
 const Reconnect = struct {
@@ -1581,22 +1490,22 @@ fn reconnectSerial(rig: *Rig, conns: *Conns, tr: Tr, n: usize, base: usize, out:
         waitConnections(&rig.server, base);
         // Until its handler's link lets go too: then the record has no
         // holder, and only its bucket can keep it.
-        const deadline = nowNs() + 2 * std.time.ns_per_s;
-        while (rig.server.clients.lookup(attacker) != null and nowNs() < deadline) osSleepMs(2);
+        const deadline = support.nowNs() + 2 * std.time.ns_per_s;
+        while (rig.server.clients.lookup(attacker) != null and support.nowNs() < deadline) support.sleepMs(2);
         if (rateOnly(rig, attacker)) out.rate_only_seen += 1;
     }
 }
 
 fn reconnectRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Connections: share 2, mark 4. A connection-start burst of 4 that
     // refills one a minute, so none comes back during the test.
     limits.max_connections = 16;
     limits.connection_start_burst = 4;
     limits.connection_start_refill_ns = 60 * std.time.ns_per_s;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, tr, limits);
+    try startPair(&rig, rt, gpa, tr, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1607,23 +1516,23 @@ fn reconnectRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     }
     // Pressure: ::1 holds its cap, 4, so the server is at the mark.
     var hold: Tally = .{};
-    try blocking(connSerial, .{ &d, tr, rig.port(1), true, 4, &hold });
+    try support.blocking(connSerial, .{ &d, tr, rig.port(1), true, 4, &hold });
     try expectExactly("::1 holding the mark", hold.admitted, 4);
     const r0 = rateRefusals(&rig, 0);
     // 127.0.0.1 reconnects serially, six times: never more than one
     // connection, always under its share, so only the bucket can refuse.
     var busy: Reconnect = .{};
-    try blocking(reconnectSerial, .{ &rig, &a, tr, 6, 4, &busy });
+    try support.blocking(reconnectSerial, .{ &rig, &a, tr, 6, 4, &busy });
     const refused_busy = rateRefusals(&rig, 0) - r0;
     // No pressure: the empty bucket admits.
-    try blocking(Conns.closeAll, .{&d});
+    try support.blocking(Conns.closeAll, .{&d});
     try waitFor("::1 gone", &rig.server, struct {
         fn f(s: *starh2.Server) bool {
             return s.active_connections.load(.acquire) == 0;
         }
     }.f, 5 * std.time.ns_per_s);
     var idle: Reconnect = .{};
-    try blocking(reconnectSerial, .{ &rig, &a, tr, 3, 0, &idle });
+    try support.blocking(reconnectSerial, .{ &rig, &a, tr, 3, 0, &idle });
     std.debug.print("shares connection starts {s}: under pressure 127.0.0.1 reconnected serially 6 times: {d} admitted, {d} closed at accept (burst 4), record rate-only between starts {d} times; then at idle {d} of 3 admitted; rate refusals {d}\n", .{ @tagName(tr), busy.admitted, busy.refused, busy.rate_only_seen, idle.admitted, refused_busy });
     try expectExactly("serial reconnects admitted under pressure", busy.admitted, 4);
     try expectExactly("serial reconnects refused under pressure", busy.refused, 2);
@@ -1643,13 +1552,13 @@ fn reconnectH1c(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "bucket connection starts (h2c): a serial reconnect does not regain its burst; only under pressure" {
-    try runIn(reconnectH2c);
+    try support.runIn(4, reconnectH2c, .{});
 }
 test "bucket connection starts (TLS): a serial reconnect does not regain its burst; only under pressure" {
-    try runIn(reconnectTls);
+    try support.runIn(4, reconnectTls, .{});
 }
 test "bucket connection starts (HTTP/1.1): a serial reconnect does not regain its burst; only under pressure" {
-    try runIn(reconnectH1c);
+    try support.runIn(4, reconnectH1c, .{});
 }
 
 /// TLS handshake starts: their own bucket, on the handshakes' pressure. ::1
@@ -1657,13 +1566,13 @@ test "bucket connection starts (HTTP/1.1): a serial reconnect does not regain it
 /// theirs, so only the handshake bucket can refuse.
 fn handshakeStarts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.concurrent_tls_handshakes = 16;
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
     limits.handshake_start_burst = 4;
     limits.handshake_start_refill_ns = 60 * std.time.ns_per_s;
     var rig: Rig = undefined;
-    try rig.startPair(rt, gpa, .tls, limits);
+    try startPair(&rig, rt, gpa, .tls, limits);
     defer rig.stop();
     var a: Conns = .{ .gpa = gpa };
     var d: Conns = .{ .gpa = gpa };
@@ -1673,20 +1582,20 @@ fn handshakeStarts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         d.closeAll();
     }
     var hold: Tally = .{};
-    try blocking(hsSerial, .{ &d, rig.port(1), true, 4, &hold });
+    try support.blocking(hsSerial, .{ &d, rig.port(1), true, 4, &hold });
     try expectExactly("::1 handshakes held", hold.admitted, 4);
     const r0 = rateRefusals(&rig, 1);
     var busy: Reconnect = .{};
-    try blocking(reconnectSerial, .{ &rig, &a, .tls, 6, 4, &busy });
+    try support.blocking(reconnectSerial, .{ &rig, &a, .tls, 6, 4, &busy });
     const refused = rateRefusals(&rig, 1) - r0;
-    try blocking(Conns.closeAll, .{&d});
+    try support.blocking(Conns.closeAll, .{&d});
     try waitFor("::1 handshakes gone", &rig.server, struct {
         fn f(s: *starh2.Server) bool {
             return s.active_connections.load(.acquire) == 0;
         }
     }.f, 5 * std.time.ns_per_s);
     var idle: Reconnect = .{};
-    try blocking(reconnectSerial, .{ &rig, &a, .tls, 3, 0, &idle });
+    try support.blocking(reconnectSerial, .{ &rig, &a, .tls, 3, 0, &idle });
     std.debug.print("shares handshake starts TLS: with 4 handshakes held by ::1, 127.0.0.1 shook hands 6 times serially: {d} admitted, {d} closed at accept (burst 4); then {d} of 3 with none held; handshake-start refusals {d}, connection-start refusals {d}\n", .{ busy.admitted, busy.refused, idle.admitted, refused, rateRefusals(&rig, 0) });
     try expectExactly("handshakes admitted under handshake pressure", busy.admitted, 4);
     try expectExactly("handshake-start refusals", refused, 2);
@@ -1695,7 +1604,7 @@ fn handshakeStarts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "bucket TLS handshake starts: their own bucket, refused only while the handshakes are at their mark" {
-    try runIn(handshakeStarts);
+    try support.runIn(4, handshakeStarts, .{});
 }
 
 /// The rate-only records under churn: a table with a reserve of two
@@ -1705,7 +1614,7 @@ test "bucket TLS handshake starts: their own bucket, refused only while the hand
 /// table. On a PROXY endpoint, so every identity is a header.
 fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Connections: mark 1, so the one holder below is pressure.
     limits.max_connections = 2;
     limits.concurrent_tls_handshakes = 1;
@@ -1716,7 +1625,7 @@ fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.connection_start_refill_ns = 600 * std.time.ns_per_s;
     var rig: Rig = undefined;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-    try rig.start(rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
+    try startRig(&rig, rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
     defer rig.stop();
     var h: Conns = .{ .gpa = gpa };
     var a: Conns = .{ .gpa = gpa };
@@ -1742,10 +1651,10 @@ fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         }
     };
     var held: Tally = .{};
-    try blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 1 } }, 1, &held });
+    try support.blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 1 } }, 1, &held });
     try expectExactly("the holder", held.admitted, 1);
     var got: [3]usize = .{ 0, 0, 0 };
-    try blocking(Churn.run, .{ &rig, &a, Peer{ .ip4 = .{ 198, 51, 100, 1 } }, &got });
+    try support.blocking(Churn.run, .{ &rig, &a, Peer{ .ip4 = .{ 198, 51, 100, 1 } }, &got });
     const st = rig.server.clients.stats();
     const records = rig.server.clients.records.len;
     const evictions = st.evictions;
@@ -1758,7 +1667,7 @@ fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "bucket rate-only records: churn evicts the record that refills soonest, and keeps the emptiest bucket" {
-    try runIn(evictionChurn);
+    try support.runIn(4, evictionChurn, .{});
 }
 
 /// On a PROXY endpoint the connection is counted at accept, before its
@@ -1768,14 +1677,14 @@ test "bucket rate-only records: churn evicts the record that refills soonest, an
 /// four it is refused.
 fn proxyStartReading(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Connections: share 2, mark 4. A burst of one.
     limits.max_connections = 16;
     limits.connection_start_burst = 1;
     limits.connection_start_refill_ns = 600 * std.time.ns_per_s;
     var rig: Rig = undefined;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-    try rig.start(rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
+    try startRig(&rig, rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
     defer rig.stop();
     var h: Conns = .{ .gpa = gpa };
     var x: Conns = .{ .gpa = gpa };
@@ -1794,17 +1703,17 @@ fn proxyStartReading(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     };
     // Three held below the mark (another source, admitted freely).
     var hold: Tally = .{};
-    try blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 40 } }, 3, &hold });
+    try support.blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 40 } }, 3, &hold });
     try expectExactly("held below the mark", hold.admitted, 3);
     var first = false;
     var second = false;
     var third = false;
-    try blocking(Once.run, .{ &rig, &x, src, 3, &first });
+    try support.blocking(Once.run, .{ &rig, &x, src, 3, &first });
     // Its bucket is empty now; the server holds 3, below the mark.
-    try blocking(Once.run, .{ &rig, &x, src, 3, &second });
+    try support.blocking(Once.run, .{ &rig, &x, src, 3, &second });
     // A fourth held: at the mark.
-    try blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 40 } }, 1, &hold });
-    try blocking(Once.run, .{ &rig, &x, src, 4, &third });
+    try support.blocking(proxySerial, .{ &h, rig.port(0), Peer{ .ip4 = .{ 203, 0, 113, 40 } }, 1, &hold });
+    try support.blocking(Once.run, .{ &rig, &x, src, 4, &third });
     std.debug.print("shares PROXY start reading: burst 1; with 3 held 198.51.100.30 admitted {} then {} (empty bucket, below the mark); with 4 held {}; rate refusals {d}\n", .{ first, second, third, rateRefusals(&rig, 0) });
     try std.testing.expect(first);
     try std.testing.expect(second);
@@ -1812,7 +1721,7 @@ fn proxyStartReading(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "bucket connection starts (PROXY v2): the pressure reading leaves out the connection counted at accept" {
-    try runIn(proxyStartReading);
+    try support.runIn(4, proxyStartReading, .{});
 }
 
 /// The /48 aggregate has its own start buckets: one /48 starts no faster
@@ -1824,7 +1733,7 @@ const AggStart = enum { connection, handshake };
 
 fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     // Connections: mark 4 of 16; handshakes in progress: mark 4 of 16.
     limits.max_connections = 16;
     limits.concurrent_tls_handshakes = 16;
@@ -1843,7 +1752,7 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const tcp: starh2.EndpointConfig.Tcp = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } };
     const endpoint: starh2.EndpointConfig = if (which == .connection) .{ .h2c_prior_knowledge = tcp } else .{ .tls = tcp };
-    try rig.start(rt, gpa, &.{endpoint}, limits, which == .handshake);
+    try startRig(&rig, rt, gpa, &.{endpoint}, limits, which == .handshake);
     defer rig.stop();
     var h: Conns = .{ .gpa = gpa };
     var x: Conns = .{ .gpa = gpa };
@@ -1859,7 +1768,7 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
     switch (which) {
         .connection => {
             var held: Tally = .{};
-            try blocking(proxySerial, .{ &h, rig.port(0), holder, 4, &held });
+            try support.blocking(proxySerial, .{ &h, rig.port(0), holder, 4, &held });
             try expectExactly("connections held by another identity", held.admitted, 4);
         },
         .handshake => {
@@ -1871,10 +1780,10 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
                     c.addRaw(fd);
                     var buf: [proxy.fixed_bytes + 64]u8 = undefined;
                     const n = proxy.encode(&buf, .{ .peer = src });
-                    _ = rawSend(fd, buf[0..n]);
+                    _ = support.rawSend(fd, buf[0..n]);
                 }
             };
-            for (0..4) |_| try blocking(Hold.run, .{ &h, rig.port(0), holder });
+            for (0..4) |_| try support.blocking(Hold.run, .{ &h, rig.port(0), holder });
             try waitFor("four handshakes held by another identity", &rig.server, struct {
                 fn f(srv: *starh2.Server) bool {
                     return srv.accounting.active_handshakes.load(.acquire) == 4;
@@ -1903,8 +1812,8 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
             switch (w) {
                 .connection => waitConnections(&r.server, 4),
                 .handshake => {
-                    const deadline = nowNs() + 3 * std.time.ns_per_s;
-                    while ((r.server.active_connections.load(.acquire) != 4 or r.server.accounting.active_handshakes.load(.acquire) != 4) and nowNs() < deadline) osSleepMs(2);
+                    const deadline = support.nowNs() + 3 * std.time.ns_per_s;
+                    while ((r.server.active_connections.load(.acquire) != 4 or r.server.accounting.active_handshakes.load(.acquire) != 4) and support.nowNs() < deadline) support.sleepMs(2);
                 },
             }
             return ok;
@@ -1920,7 +1829,7 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
     const kind: u1 = if (which == .connection) 0 else 1;
     const r0 = rateRefusals(&rig, kind);
     var got: [5]bool = @splat(false);
-    try blocking(Starts.run, .{ &rig, &x, which, &got });
+    try support.blocking(Starts.run, .{ &rig, &x, which, &got });
     const refused = rateRefusals(&rig, kind) - r0;
     std.debug.print("shares {s} starts, IPv6 aggregate: five /64s of 2001:db8:40::/48 under pressure, burst 4: admitted {any}; rate refusals {d}\n", .{ @tagName(which), got, refused });
     for (got[0..4]) |ok| try std.testing.expect(ok);
@@ -1942,10 +1851,10 @@ fn aggregateHandshakeStarts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "bucket connection starts (PROXY v2): five /64s of one /48 share the /48's bucket" {
-    try runIn(aggregateConnectionStarts);
+    try support.runIn(4, aggregateConnectionStarts, .{});
 }
 test "bucket TLS handshake starts (PROXY v2): five /64s of one /48 share the /48's bucket" {
-    try runIn(aggregateHandshakeStarts);
+    try support.runIn(4, aggregateHandshakeStarts, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1964,9 +1873,9 @@ fn proxyRaw(conns: *Conns, port: u16, src: ?Peer) !void {
     var buf: [proxy.fixed_bytes + 64]u8 = undefined;
     if (src) |p| {
         const n = proxy.encode(&buf, .{ .peer = p });
-        _ = rawSend(fd, buf[0..n]);
+        _ = support.rawSend(fd, buf[0..n]);
     } else {
-        _ = rawSend(fd, proxy.signature[0..6]);
+        _ = support.rawSend(fd, proxy.signature[0..6]);
     }
 }
 
@@ -1975,17 +1884,17 @@ fn proxyRawMany(conns: *Conns, port: u16, n: usize, first: u8) void {
 }
 
 fn waitWaiters(server: *starh2.Server, n: usize) void {
-    const deadline = nowNs() + 3 * std.time.ns_per_s;
-    while (waiterCount(server) < n and nowNs() < deadline) osSleepMs(5);
+    const deadline = support.nowNs() + 3 * std.time.ns_per_s;
+    while (waiterCount(server) < n and support.nowNs() < deadline) support.sleepMs(5);
     // Let the rest that could still arrive arrive.
-    osSleepMs(150);
+    support.sleepMs(150);
 }
 
 fn proxyTlsRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, limits: starh2.Limits, endpoints: usize) !void {
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const one: starh2.EndpointConfig = .{ .tls = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } };
     const eps = [_]starh2.EndpointConfig{ one, one };
-    try rig.start(rt, gpa, eps[0..endpoints], limits, true);
+    try startRig(rig, rt, gpa, eps[0..endpoints], limits, true);
 }
 
 /// Two TLS PROXY endpoints and one handshake slot, held. A TLS PROXY
@@ -1996,7 +1905,7 @@ fn proxyTlsRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, limits: star
 /// 1 still gets its floor.
 fn proxyFloors(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.proxy_header_waiters = 8;
     limits.concurrent_tls_handshakes = 1;
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
@@ -2008,19 +1917,19 @@ fn proxyFloors(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     defer c.closeAll();
     // The holder: past its header, it holds the one handshake slot and
     // sends no ClientHello.
-    try blocking(proxyRaw, .{ &c, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, 1 } } });
+    try support.blocking(proxyRaw, .{ &c, rig.port(0), Peer{ .ip4 = .{ 192, 0, 2, 1 } } });
     try waitFor("the holder's handshake slot", &rig.server, struct {
         fn f(s: *starh2.Server) bool {
             return s.accounting.active_handshakes.load(.acquire) == 1 and waiterCount(s) == 0;
         }
     }.f, 3 * std.time.ns_per_s);
     // Endpoint 0's burst: ten headers.
-    try blocking(proxyRawMany, .{ &c, rig.port(0), 10, 10 });
-    try blocking(waitWaiters, .{ &rig.server, 6 });
+    try support.blocking(proxyRawMany, .{ &c, rig.port(0), 10, 10 });
+    try support.blocking(waitWaiters, .{ &rig.server, 6 });
     const after0 = waiterCount(&rig.server);
     // Endpoint 1: three headers.
-    try blocking(proxyRawMany, .{ &c, rig.port(1), 3, 40 });
-    try blocking(waitWaiters, .{ &rig.server, after0 + 2 });
+    try support.blocking(proxyRawMany, .{ &c, rig.port(1), 3, 40 });
+    try support.blocking(waitWaiters, .{ &rig.server, after0 + 2 });
     const after1 = waiterCount(&rig.server);
     const floor0 = rig.server.proxyFloorUsed(0);
     const floor1 = rig.server.proxyFloorUsed(1);
@@ -2034,7 +1943,7 @@ fn proxyFloors(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY waiters: a stalled TLS PROXY endpoint at its floor does not park a second one; the shared pool absorbs its burst" {
-    try runIn(proxyFloors);
+    try support.runIn(4, proxyFloors, .{});
 }
 
 /// The header deadline is the header's alone. One handshake slot, a header
@@ -2049,7 +1958,7 @@ test "PROXY waiters: a stalled TLS PROXY endpoint at its floor does not park a s
 /// about 3,400) fails.
 fn proxyHeaderDeadline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.concurrent_tls_handshakes = 1;
     limits.preface_timeout_ns = 1500 * ms;
     limits.proxy_header_timeout_ns = 600 * ms;
@@ -2058,13 +1967,13 @@ fn proxyHeaderDeadline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     defer rig.stop();
     const Stalled = struct {
         fn run(port: u16, closed_ms: *?u64) void {
-            const t0 = nowNs();
+            const t0 = support.nowNs();
             const fd = rawConnect(false, port) catch return;
             defer _ = std.c.close(fd);
-            _ = rawSend(fd, proxy.signature[0..6]);
+            _ = support.rawSend(fd, proxy.signature[0..6]);
             var r: Raw = .{};
             rawRead(fd, 2500, &r);
-            if (r.closed) closed_ms.* = (nowNs() - t0) / ms;
+            if (r.closed) closed_ms.* = (support.nowNs() - t0) / ms;
         }
     };
     const Waiter = struct {
@@ -2077,37 +1986,37 @@ fn proxyHeaderDeadline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         fn send(fd: std.c.fd_t, src: Peer) void {
             var buf: [proxy.fixed_bytes + 64]u8 = undefined;
             const n = proxy.encode(&buf, .{ .peer = src });
-            _ = rawSend(fd, buf[0..n]);
+            _ = support.rawSend(fd, buf[0..n]);
         }
 
         fn run(self: *@This()) void {
-            const t0 = nowNs();
+            const t0 = support.nowNs();
             const w = rawConnect(false, self.port) catch return;
             defer _ = std.c.close(w);
-            osSleepMs(400);
+            support.sleepMs(400);
             // H: past its header at once, it takes the one slot and sends no
             // ClientHello, so it holds the slot to its own handshake deadline.
             const h = rawConnect(false, self.port) catch return;
             defer _ = std.c.close(h);
             send(h, .{ .ip4 = .{ 192, 0, 2, 1 } });
-            const until = nowNs() + 300 * ms;
-            while (self.server.accounting.active_handshakes.load(.acquire) != 1 and nowNs() < until) osSleepMs(2);
+            const until = support.nowNs() + 300 * ms;
+            while (self.server.accounting.active_handshakes.load(.acquire) != 1 and support.nowNs() < until) support.sleepMs(2);
             self.holder_held = self.server.accounting.active_handshakes.load(.acquire) == 1;
             const at = t0 + 500 * ms;
-            if (nowNs() < at) osSleepMs((at - nowNs()) / ms);
+            if (support.nowNs() < at) support.sleepMs((at - support.nowNs()) / ms);
             send(w, .{ .ip4 = .{ 192, 0, 2, 2 } });
             var r: Raw = .{};
-            rawRead(w, 2500 - (nowNs() - t0) / ms, &r);
+            rawRead(w, 2500 - (support.nowNs() - t0) / ms, &r);
             if (!r.closed) return;
-            self.closed_ms = (nowNs() - t0) / ms;
+            self.closed_ms = (support.nowNs() - t0) / ms;
             // Nothing of W's left: no waiter slot, no client record.
-            const deadline = nowNs() + 500 * ms;
-            while (nowNs() < deadline) {
-                if (waiterCount(self.server) == 0 and self.server.clients.lookup(v4Key(.{ 192, 0, 2, 2 })) == null) {
-                    self.released_ms = (nowNs() - t0) / ms;
+            const deadline = support.nowNs() + 500 * ms;
+            while (support.nowNs() < deadline) {
+                if (waiterCount(self.server) == 0 and self.server.clients.lookup(support.v4Key(.{ 192, 0, 2, 2 })) == null) {
+                    self.released_ms = (support.nowNs() - t0) / ms;
                     return;
                 }
-                osSleepMs(2);
+                support.sleepMs(2);
             }
         }
     };
@@ -2131,7 +2040,7 @@ fn proxyHeaderDeadline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY waiters: the header deadline is the header's own; the wait for a TLS handshake slot keeps the preface deadline" {
-    try runIn(proxyHeaderDeadline);
+    try support.runIn(4, proxyHeaderDeadline, .{});
 }
 
 test "PROXY waiters: more PROXY endpoints than waiters, and a header deadline past the preface's, are boot errors" {
@@ -2140,16 +2049,16 @@ test "PROXY waiters: more PROXY endpoints than waiters, and a header deadline pa
     defer rt.deinit();
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const pp: starh2.EndpointConfig = .{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } };
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.proxy_header_waiters = 1;
     try std.testing.expectError(error.ProxyWaitersBelowEndpoints, starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{ pp, pp }, .routes = &routes, .tls = null, .limits = limits }));
-    limits = testLimits();
+    limits = support.shortDrainLimits();
     limits.proxy_header_timeout_ns = limits.preface_timeout_ns + 1;
     try std.testing.expectError(error.InvalidConfig, starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{pp}, .routes = &routes, .tls = null, .limits = limits }));
     limits.proxy_header_timeout_ns = 0;
     try std.testing.expectError(error.InvalidConfig, starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{pp}, .routes = &routes, .tls = null, .limits = limits }));
     // Two endpoints and two waiters: a floor of one each, none shared.
-    limits = testLimits();
+    limits = support.shortDrainLimits();
     limits.proxy_header_waiters = 2;
     var s = try starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{ pp, pp }, .routes = &routes, .tls = null, .limits = limits });
     defer s.deinit(gpa);

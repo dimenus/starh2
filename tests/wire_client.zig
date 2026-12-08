@@ -5,6 +5,7 @@ const std = @import("std");
 const zio = @import("zio");
 const starh2 = @import("starh2");
 const tls = @import("tls");
+const support = @import("support.zig");
 
 const frame = starh2.core.frame;
 const h2_oracle = @import("h2_oracle.zig");
@@ -49,19 +50,9 @@ pub fn connectRetry(port: u16, deadline_ns: u64) !c_int {
         var addr: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
         if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0) return fd;
         _ = std.c.close(fd);
-        if (nowNs() >= deadline_ns) return error.Connect;
+        if (support.nowNs() >= deadline_ns) return error.Connect;
         starh2.test_sleep.threadSleepMs(2);
     }
-}
-
-pub fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
-
-pub fn realNow() std.Io.Timestamp {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return .fromNanoseconds(@as(i96, ts.sec) * std.time.ns_per_s + ts.nsec);
 }
 
 /// How many frames of each type a connection delivered, up to the point a
@@ -221,10 +212,10 @@ pub const Wire = struct {
             if (flight) |f| try self.sendRaw(f);
             return;
         }
-        var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, realNow().nanoseconds)))));
+        var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(@as(i128, support.realNow().nanoseconds)))));
         var hs = tls.nonblock.Client.init(.{
             .rng = prng.random(),
-            .now = realNow(),
+            .now = support.realNow(),
             .host = "localhost",
             .root_ca = .empty,
             .insecure_skip_verify = true,
@@ -391,7 +382,7 @@ pub const Wire = struct {
                     return seen;
                 }
             }
-            if (nowNs() >= deadline) return error.Deadline;
+            if (support.nowNs() >= deadline) return error.Deadline;
             const more = self.pump() catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
@@ -408,7 +399,7 @@ pub const Wire = struct {
     /// Read frames, counting each type, until `stop` holds. `closed` also
     /// returns when the server closes first. Returns whether it closed.
     pub fn readUntil(self: *Wire, counts: *Counts, stop: Stop) !bool {
-        const deadline = nowNs() + client_deadline_ns;
+        const deadline = support.nowNs() + client_deadline_ns;
         while (true) {
             const s = try self.next(deadline) orelse return true;
             if (s.ftype < counts.len) counts[s.ftype] += 1;

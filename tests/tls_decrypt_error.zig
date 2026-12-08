@@ -39,10 +39,11 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
+const support = @import("support.zig");
 
 const tls_edge = starh2.edge.tls_edge;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
 
 const dummy: u8 = 0;
@@ -67,13 +68,9 @@ fn bulk(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerro
     }
 }
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/bulk", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = bulk } } },
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
 };
 
 const Proto = enum { h2, http11 };
@@ -134,7 +131,7 @@ fn clientRun(c: *Client) !void {
     const deadline = nowNs() + client_deadline_ns;
     while (!c.corrupt_now.load(.acquire)) {
         if (nowNs() >= deadline) return error.Deadline;
-        sleepMs(1);
+        support.sleepMs(1);
     }
     switch (c.bad) {
         .junk_record => {
@@ -169,10 +166,6 @@ fn clientRun(c: *Client) !void {
         };
     }
     c.closed.store(true, .release);
-}
-
-fn sleepMs(ms: u32) void {
-    starh2.test_sleep.threadSleepMs(ms);
 }
 
 /// A fresh HTTP/2 connection gets `/hello`: the server survived. On an OS

@@ -44,6 +44,7 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
+const support = @import("support.zig");
 
 const accounts = starh2.edge.accounts;
 const proxy = starh2.edge.proxy_protocol;
@@ -53,10 +54,6 @@ const Peer = starh2.Peer;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
-
-fn nowNs() u64 {
-    return zio.Timestamp.now(.monotonic).toNanoseconds();
-}
 
 // ---------------------------------------------------------------------------
 // Routes.
@@ -123,10 +120,10 @@ fn queryMs(req: *const starh2.Request) u64 {
 
 /// Soak: waits `ms` or until canceled, writing as it goes.
 fn honour(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Response) anyerror!void {
-    const until = nowNs() + queryMs(req) * ms;
+    const until = support.nowNs() + queryMs(req) * ms;
     var body = try resp.start(200, &.{});
     const chunk: [512]u8 = @splat('h');
-    while (nowNs() < until) {
+    while (support.nowNs() < until) {
         try body.writeAll(&chunk);
         try zio.sleep(.fromMilliseconds(5));
     }
@@ -135,12 +132,12 @@ fn honour(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Response) any
 
 /// Soak: waits `ms` shielded (ignoring cancel), then tries to answer.
 fn ignore(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Response) anyerror!void {
-    const until = nowNs() + queryMs(req) * ms;
+    const until = support.nowNs() + queryMs(req) * ms;
     {
         zio.beginShield();
         defer zio.endShield();
         _ = req.arena.alloc(u8, 70 * 1024) catch null; // a second block
-        while (nowNs() < until) zio.sleep(.fromMilliseconds(3)) catch {};
+        while (support.nowNs() < until) zio.sleep(.fromMilliseconds(3)) catch {};
     }
     resp.send(200, &.{}, "ignored") catch {};
 }
@@ -174,16 +171,12 @@ fn brotliHeld(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) a
     try body.finish();
 }
 
-fn hello(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    try resp.send(200, &.{}, "ok");
-}
-
 const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/park", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = park } } },
     .{ .method = .GET, .path = "/held", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = held } } },
     .{ .method = .GET, .path = "/honour", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = honour } } },
     .{ .method = .GET, .path = "/ignore", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = ignore } } },
-    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = hello } } },
+    .{ .method = .GET, .path = "/hello", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = support.hello } } },
     .{ .method = .GET, .path = "/big", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = big } } },
     .{ .method = .GET, .path = "/brotli", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = brotliHeld } } },
 };
@@ -191,53 +184,10 @@ const routes = [_]starh2.Route{
 // ---------------------------------------------------------------------------
 // The server.
 
-const Rig = struct {
-    gpa: std.mem.Allocator,
-    server: starh2.Server,
-    handle: zio.JoinHandle(starh2.ServeError!void),
-    cert: []u8 = &.{},
-    key: []u8 = &.{},
+const Rig = support.Rig;
 
-    fn start(self: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, endpoints: []const starh2.EndpointConfig, limits: starh2.Limits, tls_on: bool) !void {
-        const io = rt.io();
-        self.* = .{ .gpa = gpa, .server = undefined, .handle = undefined };
-        var tls_cfg: ?starh2.TlsConfig = null;
-        if (tls_on) {
-            self.cert = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/cert.pem", gpa, .limited(64 * 1024));
-            self.key = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/key.pem", gpa, .limited(64 * 1024));
-            tls_cfg = .{ .certificate_chain_pem = self.cert, .private_key_pem = self.key };
-        }
-        self.server = try starh2.Server.init(gpa, io, .{
-            .endpoints = endpoints,
-            .routes = &routes,
-            .tls = tls_cfg,
-            .limits = limits,
-        });
-        self.handle = try rt.spawn(starh2.Server.serve, .{ &self.server, gpa });
-        try self.server.waitUntilListening(5 * std.time.ns_per_s);
-    }
-
-    fn port(self: *Rig, i: usize) u16 {
-        return self.server.localAddress(i).getPort();
-    }
-
-    /// Shut down, wait for `serve`, and deinit (which checks the table).
-    fn stop(self: *Rig) void {
-        self.server.requestShutdown();
-        serve_deadline.join(&self.server, &self.handle);
-        self.server.deinit(self.gpa);
-        if (self.cert.len != 0) self.gpa.free(self.cert);
-        if (self.key.len != 0) self.gpa.free(self.key);
-    }
-
-    fn entry(self: *Rig, k: accounts.Key) ?accounts.Table.Entry {
-        return self.server.clients.lookup(k);
-    }
-};
-
-fn v4Key(a: [4]u8) accounts.Key {
-    var buf: [accounts.max_refs]accounts.Key = undefined;
-    return accounts.keysFor(.{ .ip4 = a }, 48, &buf)[0];
+fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, endpoints: []const starh2.EndpointConfig, limits: starh2.Limits, tls_on: bool) !void {
+    try rig.start(rt, gpa, .{ .endpoints = endpoints, .routes = &routes, .limits = limits, .tls = tls_on, .release = null });
 }
 
 fn v6Keys(a: [16]u8) [2]accounts.Key {
@@ -252,9 +202,9 @@ fn ip6(text: []const u8) [16]u8 {
 }
 
 fn waitUntil(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, timeout_ns: u64) !void {
-    const deadline = nowNs() + timeout_ns;
+    const deadline = support.nowNs() + timeout_ns;
     while (!done(ctx)) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("accounts: timed out waiting for {s}\n", .{what});
             return error.StateNotReached;
         }
@@ -263,9 +213,9 @@ fn waitUntil(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf
 }
 
 fn waitAtomic(comptime what: []const u8, v: *const std.atomic.Value(usize), want: usize, timeout_ns: u64) !void {
-    const deadline = nowNs() + timeout_ns;
+    const deadline = support.nowNs() + timeout_ns;
     while (v.load(.acquire) != want) {
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("accounts: {s} is {d}, waited for {d}\n", .{ what, v.load(.acquire), want });
             return error.StateNotReached;
         }
@@ -291,11 +241,6 @@ fn connect(addr: zio.net.IpAddress) !zio.net.Stream {
     return addr.connect(.{});
 }
 
-fn writeAll(s: zio.net.Stream, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) off += try s.write(bytes[off..], .none);
-}
-
 fn proxyHeader(buf: []u8, src: proxy.Source) []const u8 {
     return buf[0..proxy.encode(buf, src)];
 }
@@ -314,26 +259,26 @@ fn h2Requests(gpa: std.mem.Allocator, path: []const u8, streams: u31) !std.Array
 
 /// Read until EOF; the milliseconds that took, or an error past `timeout`.
 fn readToEof(s: zio.net.Stream, timeout_ns: u64) !u64 {
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     var buf: [4096]u8 = undefined;
     while (true) {
-        const left = (t0 + timeout_ns) -| nowNs();
+        const left = (t0 + timeout_ns) -| support.nowNs();
         if (left == 0) return error.NoEof;
         const n = s.read(&buf, .{ .duration = .fromNanoseconds(left) }) catch |err| switch (err) {
             error.Timeout => return error.NoEof,
-            else => return (nowNs() - t0) / ms,
+            else => return (support.nowNs() - t0) / ms,
         };
-        if (n == 0) return (nowNs() - t0) / ms;
+        if (n == 0) return (support.nowNs() - t0) / ms;
     }
 }
 
 /// Read until `needle` arrives (plaintext).
 fn readUntil(s: zio.net.Stream, needle: []const u8, timeout_ns: u64) !void {
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     var buf: [8192]u8 = undefined;
     var len: usize = 0;
     while (std.mem.indexOf(u8, buf[0..len], needle) == null) {
-        const left = (t0 + timeout_ns) -| nowNs();
+        const left = (t0 + timeout_ns) -| support.nowNs();
         if (left == 0 or len == buf.len) return error.NoResponse;
         const n = try s.read(buf[len..], .{ .duration = .fromNanoseconds(left) });
         if (n == 0) return error.ClosedBeforeResponse;
@@ -347,30 +292,16 @@ fn resetClose(s: zio.net.Stream) void {
     s.close();
 }
 
-fn testLimits() starh2.Limits {
-    var l = starh2.Limits.defaults;
-    l.graceful_drain_timeout_ns = 300 * ms;
-    return l;
-}
-
-fn runIn(comptime f: anytype) !void {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(2) });
-    defer rt.deinit();
-    var h = try rt.spawn(f, .{ rt, gpa });
-    try h.join();
-}
-
 // ---------------------------------------------------------------------------
 // Identity on the plain path.
 
 fn plainIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
         .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp6("::1", 0) } },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -380,12 +311,12 @@ fn plainIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var w6 = try h2Requests(gpa, "/park", 1);
     defer w6.deinit(gpa);
     const a = try connect(try zio.net.IpAddress.parseIp4("127.0.0.1", rig.port(0)));
-    try writeAll(a, w4.items);
+    try support.writeAll(a, w4.items);
     const b = try connect(try zio.net.IpAddress.parseIp6("::1", rig.port(1)));
-    try writeAll(b, w6.items);
+    try support.writeAll(b, w6.items);
     try waitAtomic("handlers started", &started, 3, 3 * std.time.ns_per_s);
 
-    const k4 = v4Key(.{ 127, 0, 0, 1 });
+    const k4 = support.v4Key(.{ 127, 0, 0, 1 });
     const k6 = v6Keys(ip6("::1"));
     const e4 = rig.entry(k4) orelse return error.NoV4Account;
     try expectCount(e4, .connections, 1);
@@ -414,7 +345,7 @@ fn plainIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "identity: 127.0.0.1 and ::1 are two clients; the IPv6 one is its /64 and its aggregate" {
-    try runIn(plainIdentity);
+    try support.runIn(2, plainIdentity, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -434,18 +365,18 @@ fn proxyH2(addr: zio.net.IpAddress, gpa: std.mem.Allocator, src: proxy.Source, p
     defer w.deinit(gpa);
     const s = try connect(addr);
     errdefer s.close();
-    try writeAll(s, proxyHeader(&hb, src));
-    try writeAll(s, w.items);
+    try support.writeAll(s, proxyHeader(&hb, src));
+    try support.writeAll(s, w.items);
     return s;
 }
 
 fn proxyIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
         .{ .h1c = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -475,15 +406,15 @@ fn proxyIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const s = try connect(h1_addr);
         conns[n] = s;
         n += 1;
-        try writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 198, 51, 100, 4 } } }));
-        try writeAll(s, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        try support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 198, 51, 100, 4 } } }));
+        try support.writeAll(s, "GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n");
     }
     try waitAtomic("handlers started", &started, 6, 3 * std.time.ns_per_s);
 
-    const e4 = rig.entry(v4Key(v4src)) orelse return error.NoV4Account;
+    const e4 = rig.entry(support.v4Key(v4src)) orelse return error.NoV4Account;
     try expectCount(e4, .connections, 1);
     try expectCount(e4, .streams, 1);
-    try std.testing.expect(rig.entry(v4Key(.{ 127, 0, 0, 1 })) == null);
+    try std.testing.expect(rig.entry(support.v4Key(.{ 127, 0, 0, 1 })) == null);
     // Two addresses in one /64: one client.
     const k1 = v6Keys(a1);
     const k3 = v6Keys(a3);
@@ -502,7 +433,7 @@ fn proxyIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const infra = rig.entry(accounts.infrastructureKey(0)) orelse return error.NoInfrastructureAccount;
     try expectCount(infra, .connections, 1);
     try expectCount(infra, .streams, 1);
-    const e1 = rig.entry(v4Key(.{ 198, 51, 100, 4 })) orelse return error.NoH1Account;
+    const e1 = rig.entry(support.v4Key(.{ 198, 51, 100, 4 })) orelse return error.NoH1Account;
     try expectCount(e1, .connections, 1);
     try expectCount(e1, .streams, 1);
     try expectCount(e1, .task_handlers, 1);
@@ -523,7 +454,7 @@ fn proxyIdentity(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY v2: the header's source is the client (v4, one /64, one /48, LOCAL, HTTP/1.1)" {
-    try runIn(proxyIdentity);
+    try support.runIn(2, proxyIdentity, .{});
 }
 
 /// TLS behind PROXY: the header first, then the handshake. Blocking client,
@@ -562,9 +493,9 @@ const TlsProxyClient = struct {
 fn proxyTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.concurrent_tls_handshakes = 1;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .tls = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
     }, limits, true);
     defer rig.stop();
@@ -586,7 +517,7 @@ fn proxyTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     if (c1.err) |e| return e;
     if (c2.err) |e| return e;
     for ([_][4]u8{ c1.src, c2.src }) |src| {
-        const e = rig.entry(v4Key(src)) orelse return error.NoAccount;
+        const e = rig.entry(support.v4Key(src)) orelse return error.NoAccount;
         try expectCount(e, .connections, 1);
         try expectCount(e, .handshakes, 0);
         try expectCount(e, .streams, 1);
@@ -601,17 +532,17 @@ fn proxyTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY v2 on TLS: the handshake slot is taken after the header, charged to the client" {
-    try runIn(proxyTls);
+    try support.runIn(2, proxyTls, .{});
 }
 
 fn proxyRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
     const ten = [_]proxy.Cidr{try proxy.Cidr.parse("10.0.0.0/8")};
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &ten) },
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -626,8 +557,8 @@ fn proxyRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         var hb: [64]u8 = undefined;
         var w = try h2Requests(gpa, "/hello", 1);
         defer w.deinit(gpa);
-        writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 9 } } })) catch {};
-        writeAll(s, w.items) catch {};
+        support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 9 } } })) catch {};
+        support.writeAll(s, w.items) catch {};
         const t = try readToEof(s, 2 * std.time.ns_per_s);
         std.debug.print("accounts proxy: untrusted source closed after {d} ms\n", .{t});
         try std.testing.expectEqual(@as(u64, 1), rig.server.proxy_untrusted.load(.acquire));
@@ -641,14 +572,14 @@ fn proxyRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         hb[12] = 0x21;
         hb[13] = 0x11;
         std.mem.writeInt(u16, hb[14..16], 1000, .big);
-        writeAll(s, &hb) catch {};
+        support.writeAll(s, &hb) catch {};
         _ = try readToEof(s, 2 * std.time.ns_per_s);
     }
     // PROXY v1 text: malformed for a v2 endpoint.
     {
         const s = try connect(trusted);
         defer s.close();
-        writeAll(s, "PROXY TCP4 203.0.113.9 192.0.2.1 40000 443\r\n") catch {};
+        support.writeAll(s, "PROXY TCP4 203.0.113.9 192.0.2.1 40000 443\r\n") catch {};
         _ = try readToEof(s, 2 * std.time.ns_per_s);
     }
     try waitUntil("failures counted", &rig, struct {
@@ -656,8 +587,8 @@ fn proxyRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
             return r.server.proxy_header_failures.load(.acquire) == 2;
         }
     }.f, 2 * std.time.ns_per_s);
-    try std.testing.expect(rig.entry(v4Key(.{ 203, 0, 113, 9 })) == null);
-    try std.testing.expect(rig.entry(v4Key(.{ 127, 0, 0, 1 })) == null);
+    try std.testing.expect(rig.entry(support.v4Key(.{ 203, 0, 113, 9 })) == null);
+    try std.testing.expect(rig.entry(support.v4Key(.{ 127, 0, 0, 1 })) == null);
     // The trusted endpoint still serves a good header.
     {
         const s = try proxyH2(trusted, gpa, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 10 } } }, "/hello");
@@ -668,7 +599,7 @@ fn proxyRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY v2: an untrusted source, an over-size header and a v1 header are closed" {
-    try runIn(proxyRefusals);
+    try support.runIn(2, proxyRefusals, .{});
 }
 
 /// The waiter count as seen at each 1 ms sample, its maximum.
@@ -692,7 +623,7 @@ const StalledEnd = struct {
             self.err = e;
             return;
         };
-        self.ms = (nowNs() - t0) / ms;
+        self.ms = (support.nowNs() - t0) / ms;
     }
 };
 
@@ -700,12 +631,12 @@ fn proxyStalled(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     waiters_max.store(0, .release);
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.preface_timeout_ns = 600 * ms;
     // The PROXY header deadline may not be later (`Limits`).
     limits.proxy_header_timeout_ns = limits.preface_timeout_ns;
     limits.proxy_header_waiters = 2;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
     }, limits, false);
     defer rig.stop();
@@ -718,10 +649,10 @@ fn proxyStalled(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // Three headers that never finish: eight bytes of the signature.
     var ends: [3]StalledEnd = undefined;
     var tasks: [3]zio.JoinHandle(void) = undefined;
-    const t0 = nowNs();
+    const t0 = support.nowNs();
     for (&ends, &tasks) |*e, *t| {
         e.* = .{ .stream = try connect(addr) };
-        try writeAll(e.stream, proxy.signature[0..8]);
+        try support.writeAll(e.stream, proxy.signature[0..8]);
         t.* = try zio.spawn(StalledEnd.run, .{ e, t0 });
     }
     // Only two are inside the cap; the third waits in the listen queue.
@@ -751,7 +682,7 @@ fn proxyStalled(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY v2: a header that never finishes is held only to the preface deadline and inside its own cap" {
-    try runIn(proxyStalled);
+    try support.runIn(2, proxyStalled, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +693,7 @@ fn noneOnUnix(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/starh2-acct-{d}.sock", .{std.c.getpid()});
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{.{ .h2c_unix = .{ .path = path } }}, testLimits(), false);
+    try startRig(&rig, rt, gpa, &.{.{ .h2c_unix = .{ .path = path } }}, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -770,7 +701,7 @@ fn noneOnUnix(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     defer w.deinit(gpa);
     const s = try (try zio.net.UnixAddress.init(path)).connect(.{});
     defer s.close();
-    try writeAll(s, w.items);
+    try support.writeAll(s, w.items);
     try waitAtomic("handler started", &started, 1, 3 * std.time.ns_per_s);
     // Charged to the connection and the server, and to no client.
     try std.testing.expectEqual(@as(usize, 1), rig.server.active_connections.load(.acquire));
@@ -783,7 +714,7 @@ fn noneOnUnix(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "identity: a Unix socket endpoint is .none by default and charges no client" {
-    try runIn(noneOnUnix);
+    try support.runIn(2, noneOnUnix, .{});
 }
 
 /// `.none` behind a pooling L7 proxy that sends PROXY v2: the header is read
@@ -794,11 +725,11 @@ fn noneBehindProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var rig: Rig = undefined;
     const ten = [_]proxy.Cidr{try proxy.Cidr.parse("10.0.0.0/8")};
     const l4 = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = .{ .address = l4, .client_identity = .none, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } },
         .{ .h1c = .{ .address = l4, .client_identity = .none, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } },
         .{ .h2c_prior_knowledge = .{ .address = l4, .client_identity = .none, .proxy_protocol = .{ .v2 = .{ .trusted = &ten } } } },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -820,8 +751,8 @@ fn noneBehindProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         var hb: [64]u8 = undefined;
         const s = try connect(h1_addr);
         defer s.close();
-        try writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 198, 51, 100, 9 } } }));
-        try writeAll(s, "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        try support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 198, 51, 100, 9 } } }));
+        try support.writeAll(s, "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
         try readUntil(s, "ok", 3 * std.time.ns_per_s);
     }
     try waitAtomic("handler started", &started, 1, 3 * std.time.ns_per_s);
@@ -839,7 +770,7 @@ fn noneBehindProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const u = try connect(untrusted_addr);
         defer u.close();
         var hb: [64]u8 = undefined;
-        writeAll(u, proxyHeader(&hb, .{ .peer = .{ .ip4 = src4 } })) catch {};
+        support.writeAll(u, proxyHeader(&hb, .{ .peer = .{ .ip4 = src4 } })) catch {};
         _ = try readToEof(u, 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(@as(u64, 1), rig.server.proxy_untrusted.load(.acquire));
@@ -849,7 +780,7 @@ fn noneBehindProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "identity: .none behind a proxy that sends PROXY v2 strips the header and charges no client" {
-    try runIn(noneBehindProxy);
+    try support.runIn(2, noneBehindProxy, .{});
 }
 
 test "identity: the boot errors (PROXY with no trusted source, a PROXY source with no PROXY, .peer behind PROXY)" {
@@ -882,10 +813,10 @@ test "identity: the boot errors (PROXY with no trusted source, a PROXY source wi
 fn orphanCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp6("::1", 0) } },
         .{ .h1c = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     // On any exit: let parked and shielded handlers return before the stop.
     defer release.store(true, .release);
@@ -893,13 +824,13 @@ fn orphanCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var w = try h2Requests(gpa, "/held", 2);
     defer w.deinit(gpa);
     const a = try connect(try zio.net.IpAddress.parseIp6("::1", rig.port(0)));
-    try writeAll(a, w.items);
+    try support.writeAll(a, w.items);
     const b = try connect(try zio.net.IpAddress.parseIp4("127.0.0.1", rig.port(1)));
-    try writeAll(b, "GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try support.writeAll(b, "GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n");
     try waitAtomic("handlers started", &started, 3, 3 * std.time.ns_per_s);
 
     const k6 = v6Keys(ip6("::1"));
-    const k4 = v4Key(.{ 127, 0, 0, 1 });
+    const k4 = support.v4Key(.{ 127, 0, 0, 1 });
     const before6 = rig.entry(k6[0]).?.count(.request_bytes);
     const before4 = rig.entry(k4).?.count(.request_bytes);
     a.close();
@@ -932,7 +863,7 @@ fn orphanCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "orphans: a handler that outlives its connection keeps its client, aggregate and server charges until it returns" {
-    try runIn(orphanCharges);
+    try support.runIn(2, orphanCharges, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -941,11 +872,11 @@ test "orphans: a handler that outlives its connection keeps its client, aggregat
 
 /// Wait until `k`'s record holds at least `want` of `res`; the count then.
 fn waitCount(rig: *Rig, k: accounts.Key, res: accounts.Resource, want: usize, timeout_ns: u64) !usize {
-    const deadline = nowNs() + timeout_ns;
+    const deadline = support.nowNs() + timeout_ns;
     while (true) {
         const v = if (rig.entry(k)) |e| e.count(res) else 0;
         if (v >= want) return v;
-        if (nowNs() >= deadline) {
+        if (support.nowNs() >= deadline) {
             std.debug.print("accounts: {f} {s} is {d}, waited for at least {d}\n", .{ accounts.fmtKey(k), @tagName(res), v, want });
             return error.StateNotReached;
         }
@@ -956,9 +887,9 @@ fn waitCount(rig: *Rig, k: accounts.Key, res: accounts.Resource, want: usize, ti
 fn heldCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.response_compression = true;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .tls = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
     }, limits, true);
@@ -982,7 +913,7 @@ fn heldCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const s = try connect(tls_addr);
         conns[n] = s;
         n += 1;
-        try writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip6 = hs_src } }));
+        try support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip6 = hs_src } }));
     }
     // Outbound bytes past the window.
     conns[n] = try proxyH2(h2_addr, gpa, .{ .peer = .{ .ip6 = out_src } }, "/big");
@@ -996,8 +927,8 @@ fn heldCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const s = try connect(h2_addr);
         conns[n] = s;
         n += 1;
-        try writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip6 = br_src } }));
-        try writeAll(s, wire);
+        try support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip6 = br_src } }));
+        try support.writeAll(s, wire);
     }
     const wait = 3 * std.time.ns_per_s;
     for (v6Keys(hs_src)) |k| {
@@ -1039,7 +970,7 @@ fn heldCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "held charges: a handshake, outbound bytes and a compression context are charged to the client and its aggregate, then released" {
-    try runIn(heldCharges);
+    try support.runIn(2, heldCharges, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,7 +979,7 @@ test "held charges: a handshake, outbound bytes and a compression context are ch
 /// Limits for the table tests: 3 connections, 1 handshake, 1 task handler
 /// and 1 endpoint (its accept loop), so 2 x 6 = 12 records.
 fn smallTableLimits() starh2.Limits {
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_connections = 3;
     limits.concurrent_tls_handshakes = 1;
     limits.max_task_handlers = 1;
@@ -1061,7 +992,7 @@ fn smallTableLimits() starh2.Limits {
 fn tableRoom(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
     }, smallTableLimits(), false);
     defer rig.stop();
@@ -1089,13 +1020,13 @@ fn tableRoom(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "table: max_connections IPv6 clients in different /48s are never refused at the table" {
-    try runIn(tableRoom);
+    try support.runIn(2, tableRoom, .{});
 }
 
 fn tableFull(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &trusted_loopback) },
     }, smallTableLimits(), false);
     defer rig.stop();
@@ -1116,7 +1047,7 @@ fn tableFull(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var filled: usize = 0;
     defer for (fill[0..filled]) |f| rig.server.clients.release(f);
     while (filled < want) : (filled += 1) {
-        fill[filled] = switch (try rig.server.clients.acquire(&.{v4Key(.{ 10, 99, 0, @intCast(filled) })}, 0, null)) {
+        fill[filled] = switch (try rig.server.clients.acquire(&.{support.v4Key(.{ 10, 99, 0, @intCast(filled) })}, 0, null)) {
             .charge => |ch| ch,
             else => return error.TableFullTooEarly,
         };
@@ -1135,7 +1066,7 @@ fn tableFull(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "table: an insert that finds the table full refuses its connection and counts it" {
-    try runIn(tableFull);
+    try support.runIn(2, tableFull, .{});
 }
 
 /// An accept loop that waits for admission holds the records of the
@@ -1149,13 +1080,13 @@ test "table: an insert that finds the table full refuses its connection and coun
 /// covers the formula.
 fn acceptLoopHolders(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.max_connections = 1;
     limits.concurrent_tls_handshakes = 1;
     limits.max_task_handlers = 1;
     limits.max_endpoints = 8;
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{ .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } } }, limits, false);
+    try startRig(&rig, rt, gpa, &.{ .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } }, .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } } }, limits, false);
     defer rig.stop();
     var conns: [8]zio.net.Stream = undefined;
     var n: usize = 0;
@@ -1191,7 +1122,7 @@ fn acceptLoopHolders(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "table: accept loops parked with a client's records are inside the capacity (8 endpoints, 8 IPv4 clients)" {
-    try runIn(acceptLoopHolders);
+    try support.runIn(2, acceptLoopHolders, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,11 +1208,11 @@ fn soakOne(ctx: *SoakCtx, transport: Transport, r: std.Random) !void {
     if (transport == .h1c) {
         var line: [128]u8 = undefined;
         const req = try std.fmt.bufPrint(&line, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{soakPath(&pb, r)});
-        try writeAll(s, req);
+        try support.writeAll(s, req);
     } else {
         if (transport == .proxied) {
             var hb: [64]u8 = undefined;
-            try writeAll(s, proxyHeader(&hb, .{ .peer = proxy_sources[r.uintLessThan(usize, proxy_sources.len)] }));
+            try support.writeAll(s, proxyHeader(&hb, .{ .peer = proxy_sources[r.uintLessThan(usize, proxy_sources.len)] }));
         }
         var w = try h2c.buildClientPrefaceAndSettings(gpa);
         defer w.deinit(gpa);
@@ -1291,7 +1222,7 @@ fn soakOne(ctx: *SoakCtx, transport: Transport, r: std.Random) !void {
             try h2c.appendHeaders(gpa, &w, sid, soakPath(&pb, r), true);
             sid += 2;
         }
-        try writeAll(s, w.items);
+        try support.writeAll(s, w.items);
     }
     zio.sleep(.fromMilliseconds(r.uintLessThan(u64, 80))) catch {};
     switch (r.uintLessThan(u8, 5)) {
@@ -1306,7 +1237,7 @@ fn soakOne(ctx: *SoakCtx, transport: Transport, r: std.Random) !void {
             var w: std.ArrayList(u8) = .empty;
             defer w.deinit(gpa);
             try h2c.appendData(gpa, &w, 0, "x", false);
-            try writeAll(s, w.items);
+            try support.writeAll(s, w.items);
             _ = readToEof(s, 2 * std.time.ns_per_s) catch {};
             _ = ctx.stats.goaways.fetchAdd(1, .monotonic);
         },
@@ -1314,7 +1245,7 @@ fn soakOne(ctx: *SoakCtx, transport: Transport, r: std.Random) !void {
             var w: std.ArrayList(u8) = .empty;
             defer w.deinit(gpa);
             try h2c.appendRst(gpa, &w, 1);
-            try writeAll(s, w.items);
+            try support.writeAll(s, w.items);
             _ = ctx.stats.stream_resets.fetchAdd(1, .monotonic);
             zio.sleep(.fromMilliseconds(r.uintLessThan(u64, 40))) catch {};
         },
@@ -1390,14 +1321,14 @@ fn soakRound(rt: *zio.Runtime, ctx: *SoakCtx, workers: usize) !void {
 fn soak(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.graceful_drain_timeout_ns = 100 * ms;
     // Buckets that refill at once, so no record stays for its rate state
     // and every key leaves the table between rounds: the same key is removed
     // and inserted again. `soakRefusals` keeps them.
     limits.connection_start_refill_ns = 1;
     limits.handshake_start_refill_ns = 1;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
         .{ .tls = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
         .{ .h1c = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
@@ -1406,7 +1337,7 @@ fn soak(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var stopped = false;
     defer if (!stopped) rig.stop();
     var stats: SoakStats = .{};
-    const seed: u64 = @truncate(nowNs());
+    const seed: u64 = @truncate(support.nowNs());
     std.debug.print("accounts soak: seed {d}\n", .{seed});
     var ctx: SoakCtx = .{ .gpa = gpa, .ports = .{ rig.port(0), rig.port(1), rig.port(2), rig.port(3) }, .stats = &stats, .seed = seed, .lifetimes = 6 };
     const rounds = 5;
@@ -1418,7 +1349,7 @@ fn soak(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         // round inserts the same keys again.
         try waitUntil("quiet after a round", &rig, quiet, 10 * std.time.ns_per_s);
         inserts_by_round[round] = rig.server.clients.stats().inserts;
-        if (rig.entry(v4Key(.{ 127, 0, 0, 1 })) != null) return error.KeyNotRemoved;
+        if (rig.entry(support.v4Key(.{ 127, 0, 0, 1 })) != null) return error.KeyNotRemoved;
     }
     // Before the shutdown round, every client failure would be the
     // server's doing: there should be none.
@@ -1462,7 +1393,7 @@ fn soak(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "soak: h2c, TLS, HTTP/1.1 and PROXY churn with resets, GOAWAYs and shutdown leaves every account at zero" {
-    try runIn(soak);
+    try support.runIn(2, soak, .{});
 }
 
 /// The soak again, with limits tight enough that the shares and the start
@@ -1476,7 +1407,7 @@ test "soak: h2c, TLS, HTTP/1.1 and PROXY churn with resets, GOAWAYs and shutdown
 fn soakRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.graceful_drain_timeout_ns = 100 * ms;
     // Share 2, mark 4.
     limits.max_connections = 16;
@@ -1486,7 +1417,7 @@ fn soakRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.concurrent_tls_handshakes = 8;
     limits.connection_start_burst = 6;
     limits.connection_start_refill_ns = 40 * ms;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
         .{ .tls = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
         .{ .h1c = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
@@ -1495,7 +1426,7 @@ fn soakRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var stopped = false;
     defer if (!stopped) rig.stop();
     var stats: SoakStats = .{};
-    const seed: u64 = @truncate(nowNs());
+    const seed: u64 = @truncate(support.nowNs());
     std.debug.print("accounts refusal soak: seed {d}\n", .{seed});
     var ctx: SoakCtx = .{ .gpa = gpa, .ports = .{ rig.port(0), rig.port(1), rig.port(2), rig.port(3) }, .stats = &stats, .seed = seed, .lifetimes = 6 };
     for (0..3) |round| {
@@ -1540,7 +1471,7 @@ fn soakRefusals(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "soak: the same churn under shares and start buckets that refuse all the time leaves every account at zero" {
-    try runIn(soakRefusals);
+    try support.runIn(2, soakRefusals, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,7 +1518,7 @@ const TlsHello = struct {
         defer req.deinit(self.gpa);
         try w.sendUnchecked(req.items);
         while (true) {
-            const f = (try w.next(nowNs() + 3 * std.time.ns_per_s)) orelse return error.NoResponse;
+            const f = (try w.next(support.nowNs() + 3 * std.time.ns_per_s)) orelse return error.NoResponse;
             if (f.sid == 1 and f.ftype == 1) break;
         }
         self.ok.store(true, .release);
@@ -1633,7 +1564,7 @@ fn raceCycle(kind: RaceKind, gpa: std.mem.Allocator, ports: [2]u16, server: *sta
             const f = try connect(addr);
             floors[floors_n] = f;
             floors_n += 1;
-            try writeAll(f, proxy.signature[0..6]);
+            try support.writeAll(f, proxy.signature[0..6]);
         }
         try waitUntil("both floors held", server, struct {
             fn f(srv: *starh2.Server) bool {
@@ -1647,13 +1578,13 @@ fn raceCycle(kind: RaceKind, gpa: std.mem.Allocator, ports: [2]u16, server: *sta
         .connection => {
             var w = try h2Requests(gpa, "/park", 1);
             defer w.deinit(gpa);
-            try writeAll(x, w.items);
+            try support.writeAll(x, w.items);
             try waitAtomic("x parked", &started, 1, 3 * std.time.ns_per_s);
         },
         // A TLS handshake that never gets a ClientHello holds the slot.
         .handshake => {},
         // A header that never finishes holds the waiter slot.
-        .proxy_waiter => try writeAll(x, proxy.signature[0..6]),
+        .proxy_waiter => try support.writeAll(x, proxy.signature[0..6]),
     }
     zio.sleep(.fromMilliseconds(20)) catch {};
     if (kind == .handshake) {
@@ -1674,8 +1605,8 @@ fn raceCycle(kind: RaceKind, gpa: std.mem.Allocator, ports: [2]u16, server: *sta
     var w = try h2Requests(gpa, "/hello", 1);
     defer w.deinit(gpa);
     for ([_]zio.net.Stream{ y, z }) |s| {
-        if (kind == .proxy_waiter) try writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 30 } } }));
-        try writeAll(s, w.items);
+        if (kind == .proxy_waiter) try support.writeAll(s, proxyHeader(&hb, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 30 } } }));
+        try support.writeAll(s, w.items);
     }
     zio.sleep(.fromMilliseconds(10)) catch {};
     release.store(true, .release);
@@ -1701,7 +1632,7 @@ fn admissionRace(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: RaceKind) !void
     if (!starh2.edge.test_hook.on) return error.SkipZigTest;
     resetRoutes();
     var rig: Rig = undefined;
-    var limits = testLimits();
+    var limits = support.shortDrainLimits();
     limits.preface_timeout_ns = 3 * std.time.ns_per_s;
     // The PROXY header deadline may not be later (`Limits`).
     limits.proxy_header_timeout_ns = limits.preface_timeout_ns;
@@ -1710,16 +1641,16 @@ fn admissionRace(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: RaceKind) !void
     switch (kind) {
         .connection => {
             limits.max_connections = 1;
-            try rig.start(rt, gpa, &.{ .{ .h2c_prior_knowledge = .{ .address = ep4 } }, .{ .h2c_prior_knowledge = .{ .address = ep6 } } }, limits, false);
+            try startRig(&rig, rt, gpa, &.{ .{ .h2c_prior_knowledge = .{ .address = ep4 } }, .{ .h2c_prior_knowledge = .{ .address = ep6 } } }, limits, false);
         },
         .handshake => {
             limits.concurrent_tls_handshakes = 1;
-            try rig.start(rt, gpa, &.{ .{ .tls = .{ .address = ep4 } }, .{ .tls = .{ .address = ep6 } } }, limits, true);
+            try startRig(&rig, rt, gpa, &.{ .{ .tls = .{ .address = ep4 } }, .{ .tls = .{ .address = ep6 } } }, limits, true);
         },
         .proxy_waiter => {
             // Two PROXY endpoints: a floor of one each, one shared.
             limits.proxy_header_waiters = 3;
-            try rig.start(rt, gpa, &.{ .{ .h2c_prior_knowledge = ppTcp(ep4, &trusted_loopback) }, .{ .h2c_prior_knowledge = ppTcp(ep4, &trusted_loopback) } }, limits, false);
+            try startRig(&rig, rt, gpa, &.{ .{ .h2c_prior_knowledge = ppTcp(ep4, &trusted_loopback) }, .{ .h2c_prior_knowledge = ppTcp(ep4, &trusted_loopback) } }, limits, false);
         },
     }
     var stopped = false;
@@ -1748,13 +1679,13 @@ fn admissionRace(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: RaceKind) !void
         const x = try connect(a0);
         var w = try h2Requests(gpa, "/park", 1);
         defer w.deinit(gpa);
-        try writeAll(x, w.items);
+        try support.writeAll(x, w.items);
         try waitAtomic("x parked", &started, 1, 3 * std.time.ns_per_s);
         const y = try connect(a0);
         const z = try connect(a1);
         // Each asks /park too, so the winner holds the slot.
-        try writeAll(y, w.items);
-        try writeAll(z, w.items);
+        try support.writeAll(y, w.items);
+        try support.writeAll(z, w.items);
         zio.sleep(.fromMilliseconds(10)) catch {};
         const r0 = server_mod.test_admit_refused.load(.acquire);
         x.close();
@@ -1793,15 +1724,15 @@ fn raceWaiter(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "admission race: a connection slot lost to another accept loop undoes its client charge, and a stop finds the loser's references" {
-    try runIn(raceConnection);
+    try support.runIn(2, raceConnection, .{});
 }
 
 test "admission race: a handshake slot lost to another accept loop undoes the handshake and the connection charges" {
-    try runIn(raceHandshake);
+    try support.runIn(2, raceHandshake, .{});
 }
 
 test "admission race: a PROXY waiter slot lost to another accept loop undoes the connection charge" {
-    try runIn(raceWaiter);
+    try support.runIn(2, raceWaiter, .{});
 }
 
 test "identity: a trusted IPv6 range that holds every IPv4-mapped address is a boot error" {
@@ -1839,9 +1770,9 @@ fn mappedLiteralTrusted(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     m[15] = 1;
     const lit = [_]proxy.Cidr{.{ .addr = .{ .ip6 = m }, .prefix_bits = 128 }};
     var rig: Rig = undefined;
-    try rig.start(rt, gpa, &.{
+    try startRig(&rig, rt, gpa, &.{
         .{ .h2c_prior_knowledge = ppTcp(try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), &lit) },
-    }, testLimits(), false);
+    }, support.shortDrainLimits(), false);
     defer rig.stop();
     const addr = try zio.net.IpAddress.parseIp4("127.0.0.1", rig.port(0));
     const s = try proxyH2(addr, gpa, .{ .peer = .{ .ip4 = .{ 203, 0, 113, 40 } } }, "/hello");
@@ -1851,5 +1782,5 @@ fn mappedLiteralTrusted(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 }
 
 test "PROXY v2: a trusted range written as a v4-mapped IPv6 literal trusts that IPv4 source" {
-    try runIn(mappedLiteralTrusted);
+    try support.runIn(2, mappedLiteralTrusted, .{});
 }

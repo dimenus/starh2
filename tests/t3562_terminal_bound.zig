@@ -78,6 +78,7 @@ const zio = @import("zio");
 const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
+const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
@@ -88,7 +89,7 @@ const hpack = starh2.core.hpack;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
-const nowNs = wire_client.nowNs;
+const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
 
 const dummy: u8 = 0;
@@ -252,13 +253,6 @@ const routes = [_]starh2.Route{
     .{ .method = .GET, .path = "/shielded", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = shielded } } },
     .{ .method = .GET, .path = "/aborter", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = aborter } } },
 };
-
-fn newRuntime(gpa: std.mem.Allocator) !*zio.Runtime {
-    return zio.Runtime.init(gpa, .{
-        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 16, .prewarm = 16 },
-        .executors = .exact(2),
-    });
-}
 
 /// `unix_path`: listen on that Unix stream socket instead of TCP loopback.
 fn serverFor(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, limits: starh2.Limits, cert: *[]u8, key: *[]u8, unix_path: ?[]const u8) !starh2.Server {
@@ -1214,7 +1208,7 @@ fn runRefusedBatch(rt: *zio.Runtime, gpa: std.mem.Allocator, post_end: PostEnd) 
 
 fn runRefusedBatchTop(post_end: PostEnd) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runRefusedBatch, .{ rt, gpa, post_end });
     try h.join();
@@ -1445,7 +1439,7 @@ fn runOwedAcks(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 fn runOwedAcksTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runOwedAcks, .{ rt, gpa });
     try h.join();
@@ -1693,7 +1687,7 @@ fn runAbortAtTeardown(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 fn runAbortAtTeardownTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runAbortAtTeardown, .{ rt, gpa });
     try h.join();
@@ -1894,7 +1888,7 @@ fn runNotifyThenRecord(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 fn runNotifyThenRecordTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runNotifyThenRecord, .{ rt, gpa });
     try h.join();
@@ -1973,7 +1967,7 @@ fn runPipelinedNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
 fn runPipelinedNotifyTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runPipelinedNotify, .{ rt, gpa });
     try h.join();
@@ -1981,7 +1975,7 @@ fn runPipelinedNotifyTop() !void {
 
 fn runFrameThenNotifyTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runFrameThenNotify, .{ rt, gpa });
     try h.join();
@@ -1989,7 +1983,7 @@ fn runFrameThenNotifyTop() !void {
 
 fn runIdleEofTop() !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runIdleEof, .{ rt, gpa });
     try h.join();
@@ -1997,7 +1991,7 @@ fn runIdleEofTop() !void {
 
 fn runShieldedTop(transport: Transport) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runShielded, .{ rt, gpa, transport });
     try h.join();
@@ -2005,7 +1999,7 @@ fn runShieldedTop(transport: Transport) !void {
 
 fn runRefusedEndTop(transport: Transport, tombstones: usize) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runRefusedEnd, .{ rt, gpa, transport, tombstones });
     try h.join();
@@ -2023,7 +2017,7 @@ fn unixPath(buf: []u8, transport: Transport, case: []const u8) ![]const u8 {
 
 fn runCaseHoldTop(transport: Transport, scenario: Scenario, socket: StallSocket) !void {
     const gpa = std.testing.allocator;
-    const rt = try newRuntime(gpa);
+    const rt = try support.newRuntime(gpa);
     defer rt.deinit();
     var h = try rt.spawn(runCase, .{ rt, gpa, transport, scenario, socket });
     try h.join();
