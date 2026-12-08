@@ -23,7 +23,6 @@ const dummy: u8 = 0;
 
 const conn_mod = starh2.edge.connection;
 const trace = conn_mod.trace;
-const write_trace = starh2.edge.wire_pump.write_trace;
 
 /// Bench-only counting wrapper. Installed on the server GPA when `--trace` is
 /// set, so the official bench path (no `--trace`) does not pay atomic increments
@@ -254,8 +253,7 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
     try w.print(
         "\"read_take_n\":{d},\"read_left_0\":{d},\"read_left_1\":{d},\"read_left_2\":{d}," ++
             "\"read_left_3\":{d},\"read_left_ge4\":{d},\"read_left_sum\":{d},\"read_left_max\":{d}," ++
-            "\"inbound_batch_1\":{d},\"inbound_batch_2\":{d},\"inbound_batch_3\":{d},\"inbound_batch_4\":{d}," ++
-            "\"write_calls\":{d},\"write_chunks\":{d},\"write_max\":{d},",
+            "\"inbound_batch_1\":{d},\"inbound_batch_2\":{d},\"inbound_batch_3\":{d},\"inbound_batch_4\":{d},",
         .{
             trace.read_take_n.load(.acquire),
             trace.read_left_0.load(.acquire),
@@ -269,9 +267,6 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
             trace.inbound_batch_2.load(.acquire),
             trace.inbound_batch_3.load(.acquire),
             trace.inbound_batch_4.load(.acquire),
-            write_trace.calls.load(.acquire),
-            write_trace.chunks.load(.acquire),
-            write_trace.max_chunks.load(.acquire),
         },
     );
     // Both stay 0 unless the build is pinned or single_executor AND Debug or
@@ -285,25 +280,6 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
             if (comptime conn_mod.placement_check) conn_mod.test_placement_mismatches.load(.acquire) else 0,
         },
     );
-    // Placement probe: per thread (kernel tid), how many units of work each
-    // kind of task ran there. Empty unless placement_check.
-    try w.print("\"probe_pid\":{d},\"probe_overflow\":{d},\"probe\":[", .{
-        if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else 0,
-        conn_mod.probe_overflow.load(.acquire),
-    });
-    var first_slot = true;
-    for (&conn_mod.probe_tids, 0..) |*slot, i| {
-        const tid = slot.load(.acquire);
-        if (tid == 0) continue;
-        try w.print("{s}{{\"tid\":{d}", .{ if (first_slot) "" else ",", tid });
-        first_slot = false;
-        const probe_info = @typeInfo(conn_mod.ProbeKind).@"enum";
-        inline for (probe_info.field_names, probe_info.field_values) |name, value| {
-            try w.print(",\"{s}\":{d}", .{ name, conn_mod.probe_counts[value][i].load(.acquire) });
-        }
-        try w.writeAll("}");
-    }
-    try w.writeAll("],");
     try w.print(
         "\"encrypt_ns\":{d},\"encrypt_n\":{d},\"encrypt_bytes\":{d}," ++
             "\"decrypt_ns\":{d},\"decrypt_n\":{d},\"decrypt_in\":{d},\"decrypt_plain\":{d}," ++
@@ -457,86 +433,10 @@ const Cadence = struct {
 
 var g_cadence: Cadence = .{};
 
-/// Stuck-handler registry (t-2655 diagnosis): every SSE handler takes an
-/// entry on entry and clears it on exit. Stage 1 = entered, 2 = past
-/// startSse, 3 = first event written. `/stuck` lists live entries below
-/// stage 3 with the server's view of where each is blocked. Entries are
-/// handed out from a counter, never reused within a run; past the table
-/// size a handler is simply not tracked (counted in `stuck_untracked`).
-const StuckEntry = struct {
-    ctx: std.atomic.Value(usize) = .init(0),
-    stage: std.atomic.Value(u8) = .init(0),
-    task: std.atomic.Value(usize) = .init(0),
-};
-const stuck_table_len = 16384;
-var g_stuck: [stuck_table_len]StuckEntry = @splat(.{});
-var g_stuck_next: std.atomic.Value(usize) = .init(0);
-var g_stuck_untracked: std.atomic.Value(u64) = .init(0);
-
-fn stuckRegister(ctx: *anyopaque) ?*StuckEntry {
-    const i = g_stuck_next.fetchAdd(1, .monotonic);
-    if (i >= stuck_table_len) {
-        _ = g_stuck_untracked.fetchAdd(1, .monotonic);
-        return null;
-    }
-    g_stuck[i].stage.store(1, .release);
-    if (comptime @hasDecl(zio, "debugCurrentTaskHandle")) g_stuck[i].task.store(zio.debugCurrentTaskHandle(), .release);
-    g_stuck[i].ctx.store(@intFromPtr(ctx), .release);
-    return &g_stuck[i];
-}
-
-/// One task's scheduler view, from the diag zio hooks: tag (0 new, 1 ready =
-/// queued or running, 2 waiting = parked, 3 finished), whether it is its
-/// executor's current task, that executor's ring length and overflow, its
-/// pop counter (frozen = the executor runs nothing new), and its current task.
-fn printTaskDiag(w: *std.Io.Writer, label: []const u8, h: usize) !void {
-    if (comptime !@hasDecl(zio, "debugTaskExec")) return;
-    if (h == 0) return;
-    const st = zio.debugTaskStateByte(h);
-    const ex = zio.debugTaskExec(h);
-    try w.print("{s} task=0x{x} tag={d} awaken={d} exec={d} is_current={d} ring={d} overflow={d} exec_pops={d} exec_current=0x{x}\n", .{
-        label,                   h,        st & 7,                   (st >> 3) & 1,               ex & 0xff, (ex >> 8) & 1,
-        (ex >> 16) & 0xffffffff, ex >> 48, zio.debugTaskExecPops(h), zio.debugTaskExecCurrent(h),
-    });
-}
-
-fn stuckHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
-    var buf: [65536]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    const n = @min(g_stuck_next.load(.acquire), stuck_table_len);
-    var listed: usize = 0;
-    for (g_stuck[0..n]) |*e| {
-        const stage = e.stage.load(.acquire);
-        const ctx = e.ctx.load(.acquire);
-        if (ctx == 0 or stage >= 3) continue;
-        listed += 1;
-        if (listed > 60) continue;
-        // Null once the handler's connection ended (its link's gate is
-        // closed). The entry must still be live (`stage < 3`): the context
-        // now lives in the handler's stream link, which is freed when the
-        // handler ends.
-        const st = conn_mod.diagHandlerState(@ptrFromInt(ctx)) orelse continue;
-        w.print("stage={d} sid={d} conn=0x{x} wait={s} waited_ms={d} sched_term={d} sched_ord={d} sched_framed={d} sched_pending={d} sched_emits={d} stash_full={?} session_held={} live_task_handlers={d} conn_send_avail={d} actor_turns={d} actor_where={s} tls_carried={} tls_write_ch={d} tls_send_armed={} tls_recv_armed={} tls_pending_read={} tls_pending_cipher={}\n", .{
-            stage,                    st.stream_id,          st.conn_addr,          @tagName(st.wait),       st.waited_ms,
-            st.sched_terminal_len,    st.sched_ordinary_len, st.sched_framed_len,   st.sched_active_pending, st.sched_emits_total,
-            st.tls_stash_full,        st.session_held,       st.live_task_handlers, st.conn_send_available,  st.actor_turns,
-            @tagName(st.actor_where), st.tls_carried,        st.tls_write_ch_len,   st.tls_send_armed,       st.tls_recv_armed,
-            st.tls_pending_read,      st.tls_pending_cipher,
-        }) catch break;
-        printTaskDiag(&w, "  handler", e.task.load(.acquire)) catch break;
-        printTaskDiag(&w, "  actor", st.actor_task) catch break;
-    }
-    w.print("stuck_listed={d} tracked={d} untracked={d}\n", .{ listed, n, g_stuck_untracked.load(.acquire) }) catch {};
-    try resp.send(200, &.{.{ .name = "content-type", .value = "text/plain" }}, w.buffered());
-}
-
 fn sseHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) anyerror!void {
     _ = g_cadence.entered_n.fetchAdd(1, .monotonic);
-    const stuck = stuckRegister(resp.ctx);
-    defer if (stuck) |e| e.ctx.store(0, .release);
     const t_enter = zio.Timestamp.now(.realtime).toNanoseconds();
     var body = try resp.startSse(&.{});
-    if (stuck) |e| e.stage.store(2, .release);
     const t_ready = zio.Timestamp.now(.realtime).toNanoseconds();
     if (t_ready >= t_enter) {
         const dt: u64 = @intCast(t_ready - t_enter);
@@ -563,7 +463,6 @@ fn sseHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) a
     var next: i128 = std.Io.Clock.awake.now(g_io).nanoseconds + interval_ns;
     while (true) {
         _ = g_cadence.loops.fetchAdd(1, .monotonic);
-        conn_mod.probeNote(.handler_iter);
         const now_ns: i128 = std.Io.Clock.awake.now(g_io).nanoseconds;
         const deadline = next;
         if (deadline > now_ns) {
@@ -600,7 +499,6 @@ fn sseHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response) a
                 _ = g_cadence.inter_ns.fetchAdd(@intCast(t_write - p), .monotonic);
             }
         } else {
-            if (stuck) |e| e.stage.store(3, .release);
             _ = g_cadence.first_n.fetchAdd(1, .monotonic);
             if (t_write >= t_start) {
                 _ = g_cadence.first_ns.fetchAdd(@intCast(t_write - t_start), .monotonic);
@@ -620,8 +518,7 @@ fn cadenceJson(w: *std.Io.Writer) !void {
             "\"write_ns\":{d},\"yield_ns\":{d},\"skip_behind_ns\":{d}," ++
             "\"first_ns\":{d},\"inter_ns\":{d}," ++
             "\"start_sse_n\":{d},\"start_sse_ns\":{d},\"start_sse_max\":{d}," ++
-            "\"entered_n\":{d},\"first_wait_in_n\":{d},\"first_wait_out_n\":{d}," ++
-            "\"task_spawn_attempts\":{d},\"task_spawned\":{d}}}\n",
+            "\"entered_n\":{d},\"first_wait_in_n\":{d},\"first_wait_out_n\":{d}}}\n",
         .{
             g_cadence.loops.load(.acquire),
             g_cadence.sleeps.load(.acquire),
@@ -645,8 +542,6 @@ fn cadenceJson(w: *std.Io.Writer) !void {
             g_cadence.entered_n.load(.acquire),
             g_cadence.first_wait_in_n.load(.acquire),
             g_cadence.first_wait_out_n.load(.acquire),
-            conn_mod.diag_task_spawn_attempts.load(.acquire),
-            conn_mod.diag_task_spawned.load(.acquire),
         },
     );
 }
@@ -801,7 +696,6 @@ const Args = struct {
     // exports `setAnnounceRunningWakes`; the flag fails loud otherwise.
     announce_running_wakes: bool = true,
     batch_wake_sleepers: bool = true,
-    diag: bool = false,
     /// When set, connect to this process's listener over real TCP, drive N
     /// oneshots on one connection, then shut down. Hyperfine/poop measure the
     /// whole program. Zero is refused: a no-op self-drive is not a result.
@@ -835,8 +729,6 @@ const Args = struct {
     /// `Limits.handler_deadline_slack_ns`, in microseconds. Null keeps exact
     /// deadlines. Reported back in the ready line.
     deadline_slack_us: ?u64 = null,
-    /// `--close-reason`: see `connection.close_reason`.
-    close_reason: bool = false,
 };
 
 /// `--placement-log`: one line per placed connection, with the peer port (so
@@ -890,10 +782,6 @@ fn parseArgs(gpa: std.mem.Allocator, process_args: std.process.Args) !Args {
             out.batch_wake_sleepers = true;
         } else if (std.mem.eql(u8, a, "--no-batch-wake-sleepers")) {
             out.batch_wake_sleepers = false;
-        } else if (std.mem.eql(u8, a, "--diag")) {
-            out.diag = true;
-        } else if (std.mem.eql(u8, a, "--close-reason")) {
-            out.close_reason = true;
         } else if (std.mem.eql(u8, a, "--outbound-bytes-per-connection")) {
             out.outbound_bytes_per_connection = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
         } else if (std.mem.eql(u8, a, "--control-entries-per-connection")) {
@@ -966,40 +854,6 @@ fn parseArgs(gpa: std.mem.Allocator, process_args: std.process.Args) !Args {
             // Parsed by parseRuntimeArgs: it must run before any thread starts.
         } else if (std.mem.eql(u8, a, "--request-arena-bytes")) {
             out.request_arena_bytes = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
-        } else if (std.mem.eql(u8, a, "--diag-stuck")) {
-            // Diagnosis: record each handler's and actor's blocking point
-            // for /stuck (connection.diag_stuck; off by default because it
-            // writes atomics on the hot path).
-            conn_mod.diag_stuck = true;
-            // With a zio that exports the debug hooks, /stuck also shows each
-            // stuck task's scheduler state (queued, parked, running).
-            if (comptime @hasDecl(zio, "debugCurrentTaskHandle")) {
-                conn_mod.diag_task_handle_fn = &zio.debugCurrentTaskHandle;
-            }
-        } else if (std.mem.eql(u8, a, "--probe-conn-placement")) {
-            // Placement probe: every connection on executor 0 (same), or
-            // alternating executors in accept order (split).
-            const v = args.next() orelse return error.MissingValue;
-            if (!conn_mod.placement_check) {
-                std.debug.print("--probe-conn-placement needs -Dobserve=true and a pinned build\n", .{});
-                return error.ProbeNeedsObserveBuild;
-            }
-            conn_mod.probe_conn_force = std.meta.stringToEnum(conn_mod.ProbeConnForce, v) orelse {
-                std.debug.print("--probe-conn-placement takes none, same or split, got {s}\n", .{v});
-                return error.InvalidProbePlacement;
-            };
-        } else if (std.mem.eql(u8, a, "--probe-handler-placement")) {
-            // Placement probe: force SSE handlers onto the actor's executor
-            // (same) or the other one (other). Needs an observe, pinned build.
-            const v = args.next() orelse return error.MissingValue;
-            if (!conn_mod.placement_check) {
-                std.debug.print("--probe-handler-placement needs -Dobserve=true and a pinned build\n", .{});
-                return error.ProbeNeedsObserveBuild;
-            }
-            conn_mod.probe_handler_force = std.meta.stringToEnum(conn_mod.ProbeForce, v) orelse {
-                std.debug.print("--probe-handler-placement takes none, same or other, got {s}\n", .{v});
-                return error.InvalidProbePlacement;
-            };
         } else {
             return error.UnknownArgument;
         }
@@ -1562,55 +1416,9 @@ fn driveOneshots(gpa: std.mem.Allocator, io: std.Io, tls: bool, peer: starh2.End
     }
 }
 
-extern "c" fn nanosleep(req: *const std.c.timespec, rem: ?*std.c.timespec) c_int;
-
-fn diagSweeperMain() void {
-    starh2.edge.connection.diagRawPrint("STARH2_SWEEPER up\n", .{});
-    var sweeps: u64 = 0;
-    while (true) {
-        var req = std.c.timespec{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
-        _ = nanosleep(&req, null);
-        sweeps += 1;
-        const kicked = starh2.edge.connection.diagRekickSweep();
-        if (kicked != 0 or sweeps % 20 == 0) {
-            starh2.edge.connection.diagRawPrint("STARH2_SWEEPER sweeps={d} kicked={d}\n", .{ sweeps, kicked });
-        }
-    }
-}
-
 fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process.Args, io: std.Io) !void {
     const args = try parseArgs(gpa, process_args);
     g_sse_interval_ms = args.sse_interval_ms;
-    starh2.edge.connection.diag_park = args.diag;
-    starh2.edge.connection.close_reason = args.close_reason;
-    starh2.edge.tls_edge.diag_wait = args.diag;
-    // t-1022: the close-path probe names the error a dying actor exits with
-    // (`run_err <name>`); the silent serveAccepted catch was the last blind
-    // spot in the collapse rounds.
-    starh2.edge.connection.close_probe = args.diag;
-    starh2.edge.wire_pump.close_probe = args.diag;
-    if (args.diag) {
-        starh2.core.session.close_probe_fn = &starh2.edge.connection.closeProbeSessionPrint;
-    }
-    if (args.diag) {
-        // These exports exist only in a locally patched zio (zig-pkg is
-        // machine-local and gitignored); a pristine pin builds without them
-        // and the sweep prints 0xff-derived task tags instead.
-        if (comptime @hasDecl(zio, "debugCurrentTaskHandle")) {
-            starh2.edge.connection.diag_task_handle_fn = &zio.debugCurrentTaskHandle;
-            starh2.edge.connection.diag_task_state_fn = &zio.debugTaskStateByte;
-        }
-        if (comptime @hasDecl(zio, "debugTaskMark")) {
-            starh2.edge.connection.diag_task_mark_fn = &zio.debugTaskMark;
-            starh2.edge.connection.diag_stamp_now_fn = &zio.debugStampNow;
-        }
-        // OS thread, outside the zio scheduler on purpose: near the wedge the
-        // scheduler stops delivering wakes, so an in-runtime watchdog task is
-        // itself a victim. This sweep re-drives a wedged pump futex directly.
-        starh2.edge.connection.diagRawPrint("STARH2_DIAG armed\n", .{});
-        const sweeper = try std.Thread.spawn(.{}, diagSweeperMain, .{});
-        sweeper.detach();
-    }
     conn_mod.placement_override = args.spawn_placement;
     // One balancer for this runtime, sized by the runtime itself.
     if (args.allow_ptrace) {
@@ -1627,7 +1435,6 @@ fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process
     }
     trace.enabled = args.trace;
     trace.sample_every = args.trace_every;
-    write_trace.enabled = args.trace;
     var alloc_trace_storage: AllocTrace = .{ .parent = gpa, .io = io };
     const server_gpa: std.mem.Allocator = if (args.trace) blk: {
         g_alloc_trace = &alloc_trace_storage;
@@ -1650,7 +1457,6 @@ fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process
         .{ .method = .GET, .path = "/trace", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = traceHandler } } },
         .{ .method = .GET, .path = "/sse-cadence", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = cadenceHandler } } },
         .{ .method = .GET, .path = "/sse-cadence-reset", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = cadenceResetHandler } } },
-        .{ .method = .GET, .path = "/stuck", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = stuckHandler } } },
         .{ .method = .GET, .path = "/mem", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = memHandler } } },
         .{ .method = .GET, .path = "/stats", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = statsHandler } } },
         .{ .method = .GET, .path = "/fragment", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = fragmentHandler } } },
@@ -1705,7 +1511,7 @@ fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process
     const exec_n = rt.executors.items.len;
     const ready = try std.fmt.allocPrint(
         gpa,
-        "{{\"ready\":true,\"mode\":\"{s}\",\"port\":{d},\"executors\":{d},\"announce_running_wakes\":{d},\"batch_wake_sleepers\":{d},\"zio_scheduling\":\"{s}\",\"spawn_placement\":\"{s}\",\"probe\":{d},\"probe_handler_placement\":\"{s}\",\"probe_conn_placement\":\"{s}\",\"conn_balance\":{d},\"balance_rank\":\"{s}\",\"placement_log\":{d},\"listen_backlog\":{d},\"max_connections\":{d},\"tls_handshakes\":{d},\"gpa\":\"{s}\",\"count_gpa\":{d},\"thp_disabled\":{d},\"deadline_slack_ns\":{d}}}\n",
+        "{{\"ready\":true,\"mode\":\"{s}\",\"port\":{d},\"executors\":{d},\"announce_running_wakes\":{d},\"batch_wake_sleepers\":{d},\"zio_scheduling\":\"{s}\",\"spawn_placement\":\"{s}\",\"conn_balance\":{d},\"balance_rank\":\"{s}\",\"placement_log\":{d},\"listen_backlog\":{d},\"max_connections\":{d},\"tls_handshakes\":{d},\"gpa\":\"{s}\",\"count_gpa\":{d},\"thp_disabled\":{d},\"deadline_slack_ns\":{d}}}\n",
         .{
             if (args.tls) "tls" else if (args.h1c) "h1c" else "h2c",
             port,
@@ -1714,9 +1520,6 @@ fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process
             @as(u8, @intFromBool(args.batch_wake_sleepers)),
             @tagName(conn_mod.zio_scheduling),
             @tagName(conn_mod.connPlacement()),
-            @as(u8, @intFromBool(conn_mod.placement_check)),
-            @tagName(conn_mod.probe_handler_force),
-            @tagName(conn_mod.probe_conn_force),
             @as(u8, @intFromBool(balancer_storage != null)),
             if (balancer_storage) |*b| @tagName(b.rank) else "none",
             @as(u8, @intFromBool(balancer_storage != null and balancer_storage.?.trace != null)),

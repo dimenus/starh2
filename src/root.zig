@@ -70,7 +70,6 @@ pub const edge = struct {
     pub const request_pool = @import("edge/request_pool.zig");
     pub const conn_slot = @import("edge/conn_slot.zig");
     pub const touched = @import("edge/touched.zig");
-    pub const wire_ring = @import("edge/wire_ring.zig");
     pub const gate = @import("edge/gate.zig");
     pub const accounts = @import("edge/accounts.zig");
     pub const proxy_protocol = @import("edge/proxy_protocol.zig");
@@ -145,7 +144,6 @@ test {
     _ = edge.slab_pool;
     _ = edge.request_pool;
     _ = edge.touched;
-    _ = edge.wire_ring;
     _ = edge.gate;
     _ = edge.accounts;
     _ = edge.proxy_protocol;

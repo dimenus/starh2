@@ -38,8 +38,8 @@ const test_hook = @import("test_hook.zig");
 const zio = @import("zio");
 const response = @import("../http/response.zig");
 
-/// t-866 ticket-ledger diagnostics and the r158 `waiting` flag. Gated so the
-/// official bench path pays no atomic increments.
+/// Gates the r158 `waiting` flag, so the official bench path does not
+/// store it.
 pub const observe = @import("build_options").observe;
 const dst_mutant = @import("build_options").dst_mutant;
 
@@ -101,15 +101,6 @@ pub const TestReserveBarrier = struct {
 
 pub var test_reserve_barrier: test_hook.Hook(?*TestReserveBarrier) = if (test_hook.on) null else {};
 
-pub var diag_reserved: std.atomic.Value(u64) = .init(0);
-pub var diag_completed: std.atomic.Value(u64) = .init(0);
-pub var diag_dropped_not_in_use: std.atomic.Value(u64) = .init(0);
-pub var diag_dropped_mismatch: std.atomic.Value(u64) = .init(0);
-
-inline fn bump(counter: *std.atomic.Value(u64)) void {
-    if (comptime observe) _ = counter.fetchAdd(1, .monotonic);
-}
-
 pub const TicketTable = struct {
     slots: []TicketWait,
     next_ticket: std.atomic.Value(u64) = .init(1),
@@ -132,7 +123,6 @@ pub const TicketTable = struct {
             }
         }
         if (self.write_failed.load(.acquire)) return error.WriteFailed;
-        bump(&diag_reserved);
         const ticket = self.next_ticket.fetchAdd(1, .acq_rel);
         if (ticket == 0) return error.OutOfMemory;
         for (self.slots, 0..) |*slot, i| {
@@ -250,17 +240,10 @@ pub const TicketTable = struct {
     pub fn complete(self: *TicketTable, slot_i: u32, ticket: u64, ok: bool) void {
         if (slot_i >= self.slots.len) return;
         const slot = &self.slots[slot_i];
-        if (!slot.in_use.load(.acquire)) {
-            bump(&diag_dropped_not_in_use);
-            return;
-        }
-        if (slot.ticket.load(.acquire) != ticket) {
-            bump(&diag_dropped_mismatch);
-            return;
-        }
+        if (!slot.in_use.load(.acquire)) return;
+        if (slot.ticket.load(.acquire) != ticket) return;
         publishOk(slot, ok);
         slot.event.set();
-        bump(&diag_completed);
     }
 
     /// Wake a reserved waiter without matching ticket (pending removed / terminal cause set).

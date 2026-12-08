@@ -67,7 +67,7 @@
 //!
 //! - Reflection over decls: `@typeInfo(std.Io).@"struct".decls` and then
 //!   `@field` with a computed name on a receiver that is not std or std.Io.
-//! - A decl of one of our own files reached through it (`wire_ring.Event`) is
+//! - A decl of one of our own files reached through it (`frame_log.Event`) is
 //!   trusted, because the decl itself was scanned where it is defined. So a
 //!   std.Io alias built some way other than a chain binding, and re-exported,
 //!   is invisible at the use.
@@ -152,7 +152,7 @@ pub const required_dirs = [_][]const u8{ "src", "tests", "examples", "tools" };
 
 /// Imports whose source this scan reads (a `.zig` path, or a module built
 /// from this repository's files). A decl reached through one of them was
-/// already checked where it is defined, so `wire_ring.Event` is starh2's own
+/// already checked where it is defined, so `frame_log.Event` is starh2's own
 /// type, not an unresolved receiver.
 pub const own_modules = [_][]const u8{ "starh2", "starh2_h2_client", "starh2_datastar", "h2_client", "h2_oracle" };
 
@@ -899,9 +899,9 @@ test "receivers the scan cannot resolve fail toward noise" {
 
 test "our own modules resolve; a dependency's module does not" {
     try expectFindings(
-        \\const wire_ring = @import("wire_ring.zig");
+        \\const frame_log = @import("frame_log.zig");
         \\const starh2 = @import("starh2");
-        \\fn ringPeerClosed(self: *Conn, ev: ?wire_ring.Event) void {}
+        \\fn note(self: *Conn, ev: ?frame_log.Event) void {}
         \\var q: starh2.edge.Queue = undefined;
         \\var e: @import("io_queue.zig").Queue = undefined;
     , &.{});

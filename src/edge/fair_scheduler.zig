@@ -79,7 +79,6 @@ const slab_pool = @import("slab_pool.zig");
 const Touched = @import("touched.zig").Touched;
 const frame = @import("../core/frame.zig");
 const boot_plan = @import("../core/boot_plan.zig");
-const wire_ring = @import("wire_ring.zig");
 const observe = @import("build_options").observe;
 
 /// Test-only (`observe` builds): HEADERS dropped by `forgetStream` that
@@ -450,34 +449,6 @@ pub const FairScheduler = struct {
     /// back to back by one `cmdHeaders`, so the next ordinary entry is the
     /// next fragment.
     block_open: bool = false,
-
-    /// `-Dwire-ring=true` only (t-3514): which `drain` site asked for DATA,
-    /// and whether the ordinary loop last stopped on `isControlPaused`.
-    diag_path: enum { forced, tail } = .tail,
-    diag_ctrl_break: bool = false,
-
-    /// `-Dwire-ring=true` only: a HEADERS frame for `sid` still waits in the
-    /// ordinary queue. DATA emitted now reaches the peer before the stream's
-    /// HEADERS, which a client treats as a connection error.
-    fn diagHeadersQueued(self: *const FairScheduler, sid: u31) bool {
-        var k: usize = 0;
-        while (k < self.ordinary_len) : (k += 1) {
-            const p = self.ordinary_q[(self.ordinary_head + k) % self.ordinary_q.len].payload;
-            if (p.len < frame.FRAME_HEADER_LEN or p[3] != @backingInt(frame.FrameType.headers)) continue;
-            if (std.mem.readInt(u32, p[5..9], .big) & 0x7fff_ffff == sid) return true;
-        }
-        return false;
-    }
-
-    fn diagDataBeforeHeaders(self: *FairScheduler, sid: u31, site: []const u8) void {
-        if (!self.diagHeadersQueued(sid)) return;
-        var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "SCHED data_before_headers sid={d} site={s} path={s} ctrl_break={} paused_now={} ctrl_paused_now={} ordinary_len={d} since_data={d}\n", .{
-            sid,             site,                   @tagName(self.diag_path), self.diag_ctrl_break,
-            self.isPaused(), self.isControlPaused(), self.ordinary_len,        self.emitted_controls_since_data,
-        }) catch return;
-        _ = std.c.write(2, line.ptr, line.len);
-    }
 
     fn isPaused(self: *FairScheduler) bool {
         const f = self.pause orelse return false;
@@ -1238,14 +1209,9 @@ pub const FairScheduler = struct {
                 // Not a counted control entry: its share was given back by the pop.
                 try sink(sink_ctx, e.payload, true, e.ticket, e.ticket_slot, 0, false);
             }
-            if (comptime wire_ring.enabled) self.diag_ctrl_break = false;
             while (self.ordinary_len > 0) {
-                if (self.isControlPaused()) {
-                    if (comptime wire_ring.enabled) self.diag_ctrl_break = true;
-                    break;
-                }
+                if (self.isControlPaused()) break;
                 if (!self.block_open and !self.isPaused() and self.shouldForceDataNow() and self.dataEligible(win_ctx, conn_win)) {
-                    if (comptime wire_ring.enabled) self.diag_path = .forced;
                     if (try self.emitOneData(sink_ctx, sink, win_ctx, stream_win, conn_win, build_data_frame, build_ctx)) {
                         continue;
                     }
@@ -1266,7 +1232,6 @@ pub const FairScheduler = struct {
             if (self.terminal_len > 0 and !self.block_open and !self.isControlPaused()) continue;
             break;
         }
-        if (comptime wire_ring.enabled) self.diag_path = .tail;
         while (true) {
             if (self.block_open or self.isPaused()) return;
             if (!try self.emitOneData(sink_ctx, sink, win_ctx, stream_win, conn_win, build_data_frame, build_ctx)) break;
@@ -1337,7 +1302,6 @@ pub const FairScheduler = struct {
         if (bare == null and self.framed_len > 0) {
             const head = self.framed_data_q[self.framed_head];
             if (self.headersOut(head.stream_id) and (stream_win(win_ctx, head.stream_id) > 0 or self.active_pending == 0)) {
-                if (comptime wire_ring.enabled) self.diagDataBeforeHeaders(head.stream_id, "framed");
                 const e = self.popFramed() orelse return false;
                 if (e.end_stream) self.startedRemove(e.stream_id);
                 self.emits_total += 1;
@@ -1375,7 +1339,6 @@ pub const FairScheduler = struct {
             }
             const quantum = if (pw.len == 0) 0 else @min(pw.len, DATA_QUANTUM, @as(usize, @intCast(avail)));
             const end = pw.end_stream and quantum == pw.len;
-            if (comptime wire_ring.enabled) self.diagDataBeforeHeaders(sid, "slot");
             const payload = build_data_frame(build_ctx, sid, pw.slab[0..quantum], end) catch |err| {
                 if (err != error.FlowBlocked) return err;
                 if (conn_win(win_ctx) <= 0) {

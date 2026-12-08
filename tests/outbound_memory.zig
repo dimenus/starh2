@@ -798,9 +798,9 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         if (nowNs() >= deadline) return error.ConnectionNeverFilled;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    const finished_held = wire_pump.diag_acks.posted_release.load(.monotonic);
+    const finished_held = wire_pump.release_ledger.posted.load(.monotonic);
     zio.sleep(.fromMilliseconds(200)) catch {};
-    if (wire_pump.diag_acks.posted_release.load(.monotonic) != finished_held) return error.PumpNotHeld;
+    if (wire_pump.release_ledger.posted.load(.monotonic) != finished_held) return error.PumpNotHeld;
     // The probe: a request whose body never comes. Only a deadline the actor
     // runs can end it.
     var probe: std.ArrayList(u8) = .empty;

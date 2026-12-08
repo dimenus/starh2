@@ -1102,7 +1102,6 @@ pub const Server = struct {
             _ = self.slots.recycle(sl);
             slot_back = true;
         };
-        connection.probeNote(.conn_entry);
         if (proxy) |pw| {
             self.takeProxyHeader(stream, &cfg, endpoint_index, pw) catch |err| {
                 stream.close(cfg.io);
@@ -1313,7 +1312,6 @@ pub const Server = struct {
         var backoff: AcceptBackoff = .{};
         while (!self.shutdown_flag.load(.acquire)) {
             _ = try self.awaitAdmission(.{ .mode = mode, .proxied = proxied, .charge = .none, .endpoint = endpoint_index, .proxy_slot = null }, admissionRoom);
-            connection.probeNote(.accept);
             const stream = listener.accept(self.io) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.ConnectionAborted => continue,
@@ -1431,16 +1429,6 @@ pub const Server = struct {
                         config.balancer = null;
                         config.exec_index = null;
                     }
-                }
-            }
-            // Placement probe only (observe, pinned builds): place the
-            // connection on a chosen executor instead of zio's `.auto`, in
-            // the same group and with the same fallback.
-            if (comptime connection.placement_check) {
-                if (connection.probeConnPlacement()) |placement| {
-                    if (connection_group.spawnInto(placement, connEntry, .{ self, stream, config, slot, endpoint_index, proxy_wait })) |_| {
-                        continue;
-                    } else |_| {}
                 }
             }
             connection_group.spawn(connEntry, .{ self, stream, config, slot, endpoint_index, proxy_wait }) catch {

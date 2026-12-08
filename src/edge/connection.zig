@@ -208,12 +208,6 @@ pub const placement_check = test_observe and zio_scheduling != .work_stealing;
 /// Counted so a zero mismatch count can be told apart from a check that
 /// never ran.
 pub var test_placement_checks: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
-/// Diagnosis counters (always on, one atomic add per task handler): task
-/// handlers that reached the spawn, and spawns zio accepted. Compared with a
-/// handler's own entry count they tell "never spawned" from "spawned, never
-/// ran" (t-2655).
-pub var diag_task_spawn_attempts: std.atomic.Value(u64) = .init(0);
-pub var diag_task_spawned: std.atomic.Value(u64) = .init(0);
 /// Per-connection task starts that ran on a thread other than the actor's.
 pub var test_placement_mismatches: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 
@@ -225,72 +219,6 @@ pub fn notePlacement(actor_thread: std.Thread.Id) void {
     if (std.Thread.getCurrentId() != actor_thread) {
         _ = test_placement_mismatches.fetchAdd(1, .monotonic);
     }
-}
-
-/// Placement probe (observe builds only; compiled out otherwise): counts, per
-/// OS thread, how often each kind of server task ran a unit of work there.
-/// Threads are keyed by kernel tid in first-seen slots, so a row can be
-/// joined with /proc/<pid>/task/<tid>/stat. Linux only: other targets count
-/// nothing.
-pub const ProbeKind = enum(u8) { accept, conn_entry, actor_start, actor_turn, handler_start, handler_iter, tls_recv_submit, tls_send_submit };
-pub const probe_slots = 8;
-pub var probe_tids: [probe_slots]std.atomic.Value(i32) = std.mem.zeroes([probe_slots]std.atomic.Value(i32));
-pub var probe_counts: [@typeInfo(ProbeKind).@"enum".field_names.len][probe_slots]std.atomic.Value(u64) =
-    std.mem.zeroes([@typeInfo(ProbeKind).@"enum".field_names.len][probe_slots]std.atomic.Value(u64));
-/// More distinct threads than slots: those notes are dropped, and counted
-/// here, so a full table cannot pass as a complete one.
-pub var probe_overflow: std.atomic.Value(u64) = .init(0);
-
-pub fn probeTid() i32 {
-    if (comptime @import("builtin").os.tag != .linux) return 0;
-    return @intCast(std.os.linux.gettid());
-}
-
-pub fn probeNote(kind: ProbeKind) void {
-    if (comptime !placement_check or @import("builtin").os.tag != .linux) return;
-    const tid = probeTid();
-    for (&probe_tids, 0..) |*slot, i| {
-        var cur = slot.load(.acquire);
-        if (cur == 0) cur = slot.cmpxchgStrong(0, tid, .acq_rel, .acquire) orelse tid;
-        if (cur == tid) {
-            _ = probe_counts[@backingInt(kind)][i].fetchAdd(1, .monotonic);
-            return;
-        }
-    }
-    _ = probe_overflow.fetchAdd(1, .monotonic);
-}
-
-/// Probe-only forcing of the handler spawn, to validate the probe: `same`
-/// spawns SSE handlers on the actor's executor, `other` on the other one of
-/// a 2-executor runtime. Executor 0 is the process main thread (zio's main
-/// executor), so the actor's executor is 0 exactly when its tid is the pid.
-pub const ProbeForce = enum { none, same, other };
-
-/// Probe-only placement of whole connections (connEntry): `same` puts every
-/// accepted connection on executor 0; `split` alternates executors 0, 1, 0,
-/// ... in accept order. `none` keeps the server's normal `.auto` spawn.
-pub const ProbeConnForce = enum { none, same, split };
-pub var probe_conn_force: ProbeConnForce = .none;
-var probe_conn_next: std.atomic.Value(u32) = .init(0);
-
-pub fn probeConnPlacement() ?zio.Placement {
-    if (comptime !placement_check) return null;
-    return switch (probe_conn_force) {
-        .none => null,
-        .same => .{ .executor = 0 },
-        .split => .{ .executor = @intCast(probe_conn_next.fetchAdd(1, .monotonic) % 2) },
-    };
-}
-pub var probe_handler_force: ProbeForce = .none;
-
-fn probeHandlerPlacement() zio.Placement {
-    if (comptime !placement_check or @import("builtin").os.tag != .linux) return connPlacement();
-    const actor_exec: zio.ExecutorId = if (probeTid() == std.os.linux.getpid()) 0 else 1;
-    return switch (probe_handler_force) {
-        .none => connPlacement(),
-        .same => .{ .executor = actor_exec },
-        .other => .{ .executor = 1 - actor_exec },
-    };
 }
 
 /// Test-only: when true, task-handler spawn fails closed with REFUSED_STREAM.
@@ -568,53 +496,6 @@ pub var test_actor_waiting: test_hook.Hook(zio.Event) = if (test_hook.on) .init 
 pub var test_release_actor_wait: test_hook.Hook(zio.Event) = if (test_hook.on) .init else {};
 /// Test-only fallback timer raced against actor events by the wakeup canary.
 pub var test_polling_canary_tick_ns: test_hook.Hook(std.atomic.Value(u64)) = if (test_hook.on) .init(0) else {};
-/// Bench `--diag`: print one line when the actor parks with scheduler or TLS
-/// work still sitting in userspace. Off unless the benchmark server sets it.
-pub var diag_park: bool = false;
-
-/// Bench `--close-reason`: one `CLOSE_REASON` line for each connection the
-/// server ends, printed at the FIRST site that ends it, with the error that
-/// site saw and the outbound budget at that moment. Session protocol errors
-/// print as `site=session_goaway` with the GOAWAY code. A connection whose
-/// handlers were refused outbound budget also prints one `STREAM_BUDGET`
-/// line at teardown, ended or not. A peer close usually prints as
-/// `by=write_failed` (`ack_fail_all`): the next socket write fails, and a
-/// real write error looks the same from here. Off by default; unlike
-/// `--diag` it prints nothing per stream, so it can stay on under a rate run.
-///
-///   CLOSE_REASON conn=<id> mode=<h2c|tls> by=<server|write_failed> site=<site> err=<error|-> goaway=<code|->
-///     held=<b> pending=<b> wire=<b> lim=<b> stream_budget_refusals=<n>
-///     wire_refused=<n|-> [at_refusal held=<b> pending=<b> wire=<b> deferred_pending=<b>]
-///
-/// `wire_refused` is the size of a sink handoff that `sendAccountedWire`
-/// could not reserve wire bytes for, and `at_refusal` the budget then:
-/// `deferred_pending` is the pending bytes of the frame being handed off,
-/// which stay charged until the sink accepts it.
-pub var close_reason: bool = false;
-
-/// t-1002 probe: trace the connection-close path of every connection under a
-/// full h2spec run. Off unless the conformance server sets it (from
-/// `STARH2_CLOSE_PROBE=1`). Prints go through `diagRawPrint`, so the file
-/// order is the time order.
-pub var close_probe: bool = false;
-/// Gauge: connections parked RIGHT NOW in `waitForActivity` with a protocol
-/// deadline armed. Every close-probe line prints it, so a slow close
-/// correlates (or does not) with parked-on-deadline neighbours. Only
-/// maintained while `close_probe` is set.
-pub var close_probe_parked: std.atomic.Value(u32) = .init(0);
-
-/// Diag-only peer port, so a probe line maps to the exact h2spec case: the
-/// harness prints `using source address 127.0.0.1:PORT` per case. Returns 0
-/// when the socket cannot answer; 0 never matches a real ephemeral port.
-fn closeProbePeerPort(handle: std.posix.socket_t) u16 {
-    var addr: std.posix.sockaddr = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
-    std.posix.getpeername(handle, &addr, &len) catch return 0;
-    if (addr.family != std.posix.AF.INET) return 0;
-    const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    return std.mem.bigToNative(u16, in.port);
-}
-
 const mapped_v4_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
 
 /// Connection peer without a port. IPv4-mapped IPv6 becomes IPv4.
@@ -643,146 +524,6 @@ pub fn peerFromHandle(handle: std.posix.socket_t) request.Peer {
         else => return .unknown,
     }
 }
-
-/// The print body for `session.close_probe_fn`. Lives here because core is
-/// clock-free and I/O-free by contract; the binary wires the two together.
-pub fn closeProbeSessionPrint(ev: session_mod.CloseProbeEvent) void {
-    // `ErrorCode` is non-exhaustive, so print the wire integer, not a tag name.
-    diagRawPrint("t1002 sess={x} {s} code={d} sid={d} parked={d}\n", .{
-        ev.session,
-        @tagName(ev.site),
-        @backingInt(ev.code),
-        ev.stream_id,
-        close_probe_parked.load(.acquire),
-    });
-}
-
-/// Diag hooks the bench server installs (they need zio, which this module
-/// must not import). Handle = opaque task pointer; state byte = packed
-/// (tag:u3 | awaken:u1) from zio's AnyTask.
-pub var diag_task_handle_fn: ?*const fn () usize = null;
-pub var diag_task_state_fn: ?*const fn (usize) u8 = null;
-/// Wake-ledger reads: (seq << 8 | branch) of a task's last scheduling hop,
-/// and the global sequence counter, from the locally patched zio.
-pub var diag_task_mark_fn: ?*const fn (usize) u64 = null;
-pub var diag_stamp_now_fn: ?*const fn () u64 = null;
-
-/// Diag-only registry of live TLS connections, so an OS thread (spawned by
-/// the bench server, outside the zio scheduler) can sweep for the lost-wake
-/// wedge signature and re-drive the pump futex. An in-runtime watchdog task
-/// cannot serve here: near the wedge its own timer wakes are not delivered.
-var diag_reg_lock: std.atomic.Value(bool) = .init(false);
-var diag_reg: [64]?*Connection = @splat(null);
-
-fn diagRegLock() void {
-    while (diag_reg_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-}
-
-fn diagRegUnlock() void {
-    diag_reg_lock.store(false, .release);
-}
-
-fn diagRegister(conn: *Connection) void {
-    diagRegLock();
-    defer diagRegUnlock();
-    for (&diag_reg) |*slot| {
-        if (slot.* == null) {
-            slot.* = conn;
-            return;
-        }
-    }
-}
-
-fn diagDeregister(conn: *Connection) void {
-    diagRegLock();
-    defer diagRegUnlock();
-    for (&diag_reg) |*slot| {
-        if (slot.* == conn) slot.* = null;
-    }
-}
-
-/// Raw fd-2 write for diag lines, from tasks and OS threads alike.
-/// `std.debug.print` buffers and writes positionally, so its lines do not
-/// interleave chronologically with plain writes; every diag line goes
-/// through here so the file order is the time order. The prefix is
-/// CLOCK_MONOTONIC milliseconds.
-pub fn diagRawPrint(comptime fmt: []const u8, args: anytype) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    const ms: u64 = @as(u64, @intCast(ts.sec)) *% 1000 +% @as(u64, @intCast(ts.nsec)) / 1_000_000;
-    var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "[{d}] " ++ fmt, .{ms % 1_000_000} ++ args) catch return;
-    _ = std.c.write(2, line.ptr, line.len);
-}
-
-/// Sweep every registered connection: print the park snapshot and re-fire
-/// the ACTOR futex when its event sat set across a whole interval. The old
-/// pump-event rekick is gone with the wake protocol: the CQ driver has no
-/// Event to re-drive. Called from an OS thread; everything touched here is
-/// atomic or the futex bucket table.
-pub fn diagRekickSweep() u32 {
-    diagRegLock();
-    defer diagRegUnlock();
-    const kicked: u32 = 0;
-    for (diag_reg) |maybe_conn| {
-        const conn = maybe_conn orelse continue;
-        const site = conn.tls_pump_site.load(.acquire);
-        // No queue reads here: a channel read takes the channel's mutex, and
-        // this OS-thread sweep must not contend with the connection for it.
-        const pump_state: u8 = if (diag_task_state_fn) |f| f(conn.tls_pump_task_h.load(.acquire)) else 0xff;
-        const actor_state: u8 = if (diag_task_state_fn) |f| f(conn.actor_task_h.load(.acquire)) else 0xff;
-        const pump_mark: u64 = if (diag_task_mark_fn) |f| f(conn.tls_pump_task_h.load(.acquire)) else 0;
-        const actor_mark: u64 = if (diag_task_mark_fn) |f| f(conn.actor_task_h.load(.acquire)) else 0;
-        const stamp_now: u64 = if (diag_stamp_now_fn) |f| f() else 0;
-        diagRawPrint(
-            "STARH2_SWEEP conn={x} site={d} pump_tag={d} pump_awaken={d} actor_tag={d} actor_awaken={d} pump_hop={d}@{d} actor_hop={d}@{d} now={d} actor_site={d} mu_held={}\n",
-            .{
-                @intFromPtr(conn) & 0xffff,
-                site,
-                pump_state & 0x7,
-                (pump_state >> 3) & 1,
-                actor_state & 0x7,
-                (actor_state >> 3) & 1,
-                pump_mark & 0xff,
-                pump_mark >> 8,
-                actor_mark & 0xff,
-                actor_mark >> 8,
-                stamp_now,
-                conn.actor_site.load(.acquire),
-                @atomicLoad(bool, &conn.session_held, .monotonic),
-            },
-        );
-        diagRawPrint(
-            "STARH2_SWEEP2 conn={x} ackp={d} ackr={d} aapp={d} arec={d} tres={d} tcomp={d} tdrop_free={d} tdrop_mm={d} tls_in_cipher={d}\n",
-            .{
-                @intFromPtr(conn) & 0xffff,
-                wire_pump.diag_acks.posted_ticket.load(.acquire),
-                wire_pump.diag_acks.posted_receipt.load(.acquire),
-                wire_pump.diag_acks.applied_ticket.load(.acquire),
-                wire_pump.diag_acks.applied_receipt.load(.acquire),
-                ticket_table.diag_reserved.load(.acquire),
-                ticket_table.diag_completed.load(.acquire),
-                ticket_table.diag_dropped_not_in_use.load(.acquire),
-                ticket_table.diag_dropped_mismatch.load(.acquire),
-                if (conn.tls) |t| t.pendingInboundCiphertext() else 0,
-            },
-        );
-        // The Event-era re-kick probe is gone with the Event: a published
-        // wake now lives in a channel until the actor takes it, so there is
-        // no futex edge to re-fire.
-    }
-    return kicked;
-}
-pub var diag_rst_handler: std.atomic.Value(u32) = .init(0);
-pub var diag_rst_compress: std.atomic.Value(u32) = .init(0);
-pub var diag_ctrl_fail: std.atomic.Value(u32) = .init(0);
-pub var diag_reset_after_ctrl_fail: std.atomic.Value(u32) = .init(0);
-var diag_last_empty_park_ns: u64 = 0;
-/// t-1022 probe: stamp of the last drainEmit entry, so the overflow print
-/// can show the gap that let the backlog build. One connection at a time in
-/// the probe, so a plain var is enough.
-var diag_last_drain_ns: u64 = 0;
-var diag_prev_drain_gap_ns: u64 = 0;
 
 fn noteTestSocketClose() void {
     test_socket_close_ns.store(zio.Timestamp.now(.monotonic).toNanoseconds(), .release);
@@ -1163,8 +904,7 @@ pub const Admit = enum { ok, server_full, client_refused };
 ///
 /// Where each reason is recorded:
 /// - HTTP/2, the edge's own ends: `Connection.noteServerClose`, whose site
-///   names (printed by `--close-reason`) map to a reason in
-///   `closeReasonOfSite`; the peer's end of stream (`onPeerEof`); the
+///   names map to a reason in `closeReasonOfSite`; the peer's end of stream (`onPeerEof`); the
 ///   server's shutdown (`maybeBeginGraceful`).
 /// - HTTP/2, the GOAWAY the session sent for a protocol error: the
 ///   `connection_error` intent, by code (`closeReasonOfGoaway`). The
@@ -1632,7 +1372,7 @@ pub fn noteUnderflow(underflows: *std.atomic.Value(u64), comptime name: []const 
 /// Everything a handler can reach between starh2 calls lives in its stream
 /// link (`StreamLink`), not here: a task handler can outlive its connection,
 /// and the slot is connection memory. The handler reaches this slot only
-/// inside a starh2 call, through the link's gate (`budget`, `diag_*`).
+/// inside a starh2 call, through the link's gate (`budget`).
 pub const HandlerSlot = struct {
     stream_id: u31 = 0,
     in_use: bool = false,
@@ -1640,11 +1380,6 @@ pub const HandlerSlot = struct {
     /// and the link's creation in `tryDispatch`. The actor holds one
     /// reference to it, dropped in `releaseSlot` or `orphanSlot`.
     link: ?*StreamLink = null,
-    /// Diagnosis (t-2655): where this slot's handler is blocked right now
-    /// (`DiagWait`), and since when (monotonic ns). Written by the handler
-    /// around each wait; read by `diagHandlerState`.
-    diag_wait: std.atomic.Value(u8) = .init(0),
-    diag_since_ns: std.atomic.Value(u64) = .init(0),
     /// Incremented by the handler's report (`finishHandlerJob`, inside the
     /// gate), or by `orphanSlot` when the gate closed first. Exactly 1 at
     /// release for an admitted job. Not an idempotency flag: a second
@@ -1689,107 +1424,6 @@ pub const BudgetWait = struct {
 };
 
 const budget_none: u32 = std.math.maxInt(u32);
-
-/// The blocking point a task handler is parked at, for `diagHandlerState`.
-pub const DiagWait = enum(u8) {
-    running = 0,
-    start_reserve_ticket,
-    start_lock,
-    start_wait_ticket,
-    deadline_wait,
-    write_reserve_ticket,
-    write_lock,
-    write_space_or_enqueue,
-    write_wait_ticket,
-};
-
-/// Off by default: the stuck-handler diagnosis (`diagWait`, `diagActor`,
-/// `diag_actor_turns`) writes atomics on every handler wait and actor turn,
-/// which is hot-path cost a measurement must not pay. A diagnosis run sets
-/// it before the server starts (bench_server --diag-stuck).
-pub var diag_stuck: bool = false;
-
-/// `lk_*` are points inside the actor's `session_mu` section, so a frozen
-/// actor that still holds the lock names the call it stopped in. `lk_spawn`
-/// is set around zio's spawn, which can yield inside the lock.
-pub const DiagActor = enum(u8) { running = 0, loop_lock, select, tls_turn, inline_handlers, lk_checks, lk_materialize, lk_spawn, lk_drain_emit, lk_tail };
-
-fn diagActor(c: *Connection, w: DiagActor) void {
-    if (!diag_stuck) return;
-    c.diag_actor_where.store(@backingInt(w), .monotonic);
-}
-
-fn diagWait(hctx: *HandlerCtx, w: DiagWait) void {
-    if (!diag_stuck) return;
-    hctx.slot.diag_since_ns.store(if (w == .running) 0 else nowNs(hctx.conn.config.io), .monotonic);
-    hctx.slot.diag_wait.store(@backingInt(w), .monotonic);
-}
-
-/// Snapshot for a stuck-handler dump. `wait`/`waited_ms` come from atomics;
-/// the connection fields are plain reads of actor-owned state taken without
-/// the session lock, so they are a racy hint (good enough to see what a
-/// wedged connection holds), never a value to act on.
-pub const DiagHandlerState = struct {
-    stream_id: u31,
-    conn_addr: usize,
-    wait: DiagWait,
-    waited_ms: u64,
-    sched_terminal_len: usize,
-    sched_ordinary_len: usize,
-    sched_framed_len: usize,
-    sched_active_pending: usize,
-    sched_emits_total: usize,
-    tls_stash_full: ?bool,
-    session_held: bool,
-    live_task_handlers: usize,
-    conn_send_available: i64,
-    actor_turns: u64,
-    actor_where: DiagActor,
-    tls_carried: bool,
-    tls_write_ch_len: usize,
-    tls_send_armed: bool,
-    tls_recv_armed: bool,
-    tls_pending_read: bool,
-    tls_pending_cipher: bool,
-    /// The actor's zio task handle (0 if no hook is installed).
-    actor_task: usize,
-};
-
-/// `resp_ctx` is a task handler's `Response.ctx`, valid while that handler
-/// runs. Null once the handler's connection has ended: the state is read
-/// inside the link's gate, like every other handler call.
-pub fn diagHandlerState(resp_ctx: *anyopaque) ?DiagHandlerState {
-    const link = StreamLink.fromCtx(resp_ctx);
-    const c = link.enter() orelse return null;
-    defer link.exit();
-    const hctx = &link.hctx;
-    const since = hctx.slot.diag_since_ns.load(.monotonic);
-    const now = nowNs(c.config.io);
-    return .{
-        .stream_id = hctx.stream_id,
-        .conn_addr = @intFromPtr(c),
-        .wait = @fromBackingInt(@intCast(hctx.slot.diag_wait.load(.monotonic))),
-        .waited_ms = if (since == 0 or now < since) 0 else (now - since) / std.time.ns_per_ms,
-        .sched_terminal_len = c.sched.terminal_len,
-        .sched_ordinary_len = c.sched.ordinary_len,
-        .sched_framed_len = c.sched.framed_len,
-        .sched_active_pending = c.sched.active_pending,
-        .sched_emits_total = c.sched.emits_total,
-        .tls_stash_full = if (c.tls_driver) |pump| pump.stashFull() else null,
-        .session_held = c.session_held,
-        .live_task_handlers = c.live_task_handlers.load(.monotonic),
-        .conn_send_available = c.session.connectionSendAvailable(),
-        .actor_turns = c.diag_actor_turns.load(.monotonic),
-        .actor_where = @fromBackingInt(@intCast(c.diag_actor_where.load(.monotonic))),
-        .tls_carried = if (c.tls_driver) |pump| pump.carried != null else false,
-        .tls_write_ch_len = if (c.tls_driver) |pump| io_queue.chanLen(wire_pump.WireChunk, pump.write_ch) else 0,
-        .tls_send_armed = if (c.tls_driver) |pump| pump.send_armed else false,
-        .tls_recv_armed = if (c.tls_driver) |pump| pump.recv_armed else false,
-        .tls_pending_read = if (c.tls_driver) |pump| pump.pending_read != null else false,
-        .tls_pending_cipher = if (c.tls_driver) |pump| pump.pending_cipher != null else false,
-        .actor_task = c.actor_task_h.load(.acquire),
-    };
-}
 
 /// A handler's view of its stream, kept in its `StreamLink`. `conn` and `slot`
 /// are connection memory: use them only inside the link's gate, which every
@@ -2064,7 +1698,7 @@ pub const LinkCore = struct {
     /// The orphan's registry slot (`accounts.Orphans`), set with `orphaned`;
     /// null with no registry.
     orphan_slot: ?u32 = null,
-    /// The actor's thread at dispatch, for the placement probe only. A copy,
+    /// The actor's thread at dispatch, for `notePlacement` only. A copy,
     /// because the handler may first run after its connection ended.
     actor_thread: std.Thread.Id = 0,
 
@@ -2355,8 +1989,7 @@ pub fn serveAccepted(stream: std.Io.net.Stream, config: ConnConfig, slot: *conn_
     if (comptime test_observe) test_in_boot = true;
     const booted = Connection.init(slot.bootAllocator(), stream, config);
     if (comptime test_observe) test_in_boot = false;
-    slot.conn = booted catch |err| {
-        if (close_probe) diagRawPrint("t1002 init_fail {s}\n", .{@errorName(err)});
+    slot.conn = booted catch {
         if (config.handshake_held) {
             if (config.accounting) |a| a.releaseHandshake(config.charge);
         }
@@ -2381,24 +2014,12 @@ pub fn serveAccepted(stream: std.Io.net.Stream, config: ConnConfig, slot: *conn_
             if (testTakeDirtyTicket()) conn.dirtyOnPurpose(test_dirty_kind);
         }
     }
-    conn.finishBoot() catch |err| {
-        if (close_probe) diagRawPrint("t1002 finish_boot_fail {s}\n", .{@errorName(err)});
-        return;
-    };
+    conn.finishBoot() catch return;
     if (comptime test_observe) test_boot_ready.store(true, .release);
     conn.run() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => {
-            // Transport/protocol failure is connection-local and closes below.
-            // Raw writes, no std.fmt: this path crashed once through
-            // Writer.printValue in ReleaseSafe (unreproduced; diag-only).
-            if (close_probe) {
-                const name = @errorName(err);
-                _ = std.c.write(2, "t1002 run_err ", 14);
-                _ = std.c.write(2, name.ptr, name.len);
-                _ = std.c.write(2, "\n", 1);
-            }
-        },
+        // Transport/protocol failure is connection-local and closes below.
+        else => {},
     };
 }
 
@@ -2620,10 +2241,8 @@ pub const Connection = struct {
     /// Entries in the queue. A release reads it to skip `budget_mu` when no
     /// one waits; see `wakeBudgetWaiters` for the ordering.
     budget_waiters: std.atomic.Value(u32) = .init(0),
-    /// Largest `outbound_held` seen, for `--close-reason`. Only kept while
-    /// `close_reason` is on.
-    outbound_high_water: std.atomic.Value(usize) = .init(0),
-    /// Times a handler parked for budget, for `--close-reason`.
+    /// Times a handler parked for budget. A test reads it to know a park
+    /// happened.
     budget_parks: std.atomic.Value(u32) = .init(0),
     /// What this connection's requests hold, in class bytes. Atomic because
     /// the handlers run on other executors. Shares `Limits.request_bytes_per_connection`.
@@ -2637,12 +2256,8 @@ pub const Connection = struct {
     writer_failed: std.atomic.Value(bool) = .init(false),
     writer_fail_handled: bool = false,
     /// The first reason this connection ends (`noteClose`): counted at
-    /// teardown (`GlobalAccounting.close_reasons`) and, under
-    /// `--close-reason`, printed when it is recorded.
+    /// teardown (`GlobalAccounting.close_reasons`).
     end_reason: EndReason = .{},
-    /// Handler writes refused for lack of connection outbound budget
-    /// (`enqueuePending`). Each refusal fails one stream. Under `session_mu`.
-    stream_budget_refusals: u32 = 0,
     /// Capacity waiters: one `zio.Event` per HandlerSlot (sparse IDs safe).
     space_events: []zio.Event = &.{},
     /// Time waiters. Occupancy and time are different waits; do not overload
@@ -2679,23 +2294,6 @@ pub const Connection = struct {
     tls_pump: tls_edge.Pump = undefined,
     read_pump: wire_pump.ReadPump = undefined,
     write_pump: wire_pump.WritePump = undefined,
-    /// Diag: the pump's current blocking site (see `tls_edge.Pump.site`).
-    tls_pump_site: std.atomic.Value(u8) = .init(0),
-    /// Diag: where the ACTOR currently is. 1 loop, 2 waitForActivity,
-    /// 3 acquiring session_mu.
-    actor_site: std.atomic.Value(u8) = .init(0),
-    /// Diagnosis (t-2655): actor waits entered; read twice, it shows whether
-    /// the actor still turns.
-    diag_actor_turns: std.atomic.Value(u64) = .init(0),
-    /// Diagnosis (t-2655): the actor's current blocking point (`DiagActor`).
-    diag_actor_where: std.atomic.Value(u8) = .init(0),
-    /// Diagnosis (t-2655): TLS turns in a row that did not park.
-    diag_no_park_run: u64 = 0,
-    /// Diag: this connection is in `diag_reg` and must deregister on teardown.
-    diag_registered: bool = false,
-    /// Diag: opaque zio task handles for the actor and the pump.
-    actor_task_h: std.atomic.Value(usize) = .init(0),
-    tls_pump_task_h: std.atomic.Value(usize) = .init(0),
     /// Written by `run` before its first spawn and never again, so the tasks
     /// it spawns read it without a race. Only `notePlacement` reads it.
     actor_thread: std.Thread.Id = 0,
@@ -3261,8 +2859,8 @@ pub const Connection = struct {
                     leak_slot_bytes,
                     leak_slot_max,
                     self.pending_data_outbound_release,
-                    wire_pump.diag_acks.posted_release.load(.acquire),
-                    wire_pump.diag_acks.applied_release.load(.acquire),
+                    wire_pump.release_ledger.posted.load(.acquire),
+                    wire_pump.release_ledger.applied.load(.acquire),
                     io_queue.chanLen(wire_pump.WriteCompletion, &self.write_ack_ch),
                     self.held_ack_n,
                     io_queue.chanLen(wire_pump.WireChunk, &self.write_ch),
@@ -3436,16 +3034,10 @@ pub const Connection = struct {
                         std.debug.assert(kind_prev <= lim - n);
                     },
                 }
-                if (close_reason) self.noteOutboundHighWater(cur + n);
                 return .ok;
             }
             if (self.config.accounting) |a| a.releaseOutbound(self.config.charge, n);
         }
-    }
-
-    fn noteOutboundHighWater(self: *Connection, held: usize) void {
-        var hw = self.outbound_high_water.load(.monotonic);
-        while (held > hw) hw = self.outbound_high_water.cmpxchgWeak(hw, held, .monotonic, .monotonic) orelse break;
     }
 
     /// Move `n` bytes from `pending` to `wire`: the bytes left the scheduler
@@ -3604,49 +3196,24 @@ pub const Connection = struct {
     }
 
     /// Every site that ends the connection from this side calls this just
-    /// before it sets `writer_failed`; see `close_reason`.
-    fn noteServerClose(self: *Connection, comptime site: []const u8, err: ?anyerror) void {
-        if (diag_park) diagRawPrint("WFSET " ++ site ++ " conn={x}\n", .{@intFromPtr(self) & 0xffff});
-        self.noteClose(comptime closeReasonOfSite(site), site, if (err) |e| @errorName(e) else "-", "-");
+    /// before it sets `writer_failed`. `site` names the site, and
+    /// `closeReasonOfSite` maps it to its reason at compile time.
+    fn noteServerClose(self: *Connection, comptime site: []const u8) void {
+        self.noteClose(comptime closeReasonOfSite(site));
     }
 
-    /// Records the first reason this connection ends, and prints it under
-    /// `--close-reason`. Later ones are neither. It is counted at teardown.
-    fn noteClose(self: *Connection, reason: CloseReason, comptime site: []const u8, err: []const u8, goaway: []const u8) void {
-        if (!self.end_reason.note(reason)) return;
-        if (!close_reason) return;
-        // A failed socket write is how this side first sees most peer
-        // closes: h2load hangs up after its last response, and the next
-        // write fails. So it is not counted as the server ending it, nor
-        // a failed read, nor the peer's end of stream.
-        const by = switch (reason) {
-            .h2_write_failed => "write_failed",
-            .h2_read_failed => "read_failed",
-            .h2_peer_closed => "peer",
-            else => "server",
-        };
-        diagRawPrint("CLOSE_REASON conn={x} mode={s} by={s} site=" ++ site ++ " err={s} goaway={s} held={d} pending={d} wire={d} lim={d} high_water={d} budget_parks={d} stream_budget_refusals={d}\n", .{
-            @intFromPtr(self) & 0xffffff,
-            @tagName(self.config.mode),
-            by,
-            err,
-            goaway,
-            self.outbound_held.load(.acquire),
-            self.pending_outbound_held.load(.acquire),
-            self.wire_outbound_held.load(.acquire),
-            self.config.limits.outbound_bytes_per_connection,
-            self.outbound_high_water.load(.acquire),
-            self.budget_parks.load(.acquire),
-            self.stream_budget_refusals,
-        });
+    /// Records the first reason this connection ends; later ones are not
+    /// recorded. It is counted at teardown.
+    fn noteClose(self: *Connection, reason: CloseReason) void {
+        _ = self.end_reason.note(reason);
     }
 
     fn applyWriteAck(self: *Connection, ack: wire_pump.WriteCompletion) bool {
-        _ = wire_pump.diag_acks.applied_release.fetchAdd(ack.outbound_release, .monotonic);
+        _ = wire_pump.release_ledger.applied.fetchAdd(ack.outbound_release, .monotonic);
         self.applyOutboundRelease(ack.outbound_release, .wire);
         if (ack.control_entries != 0) self.applyControlRelease(ack.control_release, ack.control_entries);
         if (ack.fail_all) {
-            self.noteServerClose("ack_fail_all", null);
+            self.noteServerClose("ack_fail_all");
             self.writer_failed.store(true, .release);
             self.tickets.failAll();
             // Ticket events are set before this flag; drainPendingCompleteReceipts
@@ -3656,12 +3223,11 @@ pub const Connection = struct {
             self.wakeAllSpace();
             self.wakeAllDeadlines();
         } else if (ack.ticket != 0) {
-            if (comptime test_observe) _ = wire_pump.diag_acks.applied_ticket.fetchAdd(1, .monotonic);
             if (!self.completeAckTickets(ack)) {
                 // A malformed chain would strand at least one synchronous
                 // write forever. Fail every waiter instead of converting
                 // internal metadata corruption into a silent hang.
-                self.noteServerClose("ack_fail_all2", null);
+                self.noteServerClose("ack_fail_all2");
                 self.writer_failed.store(true, .release);
                 self.tickets.failAll();
                 self.complete_receipts_fail_all.store(true, .release);
@@ -3675,7 +3241,6 @@ pub const Connection = struct {
                         .release,
                     );
                 }
-                if (comptime test_observe) _ = wire_pump.diag_acks.applied_receipt.fetchAdd(1, .monotonic);
             }
         }
         // A successful WIRE release cannot unblock waitForStreamSpace:
@@ -4072,7 +3637,7 @@ pub const Connection = struct {
                 for (self.handlers.slice()) |*slot| {
                     if (slot.in_use) slot.setCause(.slow_consumer);
                 }
-                self.noteServerClose("write_byte_timeout", null);
+                self.noteServerClose("write_byte_timeout");
                 self.writer_failed.store(true, .release);
                 return;
             }
@@ -4353,13 +3918,11 @@ pub const Connection = struct {
     /// Queue the Session's intents, then emit what the scheduler holds. The
     /// actor turn's tail, under `session_mu`.
     fn materializeAndDrain(self: *Connection) !void {
-        diagActor(self, .lk_materialize);
         self.materializeIntents() catch {
             // Terminal enqueue failure sets writer_failed inside
             // materializeIntents. Ordinary PoolFull is per-stream.
             self.failClosedOnIntentError();
         };
-        diagActor(self, .lk_drain_emit);
         self.drainEmit() catch |err| {
             // A cancel is not a write failure: leave as `error.Canceled`.
             if (err == error.Canceled) return err;
@@ -4368,7 +3931,7 @@ pub const Connection = struct {
             // be retried and cannot be un-debited, so the connection's
             // window state no longer matches the peer's. The only
             // correct move left is to close.
-            self.noteServerClose("loop_drain_catch", err);
+            self.noteServerClose("loop_drain_catch");
             self.writer_failed.store(true, .release);
             self.handleWriterFailed();
         };
@@ -4383,7 +3946,7 @@ pub const Connection = struct {
         self.assertSessionHeld("sessionErrorExit");
         self.materializeIntents() catch self.failClosedOnIntentError();
         if (self.session.terminal != .goaway) return err;
-        self.noteServerClose(site, err);
+        self.noteServerClose(site);
     }
 
     /// Ingest one already-taken inbound chunk. Caller recycles the chunk.
@@ -4569,141 +4132,9 @@ pub const Connection = struct {
     fn parkDeadlineNs(self: *Connection) ?u64 {
         self.lockSessionUncancelable();
         defer self.unlockSession();
-        if (diag_park) self.traceParkSnapshot();
         return self.nextDeadlineNs();
     }
 
-    fn traceParkSnapshot(self: *Connection) void {
-        const acc: usize = 0;
-        const complete = false;
-        const pending = self.sched.pendingCount();
-        const ordinary = self.sched.ordinary_len;
-        const framed = self.sched.framed_len;
-        if (!complete and pending == 0 and ordinary == 0 and framed == 0) {
-            // dropResetPending / refuseResetStream hung here with nothing to
-            // print. Throttle empty parks so an infinite hang is still visible.
-            const now = nowNs(self.config.io);
-            if (now -% diag_last_empty_park_ns < 5 * std.time.ns_per_s) return;
-            diag_last_empty_park_ns = now;
-        }
-        var missing: u32 = 0;
-        var zero_win: u32 = 0;
-        var eligible: u32 = 0;
-        var tomb_noerr: u32 = 0;
-        var tomb_rst: u32 = 0;
-        var pend_slots: u32 = 0;
-        var rst0: u32 = 0;
-        var min_win: i32 = std.math.maxInt(i32);
-        var pending_bytes: usize = 0;
-        for (self.sched.pending_slots.slice()) |s| {
-            if (s.stream_id == 0) continue;
-            pending_bytes += s.len;
-            if (self.slotIndex(s.stream_id) != null) pend_slots += 1;
-            const sw = self.session.streamSendAvailable(s.stream_id);
-            if (self.session.streams.get(s.stream_id) == null) {
-                missing += 1;
-                if (self.session.tombstoneCode(s.stream_id)) |c| {
-                    if (c == .no_error) tomb_noerr += 1 else tomb_rst += 1;
-                    if (rst0 == 0 and c != .no_error) rst0 = @backingInt(c);
-                }
-            } else if (sw <= 0) {
-                zero_win += 1;
-            } else {
-                eligible += 1;
-            }
-            if (sw < min_win) min_win = sw;
-        }
-        const write_q = io_queue.chanLen(wire_pump.WireChunk, &self.write_ch);
-        const read_q = io_queue.chanLen(wire_pump.WireChunk, &self.read_ch);
-        const read_free_q = io_queue.chanLen(u32, &self.read_free_ch);
-        const write_free_q = self.write_pool.capacity - self.write_pool.rentedCount();
-        const tls_write_empty = if (self.tls_write_buf.len != 0) self.tls_write_ch.isEmpty() else true;
-        var receipts_ready: usize = 0;
-        while (receipts_ready < self.pending_complete_receipt_n) : (receipts_ready += 1) {
-            if (!self.tickets.isSignaled(self.pending_complete_receipts[receipts_ready].ticket_slot)) break;
-        }
-        diagRawPrint(
-            "STARH2_PARK acc={d} complete={} pending={d} bytes={d} ordinary={d} framed={d} live={d} refilled={} conn_win={d} eligible={d} missing={d} tomb_noerr={d} tomb_rst={d} pend_slots={d} rst0={d} intents={d} zero_win={d} min_swin={d} active={d} rst_h={d} rst_c={d} ctrl_fail={d} rst_after_fail={d}\n",
-            .{
-                acc,
-                complete,
-                pending,
-                pending_bytes,
-                ordinary,
-                framed,
-                self.live_handlers.load(.acquire),
-                self.sched_refilled.load(.acquire),
-                self.session.connectionSendAvailable(),
-                eligible,
-                missing,
-                tomb_noerr,
-                tomb_rst,
-                pend_slots,
-                rst0,
-                self.session.intentLen(),
-                zero_win,
-                min_win,
-                self.session.active_streams,
-                diag_rst_handler.load(.monotonic),
-                diag_rst_compress.load(.monotonic),
-                diag_ctrl_fail.load(.monotonic),
-                diag_reset_after_ctrl_fail.load(.monotonic),
-            },
-        );
-        diagRawPrint(
-            "STARH2_TLSQ conn={x} write_q={d} read_q={d} tls_write_empty={} read_free={d} write_free={d} inline={d} receipts={d} receipts_ready={d} bell={d} acks={d} live_h={d}\n",
-            .{
-                @intFromPtr(self) & 0xffff,
-                write_q,
-                read_q,
-                tls_write_empty,
-                read_free_q,
-                write_free_q,
-                self.inline_n,
-                self.pending_complete_receipt_n,
-                receipts_ready,
-                io_queue.chanLen(u8, &self.doorbell),
-                io_queue.chanLen(wire_pump.WriteCompletion, &self.write_ack_ch),
-                self.live_handlers.load(.acquire),
-            },
-        );
-        // t-1022: the scheduler-pause inputs. An eligible pending chunk that
-        // never emits while `pause` reads true names the TLS driver state
-        // that pinned it; none of the lines above carry these.
-        if (self.tls_driver) |p| {
-            diagRawPrint(
-                "STARH2_TLSP conn={x} pending_n={d} stash_full={} pending_read={} pending_cipher={} recv_armed={} send_armed={}\n",
-                .{
-                    @intFromPtr(self) & 0xffff,
-                    p.pending_n,
-                    p.stashFull(),
-                    p.pending_read != null,
-                    p.pending_cipher != null,
-                    p.recv_armed,
-                    p.send_armed,
-                },
-            );
-        }
-    }
-
-    /// Park in ONE `zio.select` until something the actor cares about
-    /// happens. Every branch holds persistent evidence (a buffered channel
-    /// item, a set Event), so there is no reset and no recheck list.
-    ///
-    /// Declaration order is the tie-break when several branches are ready:
-    /// reads first (matches the hot turn's take order), then acks and
-    /// completions, then the doorbell, then the control branches.
-    ///
-    /// The timer branch is `.none` when no deadline is armed, which
-    /// registers nothing, so an idle connection costs no periodic wakeup.
-    /// Test-gated branches point at never-fired dummies when inactive, so
-    /// the select keeps one comptime shape.
-    ///
-    /// Returns the chunk when the reads branch won; null on any other wake
-    /// (the loop top re-drains every source each turn).
-    ///
-    /// TLS loses `.reads` and `.acks`: inbound is a stash the actor ingest
-    /// consumes, and write acks apply locally in `Pump.post`.
     /// One TLS actor turn: CQ, outbound, inbound ingest. True means the
     /// connection should tear down (EOF, cipher failure, or empty sentinel).
     ///
@@ -4712,24 +4143,7 @@ pub const Connection = struct {
     /// turn still parks in `waitForActivity` which serves handler completions,
     /// deadlines, the doorbell and the slow-consumer kill — only `.io` waits
     /// for the send completion, never the socket.
-    /// Diagnosis (t-2655): count TLS turns in a row that return without
-    /// parking, and print the pump state once the run passes a threshold no
-    /// healthy connection reaches. Printed from the actor itself, because a
-    /// spinning actor starves every other task on its executor.
-    fn diagNoPark(self: *Connection, pump: *tls_edge.Pump, why: u8) void {
-        if (!diag_stuck) return;
-        self.diag_no_park_run += 1;
-        if (self.diag_no_park_run == 100_000 or self.diag_no_park_run == 10_000_000) {
-            diagRawPrint("NOPARK conn={x} run={d} why={d} pending_n={d} carried={} write_ch_empty={} send_armed={} recv_armed={} stash_full={} sched_pending={d}\n", .{
-                @intFromPtr(self) & 0xffff, self.diag_no_park_run, why,             pump.pending_n,   pump.carried != null,
-                pump.write_ch.isEmpty(),    pump.send_armed,       pump.recv_armed, pump.stashFull(), self.sched.pendingCount(),
-            });
-        }
-    }
-
     fn driveTlsTurn(self: *Connection) !bool {
-        diagActor(self, .tls_turn);
-        defer diagActor(self, .running);
         const pump = self.tls_driver.?;
 
         // Closing phase: a completion taken here can be the last send, which
@@ -4835,7 +4249,6 @@ pub const Connection = struct {
         // stashed cipher suffix (recv is unarmed until it is fed), or while
         // outbound is only stashed (carried / write_ch) and not yet encrypted.
         if (pump.conn.pendingInbound() or pump.pending_read != null or pump.pending_cipher != null) {
-            self.diagNoPark(pump, 1);
             return false;
         }
         // Stashed outbound is a reason to go round again only when the next
@@ -4849,10 +4262,8 @@ pub const Connection = struct {
         // stopped for good (t-2655: 10M turns with no park, pending_n=6,
         // carried set).
         if (pump.pending_n == 0 and (pump.carried != null or !pump.write_ch.isEmpty())) {
-            self.diagNoPark(pump, 2);
             return false;
         }
-        self.diag_no_park_run = 0;
         if (polled_progress and self.closing_deadline_ns != null) return false;
 
         const maybe_chunk = try self.waitForActivity();
@@ -4862,10 +4273,26 @@ pub const Connection = struct {
         return false;
     }
 
+    /// Park in ONE `zio.select` until something the actor cares about
+    /// happens. Every branch holds persistent evidence (a buffered channel
+    /// item, a set Event), so there is no reset and no recheck list.
+    ///
+    /// Declaration order is the tie-break when several branches are ready:
+    /// reads first (matches the hot turn's take order), then acks and
+    /// completions, then the doorbell, then the control branches.
+    ///
+    /// The timer branch is `.none` when no deadline is armed, which
+    /// registers nothing, so an idle connection costs no periodic wakeup.
+    /// Test-gated branches point at never-fired dummies when inactive, so
+    /// the select keeps one comptime shape.
+    ///
+    /// Returns the chunk when the reads branch won; null on any other wake
+    /// (the loop top re-drains every source each turn).
+    ///
+    /// TLS loses `.reads` and `.acks`: inbound is a stash the actor ingest
+    /// consumes, and write acks apply locally in `Pump.post`.
     fn waitForActivity(self: *Connection) !?wire_pump.WireChunk {
         const io = self.config.io;
-        self.actor_site.store(2, .release);
-        defer self.actor_site.store(1, .release);
         if (comptime test_observe) {
             if (test_hold_before_actor_wait.swap(false, .acq_rel)) {
                 test_actor_waiting.set();
@@ -4877,15 +4304,6 @@ pub const Connection = struct {
             if (deadline_ns <= now) return null;
             break :blk .{ .duration = .fromNanoseconds(deadline_ns - now) };
         } else .none;
-        // t-1002 gauge: this actor is about to park with a protocol deadline
-        // armed. The probe lines print the count, so a slow close correlates
-        // (or does not) with parked-on-deadline neighbours.
-        const probe_deadline_park = close_probe and timeout != .none;
-        if (probe_deadline_park) _ = close_probe_parked.fetchAdd(1, .acq_rel);
-        defer if (probe_deadline_park) {
-            _ = close_probe_parked.fetchSub(1, .acq_rel);
-        };
-        if (diag_stuck) _ = self.diag_actor_turns.fetchAdd(1, .monotonic);
         // The server's shutdown event stays set once fired. After this actor
         // has seen it (`going_away`), selecting on it again wins at once on
         // every turn, so the actor never parks and holds its executor for the
@@ -4920,8 +4338,6 @@ pub const Connection = struct {
             // only a timer or the doorbell can wake the actor.
             std.debug.assert(pump.recv_armed or pump.send_armed or pump.inbound_eof);
             self.assertNoLostWake("the TLS select");
-            diagActor(self, .select);
-            defer diagActor(self, .tls_turn);
             const winner = blk: {
                 if (comptime test_observe) _ = test_actors_in_select.fetchAdd(1, .acq_rel);
                 defer if (comptime test_observe) {
@@ -4958,11 +4374,7 @@ pub const Connection = struct {
                         // drained queue loud: without it, a genuine close
                         // would re-poll a permanently-ready arm in a silent
                         // hot spin.
-                        if (err == error.Closed and !pump.cq.isDrained()) {
-                            if (diag_park) diagRawPrint("spurious cq Closed ignored conn={x}\n", .{@intFromPtr(self) & 0xffff});
-                            return null;
-                        }
-                        if (diag_park) diagRawPrint("TLSERR cq_receive {s} conn={x}\n", .{ @errorName(err), @intFromPtr(self) & 0xffff });
+                        if (err == error.Closed and !pump.cq.isDrained()) return null;
                         pump.failDrain();
                         return .{ .bytes = &.{}, .len = 0 };
                     };
@@ -5129,7 +4541,6 @@ pub const Connection = struct {
         // endShield only drops shield_count. A cancel that arrived during
         // the shield is still pending; consume and return it.
         try zio.checkCancel();
-        if (close_probe) diagRawPrint("t1002 conn={x} shutdown_done parked={d}\n", .{ @intFromPtr(self), close_probe_parked.load(.acquire) });
     }
 
     fn runBody(self: *Connection) !void {
@@ -5138,9 +4549,7 @@ pub const Connection = struct {
         var actor_node: @TypeOf(actor_marker).Node = .unset;
         actor_marker.set(&actor_node, self);
         defer actor_marker.clear(&actor_node);
-        if (diag_task_handle_fn) |f| self.actor_task_h.store(f(), .release);
         if (comptime placement_check) self.actor_thread = std.Thread.getCurrentId();
-        probeNote(.actor_start);
 
         var read_handle: ?zio.JoinHandle(void) = null;
         var write_handle: ?zio.JoinHandle(void) = null;
@@ -5148,7 +4557,6 @@ pub const Connection = struct {
         var h2c_started = false;
 
         defer {
-            if (self.diag_registered) diagDeregister(self);
             if (h2c_started) self.read_pump.stop();
             if (self.config.mode == .tls) {
                 self.tls_write_ch.close(.graceful);
@@ -5198,9 +4606,6 @@ pub const Connection = struct {
                 .write_ch = &self.tls_write_ch,
                 .sock = tlsNetHandle(self.stream.socket.handle),
                 .recv_buf = self.tls_read_buf,
-                .site = &self.tls_pump_site,
-                .task_h = &self.tls_pump_task_h,
-                .task_handle_fn = diag_task_handle_fn,
                 .completions = &self.write_ack_ch,
                 .ack_apply = struct {
                     fn f(ctx: *anyopaque, ack: wire_pump.WriteCompletion) void {
@@ -5238,10 +4643,6 @@ pub const Connection = struct {
             self.sched.pause_ctx = self;
             // After `tls_driver` is set: `barrierRoom` reads the stash through it.
             self.ack_room_armed = true;
-            if (diag_park) {
-                self.diag_registered = true;
-                diagRegister(self);
-            }
         } else {
             self.read_pump = .{
                 .io = io,
@@ -5301,7 +4702,6 @@ pub const Connection = struct {
         }
         try self.runPendingInline();
 
-        if (close_probe) diagRawPrint("t1002 conn={x} sess={x} start peer={d} parked={d}\n", .{ @intFromPtr(self), @intFromPtr(&self.session), closeProbePeerPort(self.stream.socket.handle), close_probe_parked.load(.acquire) });
         if (self.config.mode == .h2c) {
             self.preface_deadline = std.Io.Timestamp.fromNanoseconds(
                 @as(i96, nowNs(io) +% self.config.limits.preface_timeout_ns),
@@ -5317,7 +4717,6 @@ pub const Connection = struct {
         // hold they already have; they must not drop and reacquire.
         var leaving = false;
         while (true) {
-            probeNote(.actor_turn);
             if (comptime test_observe) self.releases_at_turn_top = self.releases_started.load(.seq_cst);
             _ = self.sched_refilled.swap(false, .acq_rel);
             self.drainWriteAcks();
@@ -5326,15 +4725,11 @@ pub const Connection = struct {
             _ = self.drainCompletions();
             try self.drainPendingCompleteReceipts(false);
             if (self.writer_failed.load(.acquire)) self.closeWriterQueues();
-            diagActor(self, .inline_handlers);
             if (!leaving and !self.writer_failed.load(.acquire)) try self.runPendingInline();
 
             {
-                diagActor(self, .loop_lock);
                 self.lockSessionUncancelable();
-                diagActor(self, .lk_checks);
                 defer self.unlockSession();
-                defer diagActor(self, .running);
                 if (self.writer_failed.load(.acquire)) self.handleWriterFailed();
                 // `.transport` is the writer-failed terminal: nothing to deliver.
                 if (leaving or self.session.terminal == .transport) {
@@ -5399,7 +4794,6 @@ pub const Connection = struct {
                 // read BEFORE the handler count was known to be zero.
                 // The assert travels with the checks: move them back out of the
                 // lock and this fires, instead of the race returning silently.
-                diagActor(self, .lk_tail);
                 self.assertSessionHeld("graceful finish check");
                 if (self.closing_deadline_ns == null) {
                     if (self.session.terminal == .goaway) {
@@ -5464,7 +4858,7 @@ pub const Connection = struct {
                 // A failed read fails the connection; the peer's EOF is an
                 // event (`onPeerEof`), in the closing phase or before it.
                 if (self.read_pump.read_failed.load(.acquire)) {
-                    self.noteServerClose("read_failed", null);
+                    self.noteServerClose("read_failed");
                     self.writer_failed.store(true, .release);
                     self.beginLeave(&leaving);
                 } else {
@@ -5515,7 +4909,7 @@ pub const Connection = struct {
             if (inbound_eof) {
                 inbound_eof = false;
                 if (self.read_pump.read_failed.load(.acquire)) {
-                    self.noteServerClose("read_failed", null);
+                    self.noteServerClose("read_failed");
                     self.writer_failed.store(true, .release);
                 } else {
                     try self.onPeerEof();
@@ -5548,22 +4942,11 @@ pub const Connection = struct {
         }
         zio.beginShield();
         defer zio.endShield();
-        if (close_reason and self.config.mode == .h2c) {
-            diagRawPrint("ACK_LEDGER conn={x} high_water={d} capacity={d} owed={d}\n", .{ @intFromPtr(self) & 0xffffff, self.acks.high_water.load(.acquire), self.write_ack_buf.len, self.acks.owed.load(.acquire) });
-        }
-        if (close_reason) {
-            // One line per connection, even when nothing was refused: a run
-            // whose budget never filled proves nothing about the budget, so
-            // the high-water (largest bytes held at once) is printed beside
-            // the limit, with how many writes parked and how many were refused.
-            diagRawPrint("STREAM_BUDGET conn={x} mode={s} stream_budget_refusals={d} lim={d} high_water={d} budget_parks={d} server_ended={}\n", .{ @intFromPtr(self) & 0xffffff, @tagName(self.config.mode), self.stream_budget_refusals, self.config.limits.outbound_bytes_per_connection, self.outbound_high_water.load(.acquire), self.budget_parks.load(.acquire), if (self.end_reason.get()) |r| !r.byPeer() else false });
-        }
         // The one count of this connection's end (`CloseReason`).
         if (self.config.accounting) |a| {
             const reason = self.end_reason.get() orelse if (self.serverShuttingDown()) CloseReason.h2_shutdown else CloseReason.h2_unrecorded;
             a.countClose(reason);
         }
-        if (close_probe) diagRawPrint("t1002 conn={x} loop_exit terminal={s} sched_pending={d} parked={d}\n", .{ @intFromPtr(self), @tagName(self.session.terminal), self.sched.pendingCount(), close_probe_parked.load(.acquire) });
         self.finishTerminalInline(self.teardown_inline_n);
         self.teardown_inline_n = 0;
         self.noteShutdownCancel();
@@ -6118,7 +5501,7 @@ pub const Connection = struct {
         if (self.session.terminal == .none) {
             // Recorded before `peerClosed`, whose GOAWAY(NO_ERROR) is only
             // the server's answer to the peer's end.
-            if (!closeMutant(.peer_closed_as_goaway)) self.noteClose(.h2_peer_closed, "peer_eof", "-", "-");
+            if (!closeMutant(.peer_closed_as_goaway)) self.noteClose(.h2_peer_closed);
             self.session.peerClosed() catch |err| try self.sessionErrorExit(err, "peer_eof_error");
         }
         self.materializeIntents() catch self.failClosedOnIntentError();
@@ -6370,18 +5753,10 @@ pub const Connection = struct {
             std.debug.assert(shutdown_sweep.get() != null);
         }
 
-        if (close_probe) {
-            // A diag gauge, never a decision. Nonzero here means the socket
-            // shutdown below clips frames the Session already emitted (the
-            // GOAWAY race). Unit: queued WireChunk descriptors, not wire bytes.
-            const queued = io_queue.chanLen(wire_pump.WireChunk, &self.write_ch);
-            diagRawPrint("t1002 conn={x} shutdownHandlers_enter unflushed_chunks={d} parked={d}\n", .{ @intFromPtr(self), queued, close_probe_parked.load(.acquire) });
-        }
         // On a `runBody` error, its defer has already closed the socket before
         // `run` reaches here. A shutdown then targets a closed fd number that
         // an accept may already have handed to another connection.
         if (!self.socket_closed.load(.acquire)) self.stream.shutdown(self.config.io, .both) catch {};
-        if (diag_park) diagRawPrint("WFSET shutdown_handlers conn={x}\n", .{@intFromPtr(self) & 0xffff});
         self.writer_failed.store(true, .release);
         std.debug.assert(self.writer_failed.load(.acquire));
         self.closeWriterQueues();
@@ -6456,7 +5831,7 @@ pub const Connection = struct {
         if (!self.going_away) {
             const sf = self.config.shutdown_flag orelse return false;
             if (!sf.load(.acquire)) return false;
-            self.noteClose(.h2_shutdown, "server_shutdown", "-", "-");
+            self.noteClose(.h2_shutdown);
             try self.beginGraceful();
             return false;
         }
@@ -6544,7 +5919,7 @@ pub const Connection = struct {
             return;
         }
         if (now < self.idleCloseAt(self.idle_since_ns.?)) return;
-        self.noteServerClose("connection_idle", null);
+        self.noteServerClose("connection_idle");
         try self.beginGraceful();
     }
 
@@ -6859,7 +6234,6 @@ pub const Connection = struct {
         const cap = self.config.limits.outbound_bytes_per_stream;
         if (self.sched.pendingCount() >= self.config.limits.max_streams_per_connection) {
             if (!self.sched.contains(stream_id)) {
-                if (diag_park) diagRawPrint("WFAIL pendcap sid={d} sched_pending={d}\n", .{ stream_id, self.sched.pendingCount() });
                 return error.OutOfMemory;
             }
         }
@@ -6871,12 +6245,11 @@ pub const Connection = struct {
             const take = @min(bytes.len - off, room);
             try self.reserveBudget(hctx, stream_id, take);
             self.sched.enqueueDataBytes(stream_id, bytes[off..][0..take], false, 0, 0) catch |err| {
-                if (diag_park) diagRawPrint("WFAIL slab sid={d} sched_pending={d}\n", .{ stream_id, self.sched.pendingCount() });
                 self.applyOutboundRelease(take, .pending);
                 // The server's slab pool is empty. Like the server byte cap,
                 // that is shed load: no release on this connection brings a
                 // slab back, so the write is refused and not parked.
-                if (err == error.SlabsExhausted) self.noteHardRefusal(&outbound_memory.slab_pool_refusals);
+                if (err == error.SlabsExhausted) _ = outbound_memory.slab_pool_refusals.fetchAdd(1, .monotonic);
                 return error.OutOfMemory;
             };
             off += take;
@@ -6891,13 +6264,6 @@ pub const Connection = struct {
             };
             self.sched_refilled.store(true, .release);
         }
-    }
-
-    /// A write the server refused for lack of SERVER-wide memory (its byte
-    /// cap or its slab pool). Under `session_mu`.
-    fn noteHardRefusal(self: *Connection, counter: *std.atomic.Value(u64)) void {
-        self.stream_budget_refusals +|= 1;
-        _ = counter.fetchAdd(1, .monotonic);
     }
 
     /// Reserve `need` budget bytes for a handler's write, as pending. Returns
@@ -6920,7 +6286,7 @@ pub const Connection = struct {
                 return;
             }
             if (hctx.inline_shed) {
-                self.noteHardRefusal(&outbound_memory.server_cap_refusals);
+                _ = outbound_memory.server_cap_refusals.fetchAdd(1, .monotonic);
                 return error.OutOfMemory;
             }
             // The gate reserved a whole stream's cap and a complete handler
@@ -6931,7 +6297,7 @@ pub const Connection = struct {
             switch (self.tryReserveOutboundBytes(need, .pending)) {
                 .ok => return,
                 .server_full => {
-                    self.noteHardRefusal(&outbound_memory.server_cap_refusals);
+                    _ = outbound_memory.server_cap_refusals.fetchAdd(1, .monotonic);
                     return error.OutOfMemory;
                 },
                 .connection_full => {},
@@ -6977,7 +6343,7 @@ pub const Connection = struct {
             switch (state) {
                 .granted => return self.acceptGrant(terminal, need),
                 .refused => {
-                    self.noteHardRefusal(&outbound_memory.server_cap_refusals);
+                    _ = outbound_memory.server_cap_refusals.fetchAdd(1, .monotonic);
                     return error.OutOfMemory;
                 },
                 .queued => {},
@@ -7177,11 +6543,6 @@ pub const Connection = struct {
             self.sched.pause_control = h2cPause;
             self.sched.pause_ctx = self;
         }
-        if (diag_park) {
-            const now = nowNs(self.config.io);
-            if (diag_last_drain_ns != 0) diag_prev_drain_gap_ns = now -% diag_last_drain_ns;
-            diag_last_drain_ns = now;
-        }
         const SinkCtx = struct {
             c: *Connection,
             emit: emit_batch.EmitBatch,
@@ -7368,14 +6729,14 @@ pub const Connection = struct {
             // Frames the batch took before the failure never reached a chunk.
             self.applyOutboundRelease(sink_ctx.emit.payload_credit, .pending);
             sink_ctx.emit.payload_credit = 0;
-            self.noteServerClose("data_sink_catch", err);
+            self.noteServerClose("data_sink_catch");
             self.writer_failed.store(true, .release);
             self.handleWriterFailed();
             return err;
         };
         if (!sink_ctx.emit.empty()) self.assertTailRoom("drain batch");
         sink_ctx.flushBatch() catch |err| {
-            self.noteServerClose("data_sink_catch2", err);
+            self.noteServerClose("data_sink_catch2");
             self.writer_failed.store(true, .release);
             self.handleWriterFailed();
             return err;
@@ -7599,7 +6960,7 @@ pub const Connection = struct {
             // Frames the batch took before the failure never reached a chunk.
             self.applyOutboundRelease(sink_ctx.emit.payload_credit, .pending);
             sink_ctx.emit.payload_credit = 0;
-            self.noteServerClose("emit_fail1", err);
+            self.noteServerClose("emit_fail1");
             self.writer_failed.store(true, .release);
             self.handleWriterFailed();
             return err;
@@ -7610,7 +6971,7 @@ pub const Connection = struct {
                     self.tickets.linkCompletion(sink_ctx.emit.last_ticket_slot, sink_ctx.receipt_slot) catch {
                         self.applyOutboundRelease(sink_ctx.emit.payload_credit, .pending);
                         sink_ctx.emit.payload_credit = 0;
-                        self.noteServerClose("emit_fail2", null);
+                        self.noteServerClose("emit_fail2");
                         self.writer_failed.store(true, .release);
                         self.handleWriterFailed();
                         return error.WriteFailed;
@@ -7619,7 +6980,7 @@ pub const Connection = struct {
                 sink_ctx.emit.noteTicket(sink_ctx.receipt_ticket, sink_ctx.receipt_slot);
                 self.assertTailRoom("receipt batch");
                 sink_ctx.flushBatch(true) catch |err| {
-                    self.noteServerClose("emit_fail3", err);
+                    self.noteServerClose("emit_fail3");
                     self.writer_failed.store(true, .release);
                     self.handleWriterFailed();
                     return err;
@@ -7628,7 +6989,7 @@ pub const Connection = struct {
             } else if (sink_ctx.queued_any) {
                 self.assertTailRoom("bare receipt");
                 self.sendFlushTicket(sink_ctx.receipt_ticket, sink_ctx.receipt_slot, true) catch |err| {
-                    self.noteServerClose("emit_fail4", err);
+                    self.noteServerClose("emit_fail4");
                     self.writer_failed.store(true, .release);
                     self.handleWriterFailed();
                     return err;
@@ -7639,7 +7000,7 @@ pub const Connection = struct {
         } else {
             if (!sink_ctx.emit.empty()) self.assertTailRoom("receipt drain batch");
             sink_ctx.flushBatch(false) catch |err| {
-                self.noteServerClose("emit_fail5", err);
+                self.noteServerClose("emit_fail5");
                 self.writer_failed.store(true, .release);
                 self.handleWriterFailed();
                 return err;
@@ -7680,7 +7041,6 @@ pub const Connection = struct {
         for (rest) |*it| {
             switch (it.*) {
                 .stream_reset => |r| {
-                    if (diag_park) _ = diag_reset_after_ctrl_fail.fetchAdd(1, .monotonic);
                     self.applyStreamResetIntent(r);
                 },
                 .outbound_frame => |f| {
@@ -7805,7 +7165,6 @@ pub const Connection = struct {
                     queued catch |err| switch (err) {
                         error.PoolFull, error.QueueFull => {
                             // Payload already freed by enqueueControl.
-                            if (diag_park) _ = diag_ctrl_fail.fetchAdd(1, .monotonic);
                             if (comptime test_observe) {
                                 if (class != .terminal) {
                                     if (err == error.PoolFull) _ = test_ctrl_ordinary_pool_full.fetchAdd(1, .monotonic) else _ = test_ctrl_ordinary_queue_full.fetchAdd(1, .monotonic);
@@ -7818,7 +7177,7 @@ pub const Connection = struct {
                                 self.finishIntentsAfterEnqueueFail(self.intent_batch[consumed..n]);
                                 consumed = n;
                                 if (comptime test_observe) _ = test_ctrl_terminal_full.fetchAdd(1, .monotonic);
-                                self.noteServerClose("ctrl_terminal_full", err);
+                                self.noteServerClose("ctrl_terminal_full");
                                 self.writer_failed.store(true, .release);
                                 return error.OutOfMemory;
                             }
@@ -7872,10 +7231,7 @@ pub const Connection = struct {
                 .early_reject => {},
                 .stream_reset => |r| self.applyStreamResetIntent(r),
                 .connection_error => |ce| {
-                    var code_buf: [12]u8 = undefined;
-                    const goaway = if (close_reason) std.fmt.bufPrint(&code_buf, "{d}", .{@backingInt(ce.code)}) catch "?" else "-";
-                    self.noteClose(closeReasonOfGoaway(ce.code), "session_goaway", "-", goaway);
-                    if (close_probe) diagRawPrint("t1002 conn={x} intent_connection_error parked={d}\n", .{ @intFromPtr(self), close_probe_parked.load(.acquire) });
+                    self.noteClose(closeReasonOfGoaway(ce.code));
                     for (self.handlers.slice()) |*slot| {
                         if (!slot.in_use) continue;
                         slot.setCause(.connection_closed);
@@ -8010,13 +7366,6 @@ pub const Connection = struct {
             // writes after the lock drops.
             pump.push(chunk) catch {
                 _ = tls_edge.tls_write_overflow.fetchAdd(1, .monotonic);
-                // t-1022 probe: the fail-close moment, with the backlog this
-                // drain turn is trying to move and the gap that built it.
-                if (diag_park) {
-                    var backlog: usize = 0;
-                    for (self.sched.pending_slots.slice()) |s| backlog += s.len;
-                    diagRawPrint("OVERFLOW backlog_bytes={d} sched_pending={d} prev_drain_gap_us={d} chunk_len={d}\n", .{ backlog, self.sched.pendingCount(), diag_prev_drain_gap_ns / 1000, chunk.len });
-                }
                 return error.WriteFailed;
             };
             // The actor is the writer here and does not select on the stash. A
@@ -8042,7 +7391,7 @@ pub const Connection = struct {
         // connection fails closed instead.
         if (self.ack_room_armed and self.acks.owed.load(.acquire) + wire_pump.terminal_posts > self.write_ack_buf.len) {
             if (comptime test_observe) _ = test_ack_bound_refusals.fetchAdd(1, .monotonic);
-            self.noteServerClose("ack_bound", null);
+            self.noteServerClose("ack_bound");
             self.writer_failed.store(true, .release);
             return error.WriteFailed;
         }
@@ -8068,7 +7417,7 @@ pub const Connection = struct {
         if (std.debug.runtime_safety and !self.writeGoingAway() and !((comptime test_observe) and test_allow_full_queue_push.load(.acquire))) {
             std.debug.panic("h2c write queue is full at a push: a pause hook or the barrier gate let it through", .{});
         }
-        self.noteServerClose("queue_full", null);
+        self.noteServerClose("queue_full");
         self.writer_failed.store(true, .release);
         return error.WriteFailed;
     }
@@ -8833,15 +8182,10 @@ pub const Connection = struct {
         // zio's `registerTask` yields this actor while it holds `session_mu`:
         // a short convoy behind the new handlers, not a deadlock, because the
         // yield reschedules the actor and a handler blocked on the mutex parks.
-        _ = diag_task_spawn_attempts.fetchAdd(1, .monotonic);
-        const where_before = self.diag_actor_where.load(.monotonic);
-        diagActor(self, .lk_spawn);
         const handle = if ((comptime test_observe) and test_force_spawn_fail)
             error.OutOfMemory
         else
-            zio.spawnInto(probeHandlerPlacement(), runHandlerJob, .{link});
-        diagActor(self, @fromBackingInt(@intCast(where_before)));
-        if (handle) |_| _ = diag_task_spawned.fetchAdd(1, .monotonic) else |_| {}
+            zio.spawnInto(connPlacement(), runHandlerJob, .{link});
         const h = handle catch {
             // Admission already incremented live_handlers and claimed a slot.
             // Refuse rather than run on the actor: a blocking task handler
@@ -8907,7 +8251,6 @@ pub const Connection = struct {
 
     fn runHandlerJob(link: *StreamLink) void {
         notePlacement(link.core.actor_thread);
-        probeNote(.handler_start);
         var marker: @TypeOf(handler_job_marker).Node = .unset;
         if (comptime test_observe) handler_job_marker.set(&marker, {});
         defer if (comptime test_observe) handler_job_marker.clear(&marker);
@@ -8960,7 +8303,6 @@ pub const Connection = struct {
                         defer link.exit();
                         self.withSession(struct {
                             fn go(c: *Connection, at: DelayedReset) void {
-                                if (diag_park) _ = diag_rst_handler.fetchAdd(1, .monotonic);
                                 // A concurrently terminal stream needs no second reset.
                                 if (!at.stillOwed()) return;
                                 c.session.applyCommand(.{ .reset_stream = .{ .stream_id = at.stream_id, .code = .internal_error } }) catch {};
@@ -9219,7 +8561,7 @@ pub const Connection = struct {
                     // intents. Emitting it without a receipt would skip the
                     // lifecycle boundary, so fail this connection closed.
                     reservation_failed = true;
-                    self.noteServerClose("inline_fail", null);
+                    self.noteServerClose("inline_fail");
                     self.writer_failed.store(true, .release);
                     self.handleWriterFailed();
                 }
@@ -9312,13 +8654,7 @@ pub const Connection = struct {
     /// the mutex directly: `./zb build session-mu-gate` fails the build.
     fn lockSessionUncancelable(self: *Connection) void {
         assertNotInShutdownSweep();
-        if (diag_park) {
-            self.actor_site.store(3, .release);
-            self.session_mu.lockUncancelable();
-            self.actor_site.store(1, .release);
-        } else {
-            self.session_mu.lockUncancelable();
-        }
+        self.session_mu.lockUncancelable();
         self.session_held = true;
     }
 
@@ -9697,7 +9033,6 @@ pub const Connection = struct {
             dropEncoder(hctx);
             self.withSession(struct {
                 fn go(c: *Connection, at: DelayedReset) void {
-                    if (diag_park) _ = diag_rst_compress.fetchAdd(1, .monotonic);
                     if (!at.stillOwed()) return;
                     c.session.applyCommand(.{ .reset_stream = .{ .stream_id = at.stream_id, .code = .internal_error } }) catch {};
                     c.processIntents() catch c.failClosedOnIntentError();
@@ -9930,8 +9265,6 @@ pub const Connection = struct {
         if (hctx.terminal.getCause()) |c| return response.causeToError(c);
         if (hctx.terminal.cancel_flag.load(.acquire)) return error.Canceled;
         const prep = self.prepareCompression(hctx, status, headers, null, sse);
-        diagWait(hctx, .start_reserve_ticket);
-        defer diagWait(hctx, .running);
         const ticket_pair = self.reserveTicket() catch |err| {
             dropEncoder(hctx);
             return err;
@@ -9940,9 +9273,7 @@ pub const Connection = struct {
         const slot_i = ticket_pair[1];
         {
             errdefer self.tickets.releaseReserved(slot_i);
-            diagWait(hctx, .start_lock);
             try self.lockSession();
-            diagWait(hctx, .running);
             defer self.unlockSession();
             try self.refuseIfStreamDead(stream_id, hctx.terminal);
             var hlist: std.ArrayList(hpack.HeaderField) = .empty;
@@ -9980,7 +9311,6 @@ pub const Connection = struct {
             // The actor is woken by the release of `session_mu` at the end of
             // this block (`unlockSession`).
         }
-        diagWait(hctx, .start_wait_ticket);
         try self.waitTicket(stream_id, slot_i, hctx.terminal);
     }
 
@@ -10045,8 +9375,6 @@ pub const Connection = struct {
             if (hctx.terminal.cancel_flag.load(.acquire)) return error.Canceled;
             if (self.writer_failed.load(.acquire)) return error.WriteFailed;
             if (nowNs(io) >= deadline_ns) return;
-            diagWait(hctx, .deadline_wait);
-            defer diagWait(hctx, .running);
             const winner = zio.select(.{
                 .ev = event,
                 .dead = &self.dead,
@@ -10122,9 +9450,7 @@ pub const Connection = struct {
         const need_ticket = end;
         var ticket: u64 = 0;
         var slot_i: u32 = 0;
-        defer diagWait(hctx, .running);
         if (need_ticket) {
-            diagWait(hctx, .write_reserve_ticket);
             const ticket_pair = self.reserveTicket() catch |err| return err;
             ticket = ticket_pair[0];
             slot_i = ticket_pair[1];
@@ -10156,9 +9482,7 @@ pub const Connection = struct {
         }
         {
             errdefer if (need_ticket) self.tickets.releaseReserved(slot_i);
-            diagWait(hctx, .write_lock);
             try self.lockSession();
-            diagWait(hctx, .write_space_or_enqueue);
             if (traced) t_acquired = nowNs(self.config.io);
             defer self.unlockSession();
             try self.refuseIfStreamDead(stream_id, hctx.terminal);
@@ -10205,7 +9529,6 @@ pub const Connection = struct {
         }
         if (traced) t_unlocked = nowNs(self.config.io);
         if (need_ticket) {
-            diagWait(hctx, .write_wait_ticket);
             try self.waitTicket(stream_id, slot_i, hctx.terminal);
         }
         if (traced) {
@@ -10447,7 +9770,7 @@ pub const BenchHop = struct {
                 .complete_batch_receipt = chunk.complete_batch_receipt,
             };
             if (!self.conn.completeAckTickets(ack)) {
-                self.conn.noteServerClose("local_writes_fail", null);
+                self.conn.noteServerClose("local_writes_fail");
                 self.conn.writer_failed.store(true, .release);
                 self.conn.tickets.failAll();
                 self.conn.complete_receipts_fail_all.store(true, .release);

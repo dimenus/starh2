@@ -1905,10 +1905,6 @@ fn runTail(rt: *zio.Runtime, gpa: std.mem.Allocator, t: Transport, shape: TailSh
     defer run.stop();
     const expiries_before = conn_mod.response_wire_expiries.load(.acquire);
 
-    // Each close prints its site (`write_byte_timeout`, `connection_idle`):
-    // which rule ended the connection.
-    conn_mod.close_reason = true;
-    defer conn_mod.close_reason = false;
     var r: TailResult = .{};
     const th = try std.Thread.spawn(.{}, tailClient, .{ gpa, t, path, shape, reader, &r });
     var joined = false;

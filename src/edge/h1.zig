@@ -452,7 +452,6 @@ pub const H1Tls = struct {
     /// says the pump has not yet finished the previous write.
     write_pool: slab_pool.SlabPool = undefined,
     out: []u8 = &.{},
-    site: std.atomic.Value(u8) = .init(0),
     live_handlers: std.atomic.Value(usize) = .init(0),
     /// Pump failures on this connection (shutdown completions the pump
     /// posted, `h1AckSink`). After the first the connection submits nothing
@@ -485,7 +484,6 @@ pub const H1Tls = struct {
             .write_ch = &self.write_ch,
             .sock = sock,
             .recv_buf = self.recv_buf,
-            .site = &self.site,
             .completions = &self.acks,
             .ack_apply = if (comptime mutant_no_ack_sink) null else h1AckSink,
             .ack_ctx = self,

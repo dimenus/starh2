@@ -41,11 +41,10 @@ const zio = @import("zio");
 const limits_mod = @import("../core/wire_const.zig");
 const io_queue = @import("io_queue.zig");
 const wire_pump = @import("wire_pump.zig");
-const wire_ring = @import("wire_ring.zig");
 
 /// Same gate as `connection.test_observe`: Debug (the suite) and
 /// `-Dobserve=true` ReleaseFast. Plain ReleaseFast compiles the increments
-/// and the `STARH2_PUMPTRACE` print path out.
+/// and the `pump_trace` fields of `/trace` out.
 pub const observe = @import("build_options").observe;
 
 /// Quiet-turn counters for TlsPump. Process-global like `test_observed_*`
@@ -160,24 +159,6 @@ pub fn writeFailJson(w: *std.Io.Writer) !void {
             tls_stage_failed.load(.acquire),
         },
     );
-}
-
-/// Bench `--diag`: print one line when the pump parks. Off unless the
-/// benchmark server sets it. Independent of `observe` so a ReleaseFast
-/// capture binary can dump queue occupancy without `-Dobserve=true`.
-pub var diag_wait: bool = false;
-var diag_last_wait_ns: u64 = 0;
-
-/// Same raw timestamped fd-2 write as `connection.diagRawPrint`; kept local
-/// because tls.zig does not import connection.zig. File order is time order
-/// only for lines written this way.
-fn rawPrint(comptime fmt: []const u8, args: anytype) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    const ms: u64 = @as(u64, @intCast(ts.sec)) *% 1000 +% @as(u64, @intCast(ts.nsec)) / 1_000_000;
-    var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "[{d}] " ++ fmt, .{ms % 1_000_000} ++ args) catch return;
-    _ = std.c.write(2, line.ptr, line.len);
 }
 
 pub const alpn_h2 = "h2";
@@ -524,25 +505,6 @@ pub const Conn = struct {
     /// The peer sent close_notify.
     peer_closed: bool = false,
     state: enum { empty, tcp, accepting, open } = .empty,
-    /// `-Dwire-ring=true` only: the last frames each side sent, printed when
-    /// the peer drops the connection. HTTP/2 connections only.
-    ring: if (wire_ring.enabled) wire_ring.Ring else void = if (wire_ring.enabled) .{} else {},
-
-    fn ringOn(self: *Conn) bool {
-        if (comptime !wire_ring.enabled) return false;
-        if (!isHttp2Alpn(self.selectedAlpn())) return false;
-        if (self.ring.t0_ns == 0) self.ring.start();
-        return true;
-    }
-
-    /// The peer ended the stream first: print the ring (see wire_ring.zig).
-    fn ringPeerClosed(self: *Conn, ev: ?wire_ring.Event, reason: []const u8) void {
-        if (comptime !wire_ring.enabled) return;
-        if (!self.ringOn()) return;
-        if (ev) |e| self.ring.event(e);
-        self.ring.peerClosed(@intFromPtr(self), reason);
-    }
-
     pub fn initTcp(self: *Conn, stream: std.Io.net.Stream) void {
         self.* = .{};
         self.tcp_stream = stream;
@@ -818,14 +780,7 @@ pub const Conn = struct {
         while (!self.peer_closed) {
             const rec_len = completeRecordLen(self.in_buf[self.in_head..self.in_fill]) orelse break;
             if (out.len - n < rec_len - 5) break;
-            const res = self.cipher.decrypt(self.in_buf[self.in_head..][0..rec_len], out[n..]) catch |err| {
-                self.ringPeerClosed(.decrypt_error, @errorName(err));
-                return err;
-            };
-            if (wire_ring.enabled and self.ringOn()) {
-                self.ring.inbound(res.cleartext);
-                if (res.closed) self.ring.event(.close_notify_in);
-            }
+            const res = try self.cipher.decrypt(self.in_buf[self.in_head..][0..rec_len], out[n..]);
             std.debug.assert(res.ciphertext_pos == rec_len);
             std.debug.assert(res.cleartext.ptr == out[n..].ptr);
             std.debug.assert(self.cipher.inner.cleartext_buf.len == 0);
@@ -912,14 +867,6 @@ pub const Pump = struct {
     /// chunk pool). `pending_cipher` aliases its tail while a suffix is
     /// still unconsumed, and the recv op is only re-armed once it is free.
     recv_buf: []u8,
-    /// Diag: where this pump currently is. 0=not started, 1=running,
-    /// 2=select wait, 3=writeChunks, 4=cipher ingest, 5=exited. The actor's
-    /// park snapshot prints it, so a wedge names the pump's blocking site
-    /// without a coroutine stack.
-    site: *std.atomic.Value(u8),
-    /// Diag: this pump's opaque zio task handle, published at run() start.
-    task_h: ?*std.atomic.Value(usize) = null,
-    task_handle_fn: ?*const fn () usize = null,
     /// A zio channel: unused for TLS acks after M3 (acks apply locally).
     /// Kept so `failDrain` can still drain a closed overflow channel.
     completions: *zio.Channel(wire_pump.WriteCompletion),
@@ -1034,7 +981,7 @@ pub const Pump = struct {
 
     fn post(self: *Pump, c: wire_pump.WriteCompletion) void {
         if (c.shutdown) self.stopped.store(true, .monotonic);
-        _ = wire_pump.diag_acks.posted_release.fetchAdd(c.outbound_release, .monotonic);
+        _ = wire_pump.release_ledger.posted.fetchAdd(c.outbound_release, .monotonic);
         if (self.ack_apply) |f| {
             f(self.ack_ctx, c);
             return;
@@ -1061,14 +1008,6 @@ pub const Pump = struct {
         const has_ticket = chunk.ticket_count != 0 or chunk.ticket != 0;
         const has_acct = chunk.outbound_release != 0 or chunk.control_entries != 0;
         if (has_ticket or has_acct or fail_all) {
-            if (comptime observe) {
-                if (chunk.ticket != 0) {
-                    _ = wire_pump.diag_acks.posted_ticket.fetchAdd(1, .monotonic);
-                    if (chunk.complete_batch_receipt) {
-                        _ = wire_pump.diag_acks.posted_receipt.fetchAdd(1, .monotonic);
-                    }
-                }
-            }
             var written_ns: u64 = 0;
             if (ok and chunk.ticket != 0) {
                 written_ns = nowNs(self.io);
@@ -1142,7 +1081,6 @@ pub const Pump = struct {
             zio.ev.WriteBuf.fromSlice(self.send_buf[self.send_head..self.send_fill], &self.send_iov),
             .{},
         );
-        @import("connection.zig").probeNote(.tls_send_submit);
         self.submitOp(&self.send_op.c) catch return false;
         pump_trace.bump(&pump_trace.send_arms);
         self.send_armed = true;
@@ -1158,7 +1096,6 @@ pub const Pump = struct {
             // Only shutdownCq cancels the op; teardown owns the exit.
             error.Canceled => return .exit,
             else => {
-                if (diag_wait) rawPrint("TLSERR send_complete {s}\n", .{@errorName(err)});
                 _ = tls_stage_failed.fetchAdd(1, .monotonic);
                 self.failDrain();
                 self.post(.{ .fail_all = true, .shutdown = true });
@@ -1192,7 +1129,6 @@ pub const Pump = struct {
         while (consumed.* < bytes.len) {
             spins += 1;
             if (spins > MaxHandshakeIterations) {
-                if (diag_wait) rawPrint("TLSERR feedcipher_spins\n", .{});
                 self.failDrain();
                 self.post(.{ .shutdown = true });
                 return .eof;
@@ -1205,7 +1141,6 @@ pub const Pump = struct {
             // `in_buf` is full. It holds one maximum record, so a full buffer
             // without a complete record is a record longer than TLS allows.
             if (!self.conn.pendingInbound()) {
-                if (diag_wait) rawPrint("TLSERR oversized_record\n", .{});
                 self.failDrain();
                 self.post(.{ .shutdown = true });
                 return .eof;
@@ -1305,10 +1240,9 @@ pub const Pump = struct {
     /// second call stages nothing. False when the CQ is closed (teardown).
     pub fn stageCloseNotify(self: *Pump) bool {
         std.debug.assert(self.writesDrained());
-        const record = self.conn.cipher.close(self.send_buf[self.send_fill..]) catch |err| {
+        const record = self.conn.cipher.close(self.send_buf[self.send_fill..]) catch {
             // The buffer is empty here and holds many records, so this is a
             // cipher that already failed: nothing to send.
-            if (diag_wait) rawPrint("TLSERR close_notify {s}\n", .{@errorName(err)});
             return true;
         };
         self.send_fill += record.len;
@@ -1330,7 +1264,6 @@ pub const Pump = struct {
             spins += 1;
             if (spins > MaxHandshakeIterations) {
                 _ = tls_stage_failed.fetchAdd(1, .monotonic);
-                if (diag_wait) rawPrint("TLSERR encrypt_spins\n", .{});
                 self.failDrain();
                 self.post(.{ .shutdown = true });
                 return .exit;
@@ -1347,15 +1280,13 @@ pub const Pump = struct {
                 if (!self.armSend()) return .exit;
                 return .full;
             }
-            const res = self.conn.cipher.encrypt(chunk, self.send_buf[self.send_fill..]) catch |err| {
-                if (diag_wait) rawPrint("TLSERR encrypt {s}\n", .{@errorName(err)});
+            const res = self.conn.cipher.encrypt(chunk, self.send_buf[self.send_fill..]) catch {
                 _ = tls_stage_failed.fetchAdd(1, .monotonic);
                 self.failDrain();
                 self.post(.{ .shutdown = true });
                 return .exit;
             };
             std.debug.assert(res.cleartext_pos == chunk.len);
-            if (wire_ring.enabled and self.conn.ringOn()) self.conn.ring.outbound(chunk);
             self.send_fill += res.ciphertext.len;
             self.partial_off += chunk.len;
         }
@@ -1378,7 +1309,6 @@ pub const Pump = struct {
         }
         if (first.len == 0 and first.bytes.len == 0 and !first.flush_barrier) {
             _ = tls_stage_failed.fetchAdd(1, .monotonic);
-            if (diag_wait) rawPrint("TLSERR sentinel\n", .{});
             self.failDrain();
             self.post(.{ .shutdown = true });
             return false;
@@ -1435,7 +1365,6 @@ pub const Pump = struct {
         }
         pump_trace.bump(&pump_trace.write_chunks);
         pump_trace.add(&pump_trace.write_chunk_sum, self.pending_n);
-        if (wire_pump.write_trace.enabled) wire_pump.write_trace.note(self.pending_n);
         return self.drivePending();
     }
 
@@ -1534,8 +1463,7 @@ pub const Pump = struct {
         // `.eof` anyway. The transport witness's `Rx` and `Ra` (a write after
         // them must be refused) and `tests/tls_decrypt_error.zig` pin it
         // (t-3807).
-        const n = self.conn.decryptInto(buf) catch |err| {
-            if (diag_wait) rawPrint("TLSERR recv2 {s}\n", .{@errorName(err)});
+        const n = self.conn.decryptInto(buf) catch {
             if (comptime test_hook.on) {
                 _ = test_decrypt_failures.fetchAdd(1, .acq_rel);
                 if (self.pending_n > 0) _ = test_decrypt_failures_holding.fetchAdd(1, .acq_rel);
@@ -1553,8 +1481,6 @@ pub const Pump = struct {
             // close_notify: the same end of stream as a socket EOF, an event
             // and not a failure. The actor goes on writing (its closing
             // phase); only it shuts the send side (`closeFlushed`).
-            if (diag_wait) rawPrint("TLSERR recv2_eof\n", .{});
-            if (!self.inbound_eof) self.conn.ringPeerClosed(null, "close_notify");
             self.postEof();
             return .closed;
         }
@@ -1565,7 +1491,6 @@ pub const Pump = struct {
         // So it is reported now, behind the plaintext: the actor ingests
         // `pending_read` first (`eofReady`).
         if (self.conn.peer_closed and !self.inbound_eof) {
-            self.conn.ringPeerClosed(null, "close_notify");
             self.postEof();
         }
         return .ok;
@@ -1616,7 +1541,6 @@ pub const Pump = struct {
     fn rearmRecv(self: *Pump) bool {
         if (self.recv_armed) return true;
         std.debug.assert(self.pending_cipher == null);
-        @import("connection.zig").probeNote(.tls_recv_submit);
         self.submitOp(&self.recv_op.c) catch return false;
         self.recv_armed = true;
         return true;
@@ -1652,8 +1576,6 @@ pub const Pump = struct {
             // Only shutdownCq cancels the op; teardown owns the exit.
             error.Canceled => return .exit,
             else => {
-                if (diag_wait) rawPrint("TLSERR cqrecv {s}\n", .{@errorName(err)});
-                self.conn.ringPeerClosed(.socket_error, @errorName(err));
                 self.failDrain();
                 self.postEof();
                 self.post(.{ .shutdown = true });
@@ -1664,8 +1586,6 @@ pub const Pump = struct {
             // The peer closed its side: an event, not a failure. The recv is
             // not armed again; sends go on, and the actor's closing phase ends
             // the connection (`Connection.onPeerEof`).
-            if (diag_wait) rawPrint("TLSERR cqrecv_eof\n", .{});
-            if (!self.inbound_eof) self.conn.ringPeerClosed(.socket_eof, "socket_eof");
             self.postEof();
             return .ok;
         }
@@ -1708,7 +1628,6 @@ pub const Pump = struct {
             if (self.conn.peer_closed) _ = test_close_at_pump_start.fetchAdd(1, .acq_rel);
         }
         if (self.conn.peer_closed) {
-            self.conn.ringPeerClosed(null, "close_notify");
             self.postEof();
         }
         return self.rearmRecv();

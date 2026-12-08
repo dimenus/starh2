@@ -29,27 +29,6 @@ const zio = @import("zio");
 const limits_mod = @import("../core/wire_const.zig");
 const io_queue = @import("io_queue.zig");
 
-/// t-1002 probe: log every WritePump batch outcome, so a lost GOAWAY shows
-/// WHERE it died: never taken, taken and write-failed, or written and then
-/// destroyed below the socket API. Set by the conformance server beside
-/// `connection.close_probe`. Raw fd-2 write, same reason as `diagRawPrint`.
-pub var close_probe: bool = false;
-fn probePrint(comptime fmt: []const u8, args: anytype) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    const ms: u64 = @as(u64, @intCast(ts.sec)) *% 1000 +% @as(u64, @intCast(ts.nsec)) / 1_000_000;
-    var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "[{d}] " ++ fmt, .{ms % 1_000_000} ++ args) catch return;
-    _ = std.c.write(2, line.ptr, line.len);
-}
-/// First frame type byte of a chunk, or 0xff when the chunk is too short to
-/// carry a frame header. GOAWAY is 0x7. Only the FIRST frame of the chunk is
-/// visible this way; the byte count still identifies the batch.
-fn firstFrameType(chunk: WireChunk) u8 {
-    if (chunk.len < 9) return 0xff;
-    return chunk.bytes[3];
-}
-
 pub const WriteCompletion = struct {
     /// Nonzero: complete this ticket wait slot.
     ticket: u64 = 0,
@@ -85,7 +64,8 @@ pub const WriteCompletion = struct {
 /// `WritePump` that will post one (`postsCompletion`), minus completions the
 /// actor has received (`countsChunk`). The pump's own terminal posts
 /// (`fail_all`, `shutdown`) are not counted; they are `terminal_posts` at most.
-/// `high_water` is the largest `owed` seen, for `--close-reason`.
+/// `high_water` is the largest `owed` seen, printed by the panic in
+/// `WritePump.post` when the channel is ever full.
 pub const AckLedger = struct {
     owed: std.atomic.Value(usize) = .init(0),
     high_water: std.atomic.Value(usize) = .init(0),
@@ -274,40 +254,12 @@ pub var test_last_ticket_ok_ns: test_hook.Hook(std.atomic.Value(u64)) = if (test
 /// Test-only: ticket id of that completion (0 = none).
 pub var test_last_ticket_ok_id: test_hook.Hook(std.atomic.Value(u64)) = if (test_hook.on) .init(0) else {};
 
-/// t-866 ticket-ledger diagnostics (process-global, diag reads only).
-pub const diag_acks = struct {
-    /// WriteCompletions posted by pumps with ticket != 0.
-    pub var posted_ticket: std.atomic.Value(u64) = .init(0);
-    /// Of those, carrying complete_batch_receipt.
-    pub var posted_receipt: std.atomic.Value(u64) = .init(0);
-    /// Acks with ticket != 0 applied by actors.
-    pub var applied_ticket: std.atomic.Value(u64) = .init(0);
-    /// Of those, credited as complete-batch receipts.
-    pub var applied_receipt: std.atomic.Value(u64) = .init(0);
-    /// Tickets reserved / completed / failed in ticket tables.
-    pub var reserved: std.atomic.Value(u64) = .init(0);
-    pub var completed: std.atomic.Value(u64) = .init(0);
-    /// Outbound-release BYTES posted by pumps / applied by actors — the
-    /// conservation ledger for the wire-held accounting.
-    pub var posted_release: std.atomic.Value(u64) = .init(0);
-    pub var applied_release: std.atomic.Value(u64) = .init(0);
-};
-
-pub const write_trace = struct {
-    pub var enabled: bool = false;
-    pub var calls: std.atomic.Value(u64) = .init(0);
-    pub var chunks: std.atomic.Value(u64) = .init(0);
-    pub var max_chunks: std.atomic.Value(u64) = .init(0);
-
-    pub fn note(count: usize) void {
-        const count_u64: u64 = @intCast(count);
-        _ = calls.fetchAdd(1, .monotonic);
-        _ = chunks.fetchAdd(count_u64, .monotonic);
-        var cur = max_chunks.load(.monotonic);
-        while (count_u64 > cur) {
-            cur = max_chunks.cmpxchgWeak(cur, count_u64, .monotonic, .monotonic) orelse break;
-        }
-    }
+/// Outbound-release BYTES posted by pumps and applied by actors, process-wide:
+/// the conservation ledger for the wire-held accounting. The deinit leak panic
+/// prints both, and a test reads `posted` to see that a pump holds its writes.
+pub const release_ledger = struct {
+    pub var posted: std.atomic.Value(u64) = .init(0);
+    pub var applied: std.atomic.Value(u64) = .init(0);
 };
 
 /// A socket writer like `std.Io.net.Stream.Writer` that also counts the
@@ -415,7 +367,7 @@ pub const WritePump = struct {
     writes_done: u64 = 0,
 
     fn post(self: *WritePump, c: WriteCompletion) void {
-        _ = diag_acks.posted_release.fetchAdd(c.outbound_release, .monotonic);
+        _ = release_ledger.posted.fetchAdd(c.outbound_release, .monotonic);
         self.completions.trySend(c) catch |err| switch (err) {
             // A dropped completion is a hung handler; a full channel means a
             // chunk was pushed past the pause rule. Fail loudly, never silently.
@@ -477,7 +429,6 @@ pub const WritePump = struct {
                 self.post(.{ .fail_all = true, .shutdown = false });
                 return;
             }
-            if (close_probe and chunk.len >= 9) probePrint("t1002 pump={x} fail_drain t={x} l={d}\n", .{ @intFromPtr(self), firstFrameType(chunk), chunk.len });
             self.releaseChunk(chunk, false, false);
         }
         self.post(.{ .fail_all = true });
@@ -599,26 +550,11 @@ pub const WritePump = struct {
             // earlier write may still sit in the buffer.
             if (writer.interface.end != 0) std.debug.panic("WritePump: {d} bytes left in the writer buffer before a batch", .{writer.interface.end});
             const taken_before = writer.taken;
-            if (close_probe) {
-                var types: [max_batch]u8 = undefined;
-                var lens: [max_batch]usize = undefined;
-                for (chunks[0..count], 0..) |chunk, i| {
-                    types[i] = firstFrameType(chunk);
-                    lens[i] = chunk.len;
-                }
-                probePrint("t1002 pump={x} take n={d} t0={x} l0={d} t1={x} l1={d}\n", .{
-                    @intFromPtr(self),                 count,
-                    types[0],                          lens[0],
-                    if (count > 1) types[1] else 0xee, if (count > 1) lens[1] else 0,
-                });
-            }
-            if (write_trace.enabled) write_trace.note(count);
             const write_result = if (count == 1)
                 writer.interface.writeAll(slices[0])
             else
                 writer.interface.writeVecAll(slices[0..count]);
-            write_result catch |err| {
-                if (close_probe) probePrint("t1002 pump={x} write_err {s}\n", .{ @intFromPtr(self), @errorName(err) });
+            write_result catch {
                 self.settleCut(chunks[0..count], writer.taken - taken_before);
                 self.failDrain();
                 self.post(.{ .shutdown = true });
@@ -627,14 +563,12 @@ pub const WritePump = struct {
             // Ticket completions stay behind this flush. writeAll into the
             // buffer is not delivery; a cancelled pump must not ack a receipt
             // whose bytes are still sitting here.
-            writer.interface.flush() catch |err| {
-                if (close_probe) probePrint("t1002 pump={x} flush_err {s}\n", .{ @intFromPtr(self), @errorName(err) });
+            writer.interface.flush() catch {
                 self.settleCut(chunks[0..count], writer.taken - taken_before);
                 self.failDrain();
                 self.post(.{ .shutdown = true });
                 return;
             };
-            if (close_probe) probePrint("t1002 pump={x} wrote n={d}\n", .{ @intFromPtr(self), count });
             self.writes_done += count;
             for (chunks[0..count]) |chunk| self.releaseChunk(chunk, true, false);
         }

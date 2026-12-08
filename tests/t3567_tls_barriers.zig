@@ -588,8 +588,6 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, hold:
     std.debug.assert(!(transport == .h2c and hold == .stash));
     resetGlobals();
     conn_mod.test_tls_barrier_min_room.store(std.math.maxInt(usize), .release);
-    conn_mod.close_reason = true;
-    defer conn_mod.close_reason = false;
     var cert: []u8 = &.{};
     var key: []u8 = &.{};
     defer {

@@ -187,20 +187,6 @@ fn encodeDataFrameInto(out: []u8, stream_id: u31, data: []const u8, end_stream: 
     return total;
 }
 
-/// t-1002 probe hook. Core stays clock-free and I/O-free, so the print body
-/// lives at the edge; a binary installs `edge.connection.closeProbeSessionPrint`
-/// here. Fired on the HEADERS-on-closed-stream branches and on
-/// `failConnectionWith`, so a full-suite h2spec run shows whether the Session
-/// DECIDED to close, separately from whether the edge materialized the close.
-pub const CloseProbeSite = enum { headers_on_tombstone, headers_on_closed, fail_connection, data_on_closed_ignored, headers_seen, hpack_decode_fail };
-pub const CloseProbeEvent = struct {
-    session: usize,
-    site: CloseProbeSite,
-    code: frame.ErrorCode,
-    stream_id: u32,
-};
-pub var close_probe_fn: ?*const fn (ev: CloseProbeEvent) void = null;
-
 /// Control frames made by `Session.controlFrame`, in every Session of the
 /// process. The work counter that goes with "no general-allocator call": a zero
 /// count of calls means nothing in a run that made no control frame. The bench
@@ -1207,7 +1193,6 @@ pub const Session = struct {
     /// `Limits.terminalFrames` counts, and the edge keeps a slot, a ring entry
     /// and a pool entry free for it (`FrameClass.final_goaway`).
     fn failConnectionWith(self: *Session, code: frame.ErrorCode, last: u31) !void {
-        if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .fail_connection, .code = code, .stream_id = last });
         if (self.terminal != .none) return;
         var buf: [32]u8 = undefined;
         const n = try frame.Serializer.goaway(&buf, last, code, &.{});
@@ -1911,7 +1896,6 @@ pub const Session = struct {
                 // the accounting would desynchronize credit for the rest of the
                 // connection. Replenish at the usual threshold so a large body
                 // sent into a dead stream cannot strand the whole window.
-                if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .data_on_closed_ignored, .code = .no_error, .stream_id = hdr.stream_id });
                 // It delivers nothing and pays only credit the server gives
                 // straight back: it is charged to the non-DATA bucket
                 // (`chargeRate`), so a flood of it is bounded like any other
@@ -2245,7 +2229,6 @@ pub const Session = struct {
     }
 
     fn onHeaders(self: *Session, hdr: frame.FrameHeader, payload: []const u8) !void {
-        if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .headers_seen, .code = .no_error, .stream_id = hdr.stream_id });
         if (hdr.stream_id == 0 or hdr.stream_id % 2 == 0) {
             try self.failConnection(.protocol_error);
             return;
@@ -2260,7 +2243,6 @@ pub const Session = struct {
                 if (!t.local_reset) {
                     // HEADERS on a stream the peer reset or that ended:
                     // connection STREAM_CLOSED (RFC 9113 §5.1 / h2spec 5.1/12).
-                    if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .headers_on_tombstone, .code = .stream_closed, .stream_id = hdr.stream_id });
                     try self.failConnection(.stream_closed);
                     return;
                 }
@@ -2277,7 +2259,6 @@ pub const Session = struct {
         }
         if (self.streams.getPtr(hdr.stream_id)) |existing| {
             if (existing.state == .closed) {
-                if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .headers_on_closed, .code = .stream_closed, .stream_id = hdr.stream_id });
                 try self.failConnection(.stream_closed);
                 return;
             }
@@ -2405,7 +2386,6 @@ pub const Session = struct {
             self.limits.regular_field_value_bytes,
         ) catch |err| {
             if (scratch_status == null) self.discardHeaderList(stream_id);
-            if (close_probe_fn) |probe| probe(.{ .session = @intFromPtr(self), .site = .hpack_decode_fail, .code = if (err == error.OutOfMemory) .internal_error else .compression_error, .stream_id = stream_id });
             if (err == error.OutOfMemory) {
                 try self.failConnection(.internal_error);
             } else {
