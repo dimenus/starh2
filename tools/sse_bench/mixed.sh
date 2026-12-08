@@ -128,6 +128,10 @@ for arm in $ALL_ARMS; do line="$line $arm :$(arm_port "$arm")"; done
 echo "$line"
 echo "== http2.zig is not an arm: one-shot handler API, no flush"
 rounds_note "$ROUNDS" $ALL_ARMS
+# One arm's block is one client run, or two when STREAMS > 0 (oneshot-only,
+# then mixed), so the idle window matches that length.
+if [ "$STREAMS" -gt 0 ]; then idle_s=$((2 * (SECONDS_RUN + WARMUP))); else idle_s=$((SECONDS_RUN + WARMUP)); fi
+softirq_idle_line "$idle_s"
 
 i=1
 while [ "$i" -le "$ROUNDS" ]; do
@@ -137,6 +141,7 @@ while [ "$i" -le "$ROUNDS" ]; do
     port=$(arm_port "$arm")
     echo "  --- $arm oneshot-only ---"
     cpu_before=$(cpu_seconds "$pid")
+    sirq_before=$(softirq_ticks)
     "$OUT/sse-client" -streams 0 -conns "$CONNS" \
       -oneshot-url "https://127.0.0.1:$port/" \
       -oneshot-workers "$ONESHOT_WORKERS" \
@@ -150,8 +155,10 @@ while [ "$i" -le "$ROUNDS" ]; do
         -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
     fi
     cpu_after=$(cpu_seconds "$pid")
+    sirq_after=$(softirq_ticks)
     cpu_used=$(awk -v before="$cpu_before" -v after="$cpu_after" 'BEGIN { printf "%.2f", after - before }')
     echo "  $arm server CPU=${cpu_used}s (oneshot-only + mixed, including warmup)"
+    [ -n "$sirq_before" ] && echo "  $arm softirq=$(softirq_used "$sirq_before" "$sirq_after")s (machine-wide, charged to no process; against the idle line)"
   done
   i=$((i + 1))
 done

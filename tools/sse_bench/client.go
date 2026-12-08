@@ -33,6 +33,11 @@
 //   - `sse conns`: the same per TCP connection, keyed by the client port the
 //     Go transport really dialed (httptrace GotConn), because Go can open a
 //     second socket per Transport when the server's stream limit is hit.
+//   - `client CPU`: this process's own user + system time over the whole run
+//     (getrusage), opening and warmup included, like the harness's server
+//     CPU. A server that sends many small TCP segments and TLS records makes
+//     the client read, decrypt and wake for each one, so this cost lands on
+//     the peer and the server's own CPU line does not show it.
 //
 // Mixed shapes (placement work, t-2502): -light-conns adds Transports that
 // carry -light-streams streams each; -churn-workers loops short connections
@@ -58,6 +63,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -452,6 +458,15 @@ func main() {
 			os.Exit(1)
 		}
 	}
+
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		fmt.Fprintf(os.Stderr, "getrusage: %v\n", err)
+		os.Exit(1)
+	}
+	user := time.Duration(ru.Utime.Nano())
+	sys := time.Duration(ru.Stime.Nano())
+	fmt.Printf("%-12s client CPU=%.2fs (user %.2fs, sys %.2fs)\n", *label, (user + sys).Seconds(), user.Seconds(), sys.Seconds())
 }
 
 // printFairness reports the slowest stream and each TCP connection, over the

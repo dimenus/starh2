@@ -55,6 +55,12 @@
 # The signal is not latency alone, it is latency TOGETHER WITH the delivered
 # count. A server that keeps up delivers ~100 percent of the target. A saturated
 # one pins its delivered count and its p50 grows in proportion to the overshoot.
+#
+# An arm's cost is three lines, not one: `server CPU`, `softirq` (Linux only:
+# the machine's softirq time over the run, which the kernel may charge to no
+# process; read it against the idle line printed before round 1), and the
+# client's own `client CPU`. A server that sends many small segments and
+# records looks cheap on the first line and pays on the other two.
 set -u
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -202,6 +208,7 @@ for arm in $ALL_ARMS; do line="$line $arm :$(arm_port "$arm")"; done
 echo "$line"
 echo "== target $target events per arm per round ($(( STREAMS * 1000 / INTERVAL )) events/s)"
 rounds_note "$ROUNDS" $ALL_ARMS
+softirq_idle_line $((SECONDS_RUN + WARMUP))
 
 i=1
 while [ "$i" -le "$ROUNDS" ]; do
@@ -210,12 +217,15 @@ while [ "$i" -le "$ROUNDS" ]; do
     pid=$(arm_pid "$arm")
     port=$(arm_port "$arm")
     cpu_before=$(cpu_seconds "$pid")
+    sirq_before=$(softirq_ticks)
     "$OUT/sse-client" -url "https://127.0.0.1:$port$SSE_PATH" -streams "$STREAMS" \
       -conns "$CONNS" \
       -seconds "$SECONDS_RUN" -warmup "$WARMUP" -label "$arm" | sed 's/^/  /'
     cpu_after=$(cpu_seconds "$pid")
+    sirq_after=$(softirq_ticks)
     cpu_used=$(awk -v before="$cpu_before" -v after="$cpu_after" 'BEGIN { printf "%.2f", after - before }')
     echo "  $arm server CPU=${cpu_used}s (opening + warmup + measurement)"
+    [ -n "$sirq_before" ] && echo "  $arm softirq=$(softirq_used "$sirq_before" "$sirq_after")s (machine-wide, charged to no process; against the idle line)"
   done
   i=$((i + 1))
 done

@@ -24,3 +24,42 @@ cpu_seconds() {
     printf "%.2f", total
   }'
 }
+
+# softirq_ticks prints the machine-wide softirq counter from /proc/stat, in
+# clock ticks, or nothing where there is no /proc/stat (macOS).
+#
+# Why the harness reads it: on a kernel built with CONFIG_IRQ_TIME_ACCOUNTING
+# (nachos is), time spent in softirq is charged to no process, so
+# cpu_seconds above never sees it. On loopback, delivering and acknowledging
+# each TCP segment runs there. A server that sends one segment per event
+# therefore costs the machine more than its own CPU line says. The counter is
+# machine-wide, so anything else
+# running adds to it: read each arm against the idle window the harness
+# measures first, and against the other arms in the same round.
+softirq_ticks() {
+  [ -r /proc/stat ] || return 0
+  awk '/^cpu / { print $8 }' /proc/stat
+}
+
+# softirq_used BEFORE AFTER prints the seconds between two softirq_ticks
+# readings, with two decimals, or "n/a" when either is empty.
+softirq_used() {
+  if [ -z "$1" ] || [ -z "$2" ]; then
+    echo n/a
+    return
+  fi
+  awk -v a="$1" -v b="$2" -v tck="$(getconf CLK_TCK)" 'BEGIN { printf "%.2f", (b - a) / tck }'
+}
+
+# softirq_idle_line SECONDS: sleep that long with nothing driven and print the
+# base-rate line for the softirq numbers that follow.
+softirq_idle_line() {
+  if [ ! -r /proc/stat ]; then
+    echo "== softirq: not measured on $(uname -s) (no /proc/stat); the server CPU lines are the whole cost the harness sees"
+    return
+  fi
+  idle_before=$(softirq_ticks)
+  sleep "$1"
+  idle_after=$(softirq_ticks)
+  echo "== idle softirq over ${1}s, nothing driven: $(softirq_used "$idle_before" "$idle_after")s (machine-wide; the base rate for each arm's softirq line)"
+}
