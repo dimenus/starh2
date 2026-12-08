@@ -240,6 +240,14 @@ fn runRounds(rt: *zio.Runtime, gpa: std.mem.Allocator, proto: Proto) !void {
         const holding_0 = tls_edge.test_decrypt_failures_holding.load(.acquire);
         const sending_0 = tls_edge.test_decrypt_failures_sending.load(.acquire);
         const bad: Bad = if (round % 2 == 0) .junk_record else .peer_alert;
+        // Read before the client exists, so this round's handler cannot have
+        // written yet. With net.ipv4.tcp_notsent_lowat at 128 KiB (a desktop
+        // distribution default) the kernel takes only two 64 KiB writes, and
+        // both can land before a read taken after `requested`: the handler
+        // is already stalled, nothing moves after that read, and the round
+        // fails with NeverStalled. At the kernel default the socket takes
+        // megabytes first, which hid the race.
+        const bulk_0 = bulk_bytes.load(.acquire);
         var c: Client = .{ .gpa = gpa, .proto = proto, .bad = bad, .port = port };
         const t = try std.Thread.spawn(.{}, clientMain, .{&c});
         var joined = false;
@@ -255,7 +263,7 @@ fn runRounds(rt: *zio.Runtime, gpa: std.mem.Allocator, proto: Proto) !void {
         }
         // The handler has written something and then stopped for 200 ms:
         // the socket is full and the pump parks what it holds.
-        var last = bulk_bytes.load(.acquire);
+        var last = bulk_0;
         var still: u32 = 0;
         var moved = false;
         while (still < 100) {
