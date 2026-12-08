@@ -177,6 +177,280 @@ fn linkBrotliDec(mod: *std.Build.Module, brotli: *std.Build.Dependency, lib: *st
     mod.linkLibrary(lib);
 }
 
+/// One test binary: `tests/<file>.zig`, built as the test binary `<file>`.
+/// Every one imports the same modules (`test_imports` in `build`) and runs
+/// with the repository root as its working directory, because several read
+/// testdata/cert.pem and key.pem by a relative path.
+const TestBinary = struct {
+    file: []const u8,
+    /// The named step that runs it besides `test`. Several rows share
+    /// `test-placement`.
+    step: ?[]const u8 = null,
+    /// Run by `test`, and so by `ci`. A row that is not is run only by its
+    /// own step; `ci` runs `test-placement` itself and only compiles
+    /// `test-unix-stall`.
+    in_test: bool = true,
+    /// Built against the starh2 with the test hooks on in every optimize
+    /// mode. A test that reads them does not compile without them, so it
+    /// cannot skip.
+    observe: bool = false,
+    /// Links the brotli decoder, to round-trip what the server encodes.
+    brotli_dec: bool = false,
+    /// Reads fixture files the build does not track, so it runs every time.
+    always_run: bool = false,
+};
+
+const test_binaries = [_]TestBinary{
+    .{ .file = "protocol" },
+    .{ .file = "h1_battery", .step = "test-h1-battery", .always_run = true },
+    .{ .file = "limits" },
+    .{ .file = "interop" },
+    .{ .file = "regressions" },
+    .{ .file = "compression", .step = "test-compression", .brotli_dec = true },
+    .{ .file = "lifecycle", .step = "test-lifecycle" },
+    .{ .file = "backend_parity", .step = "test-backend-parity" },
+    // `test` runs it, and `ci` runs it again through test-exact: one run
+    // step, so the build runs it once.
+    .{ .file = "live_exact", .step = "test-exact" },
+    .{ .file = "writer" },
+    .{ .file = "scheduler" },
+    .{ .file = "deadlines", .step = "test-deadlines" },
+    .{ .file = "placement", .step = "test-placement" },
+    // Only test-placement runs these three, and `ci` runs test-placement.
+    .{ .file = "balance", .step = "test-placement", .in_test = false },
+    .{ .file = "drain", .step = "test-placement", .in_test = false },
+    .{ .file = "tls_backpressure", .step = "test-placement", .in_test = false },
+    .{ .file = "handshake", .step = "test-handshake" },
+    .{ .file = "tls_preface", .step = "test-tls-preface" },
+    .{ .file = "goaway_delivery", .step = "test-goaway-delivery" },
+    .{ .file = "ack_channel", .step = "test-ack-channel" },
+    .{ .file = "slot_reuse", .step = "test-slot-reuse" },
+    .{ .file = "outbound_memory", .step = "test-outbound-memory" },
+    .{ .file = "outbound_budget", .step = "test-outbound-budget" },
+    .{ .file = "t3567_tls_barriers", .step = "test-t3567" },
+    .{ .file = "h2c_settle", .step = "test-h2c-settle" },
+    .{ .file = "tls_decrypt_error", .step = "test-tls-decrypt-error" },
+    .{ .file = "t3562_terminal_bound", .step = "test-t3562" },
+    // Not in `test`: it measures whether a Unix stream socket holds a server
+    // stall (the transport seam's step 1), on each system.
+    .{ .file = "unix_stall_probe", .step = "test-unix-stall", .in_test = false },
+    .{ .file = "request_memory", .step = "test-request-memory" },
+    .{ .file = "admission", .step = "test-admission" },
+    .{ .file = "hardening", .step = "test-hardening" },
+    .{ .file = "accounts", .step = "test-accounts" },
+    .{ .file = "shares", .step = "test-shares" },
+    .{ .file = "idle_pressure", .step = "test-idle-pressure" },
+    .{ .file = "stats", .step = "test-stats" },
+    // It reads the watchdog's own counters, which are test hooks.
+    .{ .file = "watchdog", .step = "test-watchdog", .observe = true },
+    .{ .file = "protocol_work", .step = "test-protocol-work" },
+    .{ .file = "h1_linger", .step = "test-h1-linger" },
+    .{ .file = "iowq_bound", .step = "test-iowq-bound" },
+    .{ .file = "routes", .step = "test-routes" },
+    .{ .file = "shutdown", .step = "test-shutdown" },
+};
+
+/// The steps `test_binaries` and the child cases name: name, description.
+const test_steps = [_]struct { []const u8, []const u8 }{
+    .{ "test-h1-battery", "Run HTTP/1.1 edge-channel battery" },
+    .{ "test-compression", "Run compression gates only" },
+    .{ "test-lifecycle", "Run lifecycle gates only" },
+    .{ "test-backend-parity", "Run std.Io backend parity and wakeup gates" },
+    .{ "test-exact", "Run live_exact gates only" },
+    .{ "test-deadlines", "Run actor-deadline heap gates" },
+    .{ "test-placement", "Run spawn placement and connection balancer gates (meaningful under -Dzio-scheduling=pinned)" },
+    .{ "test-handshake", "Run the TLS handshake timeout gate" },
+    .{ "test-tls-preface", "Run the TLS server-preface-first gates" },
+    .{ "test-goaway-delivery", "Run the GOAWAY delivery gates (connection error and graceful shutdown)" },
+    .{ "test-ack-channel", "Run the h2c write-ack channel bound gate (t-3561)" },
+    .{ "test-slot-reuse", "Run the connection slot gates (reuse, ordering, boot allocator calls, dirty slots, shutdown)" },
+    .{ "test-outbound-memory", "Run the outbound memory gates (write-pool backpressure, header blocks cut into CONTINUATION frames)" },
+    .{ "test-outbound-budget", "Run the connection outbound budget gates (a full budget parks a writer in arrival order; the server cap refuses; an inline job waits)" },
+    .{ "test-t3567", "Run the t-3567 gate: bare flush barriers against a held writer wait for room on h2c and TLS" },
+    .{ "test-h2c-settle", "Run the t-3794 gate: a failed h2c batch acks ok the chunks the socket accepted in full" },
+    .{ "test-tls-decrypt-error", "Run the t-3807 gate: a record that fails to decrypt while the TLS pump holds a chunk, on h2 and HTTP/1.1" },
+    .{ "test-t3562", "Run the t-3562 gate: terminal frames have one derived bound, and a flood past it ends with GOAWAY(ENHANCE_YOUR_CALM)" },
+    .{ "test-unix-stall", "Measure whether a Unix stream socket holds a server stall (h2c and TLS, quiet and with client writes)" },
+    .{ "test-request-memory", "Run the request memory gates (caps and their statuses, a header block decoded without memory, blocks coming home)" },
+    .{ "test-admission", "Run the accept-loop admission gates (wait, do not refuse)" },
+    .{ "test-hardening", "Run the t-3759 attack gates (missing deadlines, accept errors, the descriptor boot check)" },
+    .{ "test-accounts", "Run the t-3759 step 3 gates (client accounts, client identity, PROXY v2, conservation soak)" },
+    .{ "test-shares", "Run the t-3759 step 4 gates (one attack per share-table row, the aggregate, the NAT case)" },
+    .{ "test-idle-pressure", "Run the t-3759 step 8 gates (idle limit under connection pressure: h2c, TLS h2; HTTP/1.1's wait for the next request on h1c and TLS)" },
+    .{ "test-stats", "Run the t-3759 step 9b gate (Server.stats(): the stream, task-handler and connection bound counters, and the client and route share refusals)" },
+    .{ "test-watchdog", "Run the t-3760 executor watchdog gate (a spinning handler is reported once with its route; a yielding handler and an idle server are not)" },
+    .{ "test-protocol-work", "Run the t-3759 step 6 gates (bodyless DATA floods, the 1-byte flood, a browser-like load, padding, parked leases released on RST, the parked wait limit, RST_STREAM NO_ERROR after an early response)" },
+    .{ "test-h1-linger", "Run the HTTP/1.1 lingering-close gates (t-3883): no RST over a refused body, the idle and total bounds, no linger without unread input" },
+    .{ "test-iowq-bound", "Run the io-wq bound gate (t-3887, Linux io_uring): half-closed TLS HTTP/2 clients that never read hold no kernel thread past the bound" },
+    .{ "test-routes", "Run the t-3759 step 5 gates (route shares under pressure: the broken route, the hot route at idle, bytes, compression, boot)" },
+    .{ "test-shutdown", "Run the shutdown contract gates (serve waits for handlers and reports them; deinit and accounting checks)" },
+};
+
+/// One run of a child-process test executable: the executable gets `case`
+/// as its only argument, and the run passes when every `stderr` string is
+/// in what it printed and its end matches `exit`. These are the cases a test
+/// process cannot survive (a panic on purpose, an abort, a leaked server).
+const ChildCase = struct {
+    case: []const u8,
+    stderr: []const []const u8,
+    exit: enum {
+        /// The case panics on purpose; only what it printed is checked.
+        unchecked,
+        zero,
+        /// The child must die of SIGABRT.
+        abort,
+    },
+    /// A gate besides the executable's own step that runs this case.
+    also: ?[]const u8 = null,
+};
+
+/// tests/teardown_traps.zig, run by test-lifecycle.
+const teardown_trap_cases = [_]ChildCase{
+    .{ .case = "double-finalize", .stderr = &.{"handler slot finalized 2 times"}, .exit = .unchecked },
+    .{ .case = "sweep-lock", .stderr = &.{"session lock acquired during shutdownHandlers"}, .exit = .unchecked },
+    .{ .case = "sweep-lock-session", .stderr = &.{"session lock acquired during shutdownHandlers"}, .exit = .unchecked },
+    .{ .case = "unlocked-sweep", .stderr = &.{"session lock not held at wakeHandlerWaiters"}, .exit = .unchecked },
+    .{ .case = "conservation", .stderr = &.{"slot conservation: claimed=1 finalized=0 rolled_back=0"}, .exit = .unchecked },
+    .{ .case = "deinit-live", .stderr = &.{"deinit with live_handlers=1"}, .exit = .unchecked },
+    .{ .case = "error-path-freeze", .stderr = &.{"error-path freeze ok"}, .exit = .zero },
+    .{ .case = "r158-parked", .stderr = &.{ "r158 parked enroll ok", "reaper-stuck absent" }, .exit = .zero },
+};
+
+/// Orphans made during the drain: their held count prints while `serve`
+/// still waits, from the flush ticker that lives through the drain. The
+/// check is the total the child saw logged, not one split of it between
+/// lines, which timing can change. The split case forces a second line and
+/// still totals three.
+const orphan_drain_stderr: []const []const u8 = &.{
+    "handler of GET /orphan still running ",
+    "child: orphan drain orphans=3 orphaned ",
+    "serve returned=false",
+    "child: orphan reports: 3 of 3 orphans reported; held counts printed by a flush while serve waited: true",
+};
+
+/// tests/shutdown_child.zig, run by test-shutdown.
+const shutdown_child_cases = [_]ChildCase{
+    .{ .case = "stuck", .exit = .zero, .stderr = &.{
+        "shutdown report 1: after",
+        "every connection has asked its handlers to cancel, 1 task handlers in all; still running: 1 (",
+        "per task route: GET /stuck 1",
+        "shutdown report 2: 1 task handlers",
+        "shutdown report 4: still waiting",
+        "child: serve still waiting for the stuck handler",
+    } },
+    .{ .case = "deinit-live", .exit = .zero, .stderr = &.{
+        "Server.deinit: task handlers (task_handlers) is 1, expected 0",
+        "freeing nothing, leaking the server",
+        "child: deinit returned with 1 task handlers live",
+        "child: request memory still live after deinit",
+    } },
+    .{ .case = "deinit-idle", .exit = .zero, .stderr = &.{
+        "Server.deinit: serve has not returned",
+        "freeing nothing, leaking the server",
+        "child: served a request after deinit",
+    } },
+    .{ .case = "underflow", .exit = .zero, .stderr = &.{
+        "accounting underflow: a release of 1 from active_streams found 0",
+        "accounting underflow: a release of 7 from outbound_bytes found 0",
+        "child: active_streams=0 outbound_bytes=0 underflows=2",
+    } },
+    .{ .case = "accounts-underflow", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "client account underflow: a release of 1 from streams found 0; refused, count kept (1 refused so far)",
+        "client account: a reference to record 0 generation 0 found generation 1; skipped (1 so far)",
+        "client account: a reference to record 0 generation 0 found generation 1; skipped (3 so far)",
+        "child: accounts underflows=1 stale=3 removals=1 full_after_two=true b.streams=1 b.holders=1",
+    } },
+    .{ .case = "accounts-release-race", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "child: release race same_record=true after_locked=1 b.live=true b.holders=2 stale=3 underflows=0 removals=1",
+    } },
+    .{ .case = "accounts-quarantine", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "with connections = 1, streams = 1; record quarantined",
+        "child: quarantine live=0 quarantined=1 removals=1",
+    } },
+    .{ .case = "proxy-trusted-range", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "endpoint 0: the trusted PROXY source range ::/0 holds every IPv4-mapped address (::ffff:0:0/96) without being one of them",
+        "list the IPv4 range (for example 192.0.2.0/24) or the mapped range (::ffff:192.0.2.0/120) explicitly",
+        "child: trusted range ::/0 ProxyTrustedRangeHoldsIpv4",
+    } },
+    .{ .case = "accounts-charge-race", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "child: charge race same_record=true b.streams=0 b.request_bytes=10 stale=2 underflows=0",
+    } },
+    .{ .case = "accounts-generation-wrap", .exit = .zero, .also = "test-accounts", .stderr = &.{
+        "client table: record 0 retired: its generation would wrap",
+        "child: generation wrap cycles=2 b.acquired=false b.live=false stale=1 insert_failures=2",
+    } },
+    .{ .case = "route-share-boot", .exit = .zero, .also = "test-routes", .stderr = &.{
+        "route GET /1: its task_handlers share 456 is below a client's share 512: one client may hold more of it than this route",
+        "route GET /9: its compression share 15 is below a client's share 16",
+        "route POST /upload: its request_bytes share 268435457 is above the server's limit 268435456",
+        "route GET /off: its compression share is 0: the route would be refused everything under pressure",
+        "child: route share boot nine=456 over=RouteShareAboveServerLimit zero=RouteShareZero",
+    } },
+    .{ .case = "route-underflow", .exit = .zero, .also = "test-routes", .stderr = &.{
+        "route account underflow: a release of 1 from task_handlers of GET /r found 0; refused, count kept (1 refused so far)",
+        "route account underflow: a release of 2 from compression of GET /r found 0; refused, count kept (2 refused so far)",
+        "route accounts: 2 refused releases over the server's life",
+        "child: route underflow task_handlers=0 compression=0 underflows=2 clean=false",
+    } },
+    .{ .case = "route-table-mismatch", .exit = .abort, .also = "test-routes", .stderr = &.{
+        "child: route table built from its list: true, from the other: false",
+        "route accounts: a route of a list of 2 routes, but the table was built from another list of 2",
+    } },
+    .{ .case = "route-table-not-task", .exit = .abort, .also = "test-routes", .stderr = &.{
+        "child: route 0 is record 0",
+        "route accounts: route 1 of 2 is not a task route",
+    } },
+    // The rate-limited lines' last burst reaches output: from the
+    // once-a-second flush while the server runs, and from `serve`'s last
+    // flush at shutdown. The orphan line names its route and the counts.
+    .{ .case = "refusal-tail", .exit = .zero, .also = "test-stats", .stderr = &.{
+        "over its share under pressure), endpoint 0 (h1c) client_identity=.peer (0 more since the last report)",
+        "refused clients (share or start rate): 1 more since the last report",
+        "child: refusal tail refusals=2, server still running",
+    } },
+    .{ .case = "refusal-tail-shutdown", .exit = .zero, .also = "test-stats", .stderr = &.{
+        "refused clients (share or start rate): 1 more since the last report",
+        "child: refusal tail at shutdown refusals=2",
+    } },
+    .{ .case = "orphan-line", .exit = .zero, .also = "test-stats", .stderr = &.{
+        "handler of GET /orphan still running ",
+        " ms after dispatch when its connection ended; orphans now: 1 on this route, 1 on the server (0 more since the last report)",
+        "handlers orphaned: 2 more since the last report",
+        "child: orphan line orphans=3 GET /orphan=3 oldest_ms>=3000=true",
+    } },
+    .{ .case = "orphan-drain", .exit = .zero, .also = "test-stats", .stderr = orphan_drain_stderr },
+    .{ .case = "orphan-drain-split", .exit = .zero, .also = "test-stats", .stderr = orphan_drain_stderr },
+    // A full orphan registry: one pass, a counted miss, an error line.
+    .{ .case = "orphan-slot-miss", .exit = .zero, .also = "test-stats", .stderr = &.{
+        "orphan registry: no free slot of 1 for an orphan of no task route (HTTP/2 404 or 405); its age is left out of the oldest orphan's age (1 misses so far)",
+        "child: orphan slot miss first_slot=0 second_slot=null misses=1 orphaned=2 oldest_start=100",
+    } },
+};
+
+/// A step that `test_steps` declares; a name it does not is a typo here.
+fn namedStep(b: *std.Build, name: []const u8) *std.Build.Step {
+    const top = b.top_level_steps.get(name) orelse std.debug.panic("build.zig names step {s}, which test_steps does not declare", .{name});
+    return &top.step;
+}
+
+/// Runs each case of `cases` on `exe`, from `own` and from `test`.
+fn addChildCases(b: *std.Build, exe: *std.Build.Step.Compile, own: []const u8, test_step: *std.Build.Step, cases: []const ChildCase) void {
+    for (cases) |c| {
+        const run = b.addRunArtifact(exe);
+        run.addArg(c.case);
+        for (c.stderr) |s| run.addCheck(.{ .expect_stderr_match = s });
+        switch (c.exit) {
+            .unchecked => {},
+            .zero => run.expectExitCode(0),
+            .abort => run.addCheck(.{ .expect_term = .{ .signal = .ABRT } }),
+        }
+        run.has_side_effects = true;
+        namedStep(b, own).dependOn(&run.step);
+        if (c.also) |name| namedStep(b, name).dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+}
+
 fn attachStarh2Options(b: *std.Build, mod: *std.Build.Module, observe: bool, zio_scheduling: ZioScheduling, dst_mutant: DstMutant) void {
     const opts = b.addOptions();
     opts.addOption(bool, "observe", observe);
@@ -252,6 +526,13 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // A run of only some tests: `./zb build test-hardening -Dtest-filter=tail`
+    // (the 0.17 test runner takes no filter at run time). Every test binary
+    // takes it, so every test-* step does. `test` and `ci` refuse it (see
+    // `test_step`).
+    const test_filter = b.option([]const u8, "test-filter", "test-* steps: only the tests whose name contains this");
+    const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
+
     // Separate root module so decoder C sources stay off the production starh2_mod.
     // `addTest(.{ .root_module = starh2_mod })` plus addBrotliDec would mutate
     // the shared module and double-link decoder into every test that also calls
@@ -270,455 +551,88 @@ pub fn build(b: *std.Build) void {
     linkBrotliEnc(lib_test_mod, brotli_dep, brotli_enc);
     linkBrotliDec(lib_test_mod, brotli_dep, brotli_dec);
     const lib_tests = b.addTest(.{
+        .filters = test_filters,
         .root_module = lib_test_mod,
     });
     const run_lib_tests = b.addRunArtifact(lib_tests);
     const unit_step = b.step("test-unit", "Run the library's own unit tests (the tests in src/, through src/root.zig)");
     unit_step.dependOn(&run_lib_tests.step);
 
-    const protocol_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/protocol.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-            },
-        }),
-    });
-    const run_protocol_tests = b.addRunArtifact(protocol_tests);
+    const test_step = b.step("test", "Run unit and integration tests");
+    // `-Dtest-filter` narrows every test binary, and `test` (so `ci` too)
+    // runs those same binaries: a filtered `ci` would report green on a few
+    // tests. So the filter fails these steps, loudly.
+    if (test_filter != null) test_step.dependOn(&b.addFail("-Dtest-filter is only for the single test-* steps; test and ci always run every test").step);
+    test_step.dependOn(&run_lib_tests.step);
 
-    const h1_battery_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/h1_battery.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-            },
-        }),
+    const test_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "starh2", .module = starh2_mod },
+        .{ .name = "starh2_h2_client", .module = h2_client_mod },
+        .{ .name = "zio", .module = zio_dep.module("zio") },
+        .{ .name = "tls", .module = tls_mod },
+    };
+    // A starh2 with the test hooks on in every optimize mode (as
+    // `lib_test_mod`), and an h2 client module over that same starh2, so a
+    // binary that takes it holds one starh2.
+    const observe_starh2_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "zio", .module = zio_dep.module("zio") },
+        },
     });
-    const run_h1_battery = b.addRunArtifact(h1_battery_tests);
-    run_h1_battery.setCwd(b.path("."));
-    run_h1_battery.has_side_effects = true;
-    const h1_battery_step = b.step("test-h1-battery", "Run HTTP/1.1 edge-channel battery");
-    h1_battery_step.dependOn(&run_h1_battery.step);
+    attachStarh2Options(b, observe_starh2_mod, true, zio_scheduling, .none);
+    linkBrotliEnc(observe_starh2_mod, brotli_dep, brotli_enc);
+    const observe_h2_client_mod = b.createModule(.{
+        .root_source_file = b.path("src/h2_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "starh2", .module = observe_starh2_mod }},
+    });
+    const observe_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "starh2", .module = observe_starh2_mod },
+        .{ .name = "starh2_h2_client", .module = observe_h2_client_mod },
+        .{ .name = "zio", .module = zio_dep.module("zio") },
+        .{ .name = "tls", .module = tls_mod },
+    };
 
-    const limits_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/limits.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_limits_tests = b.addRunArtifact(limits_tests);
-
-    const interop_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/interop.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-            },
-        }),
-    });
-    const run_interop_tests = b.addRunArtifact(interop_tests);
-
-    const regression_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/regressions.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-            },
-        }),
-    });
-    const run_regression_tests = b.addRunArtifact(regression_tests);
-
-    const compression_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/compression.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    linkBrotliDec(compression_tests.root_module, brotli_dep, brotli_dec);
-    const run_compression_tests = b.addRunArtifact(compression_tests);
-    const compression_step = b.step("test-compression", "Run compression gates only");
-    compression_step.dependOn(&run_compression_tests.step);
-
-    const lifecycle_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/lifecycle.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_lifecycle_tests = b.addRunArtifact(lifecycle_tests);
-    const lifecycle_step = b.step("test-lifecycle", "Run lifecycle gates only");
-    lifecycle_step.dependOn(&run_lifecycle_tests.step);
-
-    const teardown_traps = b.addExecutable(.{
-        .name = "teardown-traps",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/teardown_traps.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_double_finalize_trap = b.addRunArtifact(teardown_traps);
-    run_double_finalize_trap.addArg("double-finalize");
-    run_double_finalize_trap.addCheck(.{ .expect_stderr_match = "handler slot finalized 2 times" });
-    run_double_finalize_trap.has_side_effects = true;
-    const run_sweep_lock_trap = b.addRunArtifact(teardown_traps);
-    run_sweep_lock_trap.addArg("sweep-lock");
-    run_sweep_lock_trap.addCheck(.{ .expect_stderr_match = "session lock acquired during shutdownHandlers" });
-    run_sweep_lock_trap.has_side_effects = true;
-    const run_sweep_lock_session_trap = b.addRunArtifact(teardown_traps);
-    run_sweep_lock_session_trap.addArg("sweep-lock-session");
-    run_sweep_lock_session_trap.addCheck(.{ .expect_stderr_match = "session lock acquired during shutdownHandlers" });
-    run_sweep_lock_session_trap.has_side_effects = true;
-    const run_unlocked_sweep_trap = b.addRunArtifact(teardown_traps);
-    run_unlocked_sweep_trap.addArg("unlocked-sweep");
-    run_unlocked_sweep_trap.addCheck(.{ .expect_stderr_match = "session lock not held at wakeHandlerWaiters" });
-    run_unlocked_sweep_trap.has_side_effects = true;
-    const run_conservation_trap = b.addRunArtifact(teardown_traps);
-    run_conservation_trap.addArg("conservation");
-    run_conservation_trap.addCheck(.{ .expect_stderr_match = "slot conservation: claimed=1 finalized=0 rolled_back=0" });
-    run_conservation_trap.has_side_effects = true;
-    const run_deinit_live_trap = b.addRunArtifact(teardown_traps);
-    run_deinit_live_trap.addArg("deinit-live");
-    run_deinit_live_trap.addCheck(.{ .expect_stderr_match = "deinit with live_handlers=1" });
-    run_deinit_live_trap.has_side_effects = true;
-    const run_error_path_freeze_trap = b.addRunArtifact(teardown_traps);
-    run_error_path_freeze_trap.addArg("error-path-freeze");
-    run_error_path_freeze_trap.addCheck(.{ .expect_stderr_match = "error-path freeze ok" });
-    run_error_path_freeze_trap.expectExitCode(0);
-    run_error_path_freeze_trap.has_side_effects = true;
-    const run_r158_parked_trap = b.addRunArtifact(teardown_traps);
-    run_r158_parked_trap.addArg("r158-parked");
-    run_r158_parked_trap.addCheck(.{ .expect_stderr_match = "r158 parked enroll ok" });
-    run_r158_parked_trap.addCheck(.{ .expect_stderr_match = "reaper-stuck absent" });
-    run_r158_parked_trap.expectExitCode(0);
-    run_r158_parked_trap.has_side_effects = true;
-    lifecycle_step.dependOn(&run_double_finalize_trap.step);
-    lifecycle_step.dependOn(&run_sweep_lock_trap.step);
-    lifecycle_step.dependOn(&run_sweep_lock_session_trap.step);
-    lifecycle_step.dependOn(&run_unlocked_sweep_trap.step);
-    lifecycle_step.dependOn(&run_conservation_trap.step);
-    lifecycle_step.dependOn(&run_deinit_live_trap.step);
-    lifecycle_step.dependOn(&run_error_path_freeze_trap.step);
-    lifecycle_step.dependOn(&run_r158_parked_trap.step);
-
-    const backend_parity_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/backend_parity.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_backend_parity_tests = b.addRunArtifact(backend_parity_tests);
-    const backend_parity_step = b.step("test-backend-parity", "Run std.Io backend parity and wakeup gates");
-    backend_parity_step.dependOn(&run_backend_parity_tests.step);
-
-    const live_exact_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/live_exact.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_live_exact_tests = b.addRunArtifact(live_exact_tests);
-
-    const writer_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/writer.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_writer_tests = b.addRunArtifact(writer_tests);
-
-    const scheduler_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/scheduler.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-            },
-        }),
-    });
-    const run_scheduler_tests = b.addRunArtifact(scheduler_tests);
-
-    const deadline_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/deadlines.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_deadline_tests = b.addRunArtifact(deadline_tests);
-    const deadline_step = b.step("test-deadlines", "Run actor-deadline heap gates");
-    deadline_step.dependOn(&run_deadline_tests.step);
-
-    const placement_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/placement.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_placement_tests = b.addRunArtifact(placement_tests);
-    const balance_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/balance.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_balance_tests = b.addRunArtifact(balance_tests);
-    const drain_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/drain.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_drain_tests = b.addRunArtifact(drain_tests);
-    const tls_backpressure_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/tls_backpressure.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_tls_backpressure_tests = b.addRunArtifact(tls_backpressure_tests);
-    const placement_step = b.step("test-placement", "Run spawn placement and connection balancer gates (meaningful under -Dzio-scheduling=pinned)");
-    placement_step.dependOn(&run_placement_tests.step);
-    placement_step.dependOn(&run_balance_tests.step);
-    placement_step.dependOn(&run_drain_tests.step);
-    placement_step.dependOn(&run_tls_backpressure_tests.step);
-
-    const handshake_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/handshake.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_handshake_tests = b.addRunArtifact(handshake_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_handshake_tests.setCwd(b.path("."));
-    const handshake_step = b.step("test-handshake", "Run the TLS handshake timeout gate");
-    handshake_step.dependOn(&run_handshake_tests.step);
-
-    const tls_preface_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/tls_preface.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_tls_preface_tests = b.addRunArtifact(tls_preface_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_tls_preface_tests.setCwd(b.path("."));
-    const tls_preface_step = b.step("test-tls-preface", "Run the TLS server-preface-first gates");
-    tls_preface_step.dependOn(&run_tls_preface_tests.step);
-
-    // A run of only some tests of the steps that take it (the 0.17 test
-    // runner takes no filter at run time): `./zb build test-hardening
-    // -Dtest-filter=tail`. `test` and `ci` refuse it (see `test_step`).
-    const test_filter = b.option([]const u8, "test-filter", "test-hardening and test-goaway-delivery: only the tests whose name contains this");
-    const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
-    const goaway_delivery_tests = b.addTest(.{
-        .filters = test_filters,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/goaway_delivery.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_goaway_delivery_tests = b.addRunArtifact(goaway_delivery_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_goaway_delivery_tests.setCwd(b.path("."));
-    const goaway_delivery_step = b.step("test-goaway-delivery", "Run the GOAWAY delivery gates (connection error and graceful shutdown)");
-    goaway_delivery_step.dependOn(&run_goaway_delivery_tests.step);
-
-    const ack_channel_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/ack_channel.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_ack_channel_tests = b.addRunArtifact(ack_channel_tests);
-    const ack_channel_step = b.step("test-ack-channel", "Run the h2c write-ack channel bound gate (t-3561)");
-    ack_channel_step.dependOn(&run_ack_channel_tests.step);
-
-    const slot_reuse_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/slot_reuse.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_slot_reuse_tests = b.addRunArtifact(slot_reuse_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_slot_reuse_tests.setCwd(b.path("."));
-    const slot_reuse_step = b.step("test-slot-reuse", "Run the connection slot gates (reuse, ordering, boot allocator calls, dirty slots, shutdown)");
-    slot_reuse_step.dependOn(&run_slot_reuse_tests.step);
-
-    const outbound_memory_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/outbound_memory.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_outbound_memory_tests = b.addRunArtifact(outbound_memory_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_outbound_memory_tests.setCwd(b.path("."));
-    const outbound_memory_step = b.step("test-outbound-memory", "Run the outbound memory gates (write-pool backpressure, header blocks cut into CONTINUATION frames)");
-    outbound_memory_step.dependOn(&run_outbound_memory_tests.step);
-
-    const outbound_budget_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/outbound_budget.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_outbound_budget_tests = b.addRunArtifact(outbound_budget_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_outbound_budget_tests.setCwd(b.path("."));
-    const outbound_budget_step = b.step("test-outbound-budget", "Run the connection outbound budget gates (a full budget parks a writer in arrival order; the server cap refuses; an inline job waits)");
-    outbound_budget_step.dependOn(&run_outbound_budget_tests.step);
-
-    // t-3567: TLS bare flush barriers against a held writer. Its own step so
-    // it can be run alone (also in a release-fast observe build); `test` runs it.
-    const t3567_tests = b.addTest(.{
-        .name = "t3567",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/t3567_tls_barriers.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_t3567_tests = b.addRunArtifact(t3567_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_t3567_tests.setCwd(b.path("."));
-    const t3567_step = b.step("test-t3567", "Run the t-3567 gate: bare flush barriers against a held writer wait for room on h2c and TLS");
-    t3567_step.dependOn(&run_t3567_tests.step);
+    for (test_steps) |s| _ = b.step(s[0], s[1]);
+    for (test_binaries) |t| {
+        const bin = b.addTest(.{
+            .name = t.file,
+            .filters = test_filters,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("tests/{s}.zig", .{t.file})),
+                .target = target,
+                .optimize = optimize,
+                .imports = if (t.observe) observe_imports else test_imports,
+            }),
+        });
+        if (t.brotli_dec) linkBrotliDec(bin.root_module, brotli_dep, brotli_dec);
+        const run = b.addRunArtifact(bin);
+        run.setCwd(b.path("."));
+        run.has_side_effects = t.always_run;
+        if (t.step) |name| namedStep(b, name).dependOn(&run.step);
+        if (t.in_test) test_step.dependOn(&run.step);
+    }
+    inline for (.{
+        .{ "teardown-traps", "tests/teardown_traps.zig", "test-lifecycle", &teardown_trap_cases },
+        .{ "shutdown-child", "tests/shutdown_child.zig", "test-shutdown", &shutdown_child_cases },
+    }) |child| {
+        const exe = b.addExecutable(.{
+            .name = child[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(child[1]),
+                .target = target,
+                .optimize = optimize,
+                .imports = test_imports,
+            }),
+        });
+        addChildCases(b, exe, child[2], test_step, child[3]);
+    }
 
     // The HTTP/1.1 TLS transport witness (DST stage 1,
     // `tests/dst_tls_lifecycle.zig`). Two builds of the same source: the
@@ -785,592 +699,6 @@ pub fn build(b: *std.Build) void {
     dst_transport_run.stdio = .inherit;
     const dst_transport_step = b.step("dst-transport", "HTTP/1.1 TLS transport witness: the control passes every enumerated and seeded case; the mutant without h1AckSink fails UnconsumedTlsAck and replays identically twice");
     dst_transport_step.dependOn(&dst_transport_run.step);
-
-    // t-3794: the h2c WritePump settles a failed batch by the bytes the
-    // socket accepted. Its own step so it can be run alone; `test` runs it.
-    const h2c_settle_tests = b.addTest(.{
-        .name = "h2c_settle",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/h2c_settle.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_h2c_settle_tests = b.addRunArtifact(h2c_settle_tests);
-    const h2c_settle_step = b.step("test-h2c-settle", "Run the t-3794 gate: a failed h2c batch acks ok the chunks the socket accepted in full");
-    h2c_settle_step.dependOn(&run_h2c_settle_tests.step);
-
-    // t-3807: a record that fails to decrypt while the TLS pump holds a
-    // chunk, on h2 and HTTP/1.1. Its own step so it can be run alone; `test`
-    // runs it.
-    const tls_decrypt_error_tests = b.addTest(.{
-        .name = "tls_decrypt_error",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/tls_decrypt_error.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_tls_decrypt_error_tests = b.addRunArtifact(tls_decrypt_error_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_tls_decrypt_error_tests.setCwd(b.path("."));
-    const tls_decrypt_error_step = b.step("test-tls-decrypt-error", "Run the t-3807 gate: a record that fails to decrypt while the TLS pump holds a chunk, on h2 and HTTP/1.1");
-    tls_decrypt_error_step.dependOn(&run_tls_decrypt_error_tests.step);
-
-    const t3562_tests = b.addTest(.{
-        .name = "t3562",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/t3562_terminal_bound.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_t3562_tests = b.addRunArtifact(t3562_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_t3562_tests.setCwd(b.path("."));
-    const t3562_step = b.step("test-t3562", "Run the t-3562 gate: terminal frames have one derived bound, and a flood past it ends with GOAWAY(ENHANCE_YOUR_CALM)");
-    t3562_step.dependOn(&run_t3562_tests.step);
-
-    // Not in `test` yet: it measures whether a Unix stream socket holds a
-    // server stall (the transport seam's step 1), on each system.
-    const unix_stall_tests = b.addTest(.{
-        .name = "unix_stall",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/unix_stall_probe.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_unix_stall_tests = b.addRunArtifact(unix_stall_tests);
-    run_unix_stall_tests.setCwd(b.path("."));
-    const unix_stall_step = b.step("test-unix-stall", "Measure whether a Unix stream socket holds a server stall (h2c and TLS, quiet and with client writes)");
-    unix_stall_step.dependOn(&run_unix_stall_tests.step);
-
-    const request_memory_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/request_memory.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_request_memory_tests = b.addRunArtifact(request_memory_tests);
-    const request_memory_step = b.step("test-request-memory", "Run the request memory gates (caps and their statuses, a header block decoded without memory, blocks coming home)");
-    request_memory_step.dependOn(&run_request_memory_tests.step);
-
-    const admission_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/admission.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_admission_tests = b.addRunArtifact(admission_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_admission_tests.setCwd(b.path("."));
-    const admission_step = b.step("test-admission", "Run the accept-loop admission gates (wait, do not refuse)");
-    admission_step.dependOn(&run_admission_tests.step);
-
-    const hardening_tests = b.addTest(.{
-        .filters = test_filters,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/hardening.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_hardening_tests = b.addRunArtifact(hardening_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_hardening_tests.setCwd(b.path("."));
-    const hardening_step = b.step("test-hardening", "Run the t-3759 attack gates (missing deadlines, accept errors, the descriptor boot check)");
-    hardening_step.dependOn(&run_hardening_tests.step);
-
-    const accounts_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/accounts.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_accounts_tests = b.addRunArtifact(accounts_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_accounts_tests.setCwd(b.path("."));
-    const accounts_step = b.step("test-accounts", "Run the t-3759 step 3 gates (client accounts, client identity, PROXY v2, conservation soak)");
-    accounts_step.dependOn(&run_accounts_tests.step);
-
-    const shares_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/shares.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_shares_tests = b.addRunArtifact(shares_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_shares_tests.setCwd(b.path("."));
-    const shares_step = b.step("test-shares", "Run the t-3759 step 4 gates (one attack per share-table row, the aggregate, the NAT case)");
-    shares_step.dependOn(&run_shares_tests.step);
-
-    const idle_pressure_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/idle_pressure.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_idle_pressure_tests = b.addRunArtifact(idle_pressure_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_idle_pressure_tests.setCwd(b.path("."));
-    const idle_pressure_step = b.step("test-idle-pressure", "Run the t-3759 step 8 gates (idle limit under connection pressure: h2c, TLS h2; HTTP/1.1's wait for the next request on h1c and TLS)");
-    idle_pressure_step.dependOn(&run_idle_pressure_tests.step);
-
-    const stats_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/stats.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_stats_tests = b.addRunArtifact(stats_tests);
-    run_stats_tests.setCwd(b.path("."));
-    const stats_step = b.step("test-stats", "Run the t-3759 step 9b gate (Server.stats(): the stream, task-handler and connection bound counters, and the client and route share refusals)");
-    stats_step.dependOn(&run_stats_tests.step);
-
-    // The watchdog gate reads the watchdog's own counters, which are test
-    // hooks: it gets a starh2 built with them on in every optimize mode (as
-    // `lib_test_mod`), and an h2 client module over that same starh2, so the
-    // binary holds one starh2. The test does not compile without the hooks,
-    // so it cannot skip.
-    const observe_starh2_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "tls", .module = tls_mod },
-            .{ .name = "zio", .module = zio_dep.module("zio") },
-        },
-    });
-    attachStarh2Options(b, observe_starh2_mod, true, zio_scheduling, .none);
-    linkBrotliEnc(observe_starh2_mod, brotli_dep, brotli_enc);
-    const observe_h2_client_mod = b.createModule(.{
-        .root_source_file = b.path("src/h2_client.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "starh2", .module = observe_starh2_mod }},
-    });
-    const observe_imports: []const std.Build.Module.Import = &.{
-        .{ .name = "starh2", .module = observe_starh2_mod },
-        .{ .name = "starh2_h2_client", .module = observe_h2_client_mod },
-        .{ .name = "zio", .module = zio_dep.module("zio") },
-        .{ .name = "tls", .module = tls_mod },
-    };
-    const watchdog_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/watchdog.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = observe_imports,
-        }),
-    });
-    const run_watchdog_tests = b.addRunArtifact(watchdog_tests);
-    run_watchdog_tests.setCwd(b.path("."));
-    const watchdog_step = b.step("test-watchdog", "Run the t-3760 executor watchdog gate (a spinning handler is reported once with its route; a yielding handler and an idle server are not)");
-    watchdog_step.dependOn(&run_watchdog_tests.step);
-
-    const protocol_work_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/protocol_work.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_protocol_work_tests = b.addRunArtifact(protocol_work_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_protocol_work_tests.setCwd(b.path("."));
-    const protocol_work_step = b.step("test-protocol-work", "Run the t-3759 step 6 gates (bodyless DATA floods, the 1-byte flood, a browser-like load, padding, parked leases released on RST, the parked wait limit, RST_STREAM NO_ERROR after an early response)");
-    protocol_work_step.dependOn(&run_protocol_work_tests.step);
-
-    const h1_linger_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/h1_linger.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_h1_linger_tests = b.addRunArtifact(h1_linger_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_h1_linger_tests.setCwd(b.path("."));
-    const h1_linger_step = b.step("test-h1-linger", "Run the HTTP/1.1 lingering-close gates (t-3883): no RST over a refused body, the idle and total bounds, no linger without unread input");
-    h1_linger_step.dependOn(&run_h1_linger_tests.step);
-
-    const iowq_bound_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/iowq_bound.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_iowq_bound_tests = b.addRunArtifact(iowq_bound_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_iowq_bound_tests.setCwd(b.path("."));
-    const iowq_bound_step = b.step("test-iowq-bound", "Run the io-wq bound gate (t-3887, Linux io_uring): half-closed TLS HTTP/2 clients that never read hold no kernel thread past the bound");
-    iowq_bound_step.dependOn(&run_iowq_bound_tests.step);
-
-    const routes_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/routes.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_routes_tests = b.addRunArtifact(routes_tests);
-    // Reads testdata/cert.pem and key.pem relative to the repo root.
-    run_routes_tests.setCwd(b.path("."));
-    const routes_step = b.step("test-routes", "Run the t-3759 step 5 gates (route shares under pressure: the broken route, the hot route at idle, bytes, compression, boot)");
-    routes_step.dependOn(&run_routes_tests.step);
-
-    const shutdown_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/shutdown.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_shutdown_tests = b.addRunArtifact(shutdown_tests);
-    const shutdown_step = b.step("test-shutdown", "Run the shutdown contract gates (serve waits for handlers and reports them; deinit and accounting checks)");
-    shutdown_step.dependOn(&run_shutdown_tests.step);
-    // The cases a test process cannot survive run in a child process of
-    // their own, checked on what they print.
-    const shutdown_child = b.addExecutable(.{
-        .name = "shutdown-child",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/shutdown_child.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "starh2_h2_client", .module = h2_client_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-                .{ .name = "tls", .module = tls_mod },
-            },
-        }),
-    });
-    const run_shutdown_stuck = b.addRunArtifact(shutdown_child);
-    run_shutdown_stuck.addArg("stuck");
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "shutdown report 1: after" });
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "every connection has asked its handlers to cancel, 1 task handlers in all; still running: 1 (" });
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "per task route: GET /stuck 1" });
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "shutdown report 2: 1 task handlers" });
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "shutdown report 4: still waiting" });
-    run_shutdown_stuck.addCheck(.{ .expect_stderr_match = "child: serve still waiting for the stuck handler" });
-    run_shutdown_stuck.expectExitCode(0);
-    run_shutdown_stuck.has_side_effects = true;
-    const run_shutdown_deinit = b.addRunArtifact(shutdown_child);
-    run_shutdown_deinit.addArg("deinit-live");
-    run_shutdown_deinit.addCheck(.{ .expect_stderr_match = "Server.deinit: task handlers (task_handlers) is 1, expected 0" });
-    run_shutdown_deinit.addCheck(.{ .expect_stderr_match = "freeing nothing, leaking the server" });
-    run_shutdown_deinit.addCheck(.{ .expect_stderr_match = "child: deinit returned with 1 task handlers live" });
-    run_shutdown_deinit.addCheck(.{ .expect_stderr_match = "child: request memory still live after deinit" });
-    run_shutdown_deinit.expectExitCode(0);
-    run_shutdown_deinit.has_side_effects = true;
-    const run_shutdown_deinit_idle = b.addRunArtifact(shutdown_child);
-    run_shutdown_deinit_idle.addArg("deinit-idle");
-    run_shutdown_deinit_idle.addCheck(.{ .expect_stderr_match = "Server.deinit: serve has not returned" });
-    run_shutdown_deinit_idle.addCheck(.{ .expect_stderr_match = "freeing nothing, leaking the server" });
-    run_shutdown_deinit_idle.addCheck(.{ .expect_stderr_match = "child: served a request after deinit" });
-    run_shutdown_deinit_idle.expectExitCode(0);
-    run_shutdown_deinit_idle.has_side_effects = true;
-    const run_shutdown_underflow = b.addRunArtifact(shutdown_child);
-    run_shutdown_underflow.addArg("underflow");
-    run_shutdown_underflow.addCheck(.{ .expect_stderr_match = "accounting underflow: a release of 1 from active_streams found 0" });
-    run_shutdown_underflow.addCheck(.{ .expect_stderr_match = "accounting underflow: a release of 7 from outbound_bytes found 0" });
-    run_shutdown_underflow.addCheck(.{ .expect_stderr_match = "child: active_streams=0 outbound_bytes=0 underflows=2" });
-    run_shutdown_underflow.expectExitCode(0);
-    run_shutdown_underflow.has_side_effects = true;
-    shutdown_step.dependOn(&run_shutdown_stuck.step);
-    shutdown_step.dependOn(&run_shutdown_deinit.step);
-    shutdown_step.dependOn(&run_shutdown_deinit_idle.step);
-    shutdown_step.dependOn(&run_shutdown_underflow.step);
-    const run_accounts_underflow = b.addRunArtifact(shutdown_child);
-    run_accounts_underflow.addArg("accounts-underflow");
-    run_accounts_underflow.addCheck(.{ .expect_stderr_match = "client account underflow: a release of 1 from streams found 0; refused, count kept (1 refused so far)" });
-    run_accounts_underflow.addCheck(.{ .expect_stderr_match = "client account: a reference to record 0 generation 0 found generation 1; skipped (1 so far)" });
-    run_accounts_underflow.addCheck(.{ .expect_stderr_match = "client account: a reference to record 0 generation 0 found generation 1; skipped (3 so far)" });
-    run_accounts_underflow.addCheck(.{ .expect_stderr_match = "child: accounts underflows=1 stale=3 removals=1 full_after_two=true b.streams=1 b.holders=1" });
-    run_accounts_underflow.expectExitCode(0);
-    run_accounts_underflow.has_side_effects = true;
-    shutdown_step.dependOn(&run_accounts_underflow.step);
-    accounts_step.dependOn(&run_accounts_underflow.step);
-    const run_accounts_race = b.addRunArtifact(shutdown_child);
-    run_accounts_race.addArg("accounts-release-race");
-    run_accounts_race.addCheck(.{ .expect_stderr_match = "child: release race same_record=true after_locked=1 b.live=true b.holders=2 stale=3 underflows=0 removals=1" });
-    run_accounts_race.expectExitCode(0);
-    run_accounts_race.has_side_effects = true;
-    shutdown_step.dependOn(&run_accounts_race.step);
-    accounts_step.dependOn(&run_accounts_race.step);
-    const run_accounts_quarantine = b.addRunArtifact(shutdown_child);
-    run_accounts_quarantine.addArg("accounts-quarantine");
-    run_accounts_quarantine.addCheck(.{ .expect_stderr_match = "with connections = 1, streams = 1; record quarantined" });
-    run_accounts_quarantine.addCheck(.{ .expect_stderr_match = "child: quarantine live=0 quarantined=1 removals=1" });
-    run_accounts_quarantine.expectExitCode(0);
-    run_accounts_quarantine.has_side_effects = true;
-    shutdown_step.dependOn(&run_accounts_quarantine.step);
-    accounts_step.dependOn(&run_accounts_quarantine.step);
-    const run_proxy_trusted_range = b.addRunArtifact(shutdown_child);
-    run_proxy_trusted_range.addArg("proxy-trusted-range");
-    run_proxy_trusted_range.addCheck(.{ .expect_stderr_match = "endpoint 0: the trusted PROXY source range ::/0 holds every IPv4-mapped address (::ffff:0:0/96) without being one of them" });
-    run_proxy_trusted_range.addCheck(.{ .expect_stderr_match = "list the IPv4 range (for example 192.0.2.0/24) or the mapped range (::ffff:192.0.2.0/120) explicitly" });
-    run_proxy_trusted_range.addCheck(.{ .expect_stderr_match = "child: trusted range ::/0 ProxyTrustedRangeHoldsIpv4" });
-    run_proxy_trusted_range.expectExitCode(0);
-    run_proxy_trusted_range.has_side_effects = true;
-    shutdown_step.dependOn(&run_proxy_trusted_range.step);
-    accounts_step.dependOn(&run_proxy_trusted_range.step);
-    const run_accounts_charge_race = b.addRunArtifact(shutdown_child);
-    run_accounts_charge_race.addArg("accounts-charge-race");
-    run_accounts_charge_race.addCheck(.{ .expect_stderr_match = "child: charge race same_record=true b.streams=0 b.request_bytes=10 stale=2 underflows=0" });
-    run_accounts_charge_race.expectExitCode(0);
-    run_accounts_charge_race.has_side_effects = true;
-    shutdown_step.dependOn(&run_accounts_charge_race.step);
-    accounts_step.dependOn(&run_accounts_charge_race.step);
-    const run_accounts_generation_wrap = b.addRunArtifact(shutdown_child);
-    run_accounts_generation_wrap.addArg("accounts-generation-wrap");
-    run_accounts_generation_wrap.addCheck(.{ .expect_stderr_match = "client table: record 0 retired: its generation would wrap" });
-    run_accounts_generation_wrap.addCheck(.{ .expect_stderr_match = "child: generation wrap cycles=2 b.acquired=false b.live=false stale=1 insert_failures=2" });
-    run_accounts_generation_wrap.expectExitCode(0);
-    run_accounts_generation_wrap.has_side_effects = true;
-    shutdown_step.dependOn(&run_accounts_generation_wrap.step);
-    accounts_step.dependOn(&run_accounts_generation_wrap.step);
-    const run_route_share_boot = b.addRunArtifact(shutdown_child);
-    run_route_share_boot.addArg("route-share-boot");
-    run_route_share_boot.addCheck(.{ .expect_stderr_match = "route GET /1: its task_handlers share 456 is below a client's share 512: one client may hold more of it than this route" });
-    run_route_share_boot.addCheck(.{ .expect_stderr_match = "route GET /9: its compression share 15 is below a client's share 16" });
-    run_route_share_boot.addCheck(.{ .expect_stderr_match = "route POST /upload: its request_bytes share 268435457 is above the server's limit 268435456" });
-    run_route_share_boot.addCheck(.{ .expect_stderr_match = "route GET /off: its compression share is 0: the route would be refused everything under pressure" });
-    run_route_share_boot.addCheck(.{ .expect_stderr_match = "child: route share boot nine=456 over=RouteShareAboveServerLimit zero=RouteShareZero" });
-    run_route_share_boot.expectExitCode(0);
-    run_route_share_boot.has_side_effects = true;
-    shutdown_step.dependOn(&run_route_share_boot.step);
-    routes_step.dependOn(&run_route_share_boot.step);
-    const run_route_underflow = b.addRunArtifact(shutdown_child);
-    run_route_underflow.addArg("route-underflow");
-    run_route_underflow.addCheck(.{ .expect_stderr_match = "route account underflow: a release of 1 from task_handlers of GET /r found 0; refused, count kept (1 refused so far)" });
-    run_route_underflow.addCheck(.{ .expect_stderr_match = "route account underflow: a release of 2 from compression of GET /r found 0; refused, count kept (2 refused so far)" });
-    run_route_underflow.addCheck(.{ .expect_stderr_match = "route accounts: 2 refused releases over the server's life" });
-    run_route_underflow.addCheck(.{ .expect_stderr_match = "child: route underflow task_handlers=0 compression=0 underflows=2 clean=false" });
-    run_route_underflow.expectExitCode(0);
-    run_route_underflow.has_side_effects = true;
-    shutdown_step.dependOn(&run_route_underflow.step);
-    routes_step.dependOn(&run_route_underflow.step);
-    const run_route_table_mismatch = b.addRunArtifact(shutdown_child);
-    run_route_table_mismatch.addArg("route-table-mismatch");
-    run_route_table_mismatch.addCheck(.{ .expect_stderr_match = "child: route table built from its list: true, from the other: false" });
-    run_route_table_mismatch.addCheck(.{ .expect_stderr_match = "route accounts: a route of a list of 2 routes, but the table was built from another list of 2" });
-    run_route_table_mismatch.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
-    run_route_table_mismatch.has_side_effects = true;
-    shutdown_step.dependOn(&run_route_table_mismatch.step);
-    routes_step.dependOn(&run_route_table_mismatch.step);
-    const run_route_table_not_task = b.addRunArtifact(shutdown_child);
-    run_route_table_not_task.addArg("route-table-not-task");
-    run_route_table_not_task.addCheck(.{ .expect_stderr_match = "child: route 0 is record 0" });
-    run_route_table_not_task.addCheck(.{ .expect_stderr_match = "route accounts: route 1 of 2 is not a task route" });
-    run_route_table_not_task.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
-    run_route_table_not_task.has_side_effects = true;
-    shutdown_step.dependOn(&run_route_table_not_task.step);
-    routes_step.dependOn(&run_route_table_not_task.step);
-    // The rate-limited lines' last burst reaches output (t-3900): from the
-    // once-a-second flush while the server runs, and from `serve`'s last
-    // flush at shutdown. The orphan line names its route and the counts.
-    const run_refusal_tail = b.addRunArtifact(shutdown_child);
-    run_refusal_tail.addArg("refusal-tail");
-    run_refusal_tail.addCheck(.{ .expect_stderr_match = "over its share under pressure), endpoint 0 (h1c) client_identity=.peer (0 more since the last report)" });
-    run_refusal_tail.addCheck(.{ .expect_stderr_match = "refused clients (share or start rate): 1 more since the last report" });
-    run_refusal_tail.addCheck(.{ .expect_stderr_match = "child: refusal tail refusals=2, server still running" });
-    run_refusal_tail.expectExitCode(0);
-    run_refusal_tail.has_side_effects = true;
-    shutdown_step.dependOn(&run_refusal_tail.step);
-    stats_step.dependOn(&run_refusal_tail.step);
-    const run_refusal_tail_shutdown = b.addRunArtifact(shutdown_child);
-    run_refusal_tail_shutdown.addArg("refusal-tail-shutdown");
-    run_refusal_tail_shutdown.addCheck(.{ .expect_stderr_match = "refused clients (share or start rate): 1 more since the last report" });
-    run_refusal_tail_shutdown.addCheck(.{ .expect_stderr_match = "child: refusal tail at shutdown refusals=2" });
-    run_refusal_tail_shutdown.expectExitCode(0);
-    run_refusal_tail_shutdown.has_side_effects = true;
-    shutdown_step.dependOn(&run_refusal_tail_shutdown.step);
-    stats_step.dependOn(&run_refusal_tail_shutdown.step);
-    const run_orphan_line = b.addRunArtifact(shutdown_child);
-    run_orphan_line.addArg("orphan-line");
-    run_orphan_line.addCheck(.{ .expect_stderr_match = "handler of GET /orphan still running " });
-    run_orphan_line.addCheck(.{ .expect_stderr_match = " ms after dispatch when its connection ended; orphans now: 1 on this route, 1 on the server (0 more since the last report)" });
-    run_orphan_line.addCheck(.{ .expect_stderr_match = "handlers orphaned: 2 more since the last report" });
-    run_orphan_line.addCheck(.{ .expect_stderr_match = "child: orphan line orphans=3 GET /orphan=3 oldest_ms>=3000=true" });
-    run_orphan_line.expectExitCode(0);
-    run_orphan_line.has_side_effects = true;
-    shutdown_step.dependOn(&run_orphan_line.step);
-    stats_step.dependOn(&run_orphan_line.step);
-    // Orphans made during the drain: their held count prints while `serve`
-    // still waits, from the flush ticker that lives through the drain. The
-    // check is the total the child saw logged, not one split of it between
-    // lines, which timing can change (t-3933). The split case forces a
-    // second line and still totals three.
-    inline for (.{ "orphan-drain", "orphan-drain-split" }) |case| {
-        const run_orphan_drain = b.addRunArtifact(shutdown_child);
-        run_orphan_drain.addArg(case);
-        run_orphan_drain.addCheck(.{ .expect_stderr_match = "handler of GET /orphan still running " });
-        run_orphan_drain.addCheck(.{ .expect_stderr_match = "child: orphan drain orphans=3 orphaned " });
-        run_orphan_drain.addCheck(.{ .expect_stderr_match = "serve returned=false" });
-        run_orphan_drain.addCheck(.{ .expect_stderr_match = "child: orphan reports: 3 of 3 orphans reported; held counts printed by a flush while serve waited: true" });
-        run_orphan_drain.expectExitCode(0);
-        run_orphan_drain.has_side_effects = true;
-        shutdown_step.dependOn(&run_orphan_drain.step);
-        stats_step.dependOn(&run_orphan_drain.step);
-    }
-    // A full orphan registry: one pass, a counted miss, an error line.
-    const run_orphan_slot_miss = b.addRunArtifact(shutdown_child);
-    run_orphan_slot_miss.addArg("orphan-slot-miss");
-    run_orphan_slot_miss.addCheck(.{ .expect_stderr_match = "orphan registry: no free slot of 1 for an orphan of no task route (HTTP/2 404 or 405); its age is left out of the oldest orphan's age (1 misses so far)" });
-    run_orphan_slot_miss.addCheck(.{ .expect_stderr_match = "child: orphan slot miss first_slot=0 second_slot=null misses=1 orphaned=2 oldest_start=100" });
-    run_orphan_slot_miss.expectExitCode(0);
-    run_orphan_slot_miss.has_side_effects = true;
-    shutdown_step.dependOn(&run_orphan_slot_miss.step);
-    stats_step.dependOn(&run_orphan_slot_miss.step);
-
-    const test_step = b.step("test", "Run unit and integration tests");
-    // `-Dtest-filter` narrows the hardening and GOAWAY binaries, and `test`
-    // (so `ci` too) runs those same binaries: a filtered `ci` would report
-    // green on a few tests. So the filter fails these steps, loudly.
-    if (test_filter != null) test_step.dependOn(&b.addFail("-Dtest-filter is only for test-hardening and test-goaway-delivery; test and ci always run every test").step);
-    test_step.dependOn(&run_lib_tests.step);
-    test_step.dependOn(&run_protocol_tests.step);
-    test_step.dependOn(&run_h1_battery.step);
-    test_step.dependOn(&run_limits_tests.step);
-    test_step.dependOn(&run_interop_tests.step);
-    test_step.dependOn(&run_regression_tests.step);
-    test_step.dependOn(lifecycle_step);
-    test_step.dependOn(&run_backend_parity_tests.step);
-    test_step.dependOn(&run_live_exact_tests.step);
-    test_step.dependOn(&run_writer_tests.step);
-    test_step.dependOn(&run_scheduler_tests.step);
-    test_step.dependOn(&run_compression_tests.step);
-    test_step.dependOn(&run_deadline_tests.step);
-    test_step.dependOn(&run_placement_tests.step);
-    test_step.dependOn(&run_handshake_tests.step);
-    test_step.dependOn(&run_tls_preface_tests.step);
-    test_step.dependOn(&run_goaway_delivery_tests.step);
-    test_step.dependOn(&run_ack_channel_tests.step);
-    test_step.dependOn(&run_admission_tests.step);
-    test_step.dependOn(&run_hardening_tests.step);
-    test_step.dependOn(&run_accounts_tests.step);
-    test_step.dependOn(&run_shares_tests.step);
-    test_step.dependOn(&run_idle_pressure_tests.step);
-    test_step.dependOn(&run_watchdog_tests.step);
-    test_step.dependOn(&run_stats_tests.step);
-    test_step.dependOn(&run_routes_tests.step);
-    test_step.dependOn(&run_protocol_work_tests.step);
-    test_step.dependOn(&run_h1_linger_tests.step);
-    test_step.dependOn(&run_iowq_bound_tests.step);
-    test_step.dependOn(shutdown_step);
-    test_step.dependOn(&run_slot_reuse_tests.step);
-    test_step.dependOn(&run_request_memory_tests.step);
-    test_step.dependOn(&run_outbound_memory_tests.step);
-    test_step.dependOn(&run_outbound_budget_tests.step);
-    test_step.dependOn(&run_t3567_tests.step);
-    test_step.dependOn(&run_h2c_settle_tests.step);
-    test_step.dependOn(&run_tls_decrypt_error_tests.step);
-    test_step.dependOn(&run_t3562_tests.step);
-
-    const test_exact_step = b.step("test-exact", "Run live_exact gates only");
-    test_exact_step.dependOn(&run_live_exact_tests.step);
 
     // Fuzz targets (selectable)
     inline for (.{ "frame", "hpack", "session" }) |name| {
@@ -1876,12 +1204,6 @@ pub fn build(b: *std.Build) void {
         run.setCwd(b.path("."));
         run.has_side_effects = true;
         run.stdio = .inherit;
-        const tsan_imports: []const std.Build.Module.Import = &.{
-            .{ .name = "starh2", .module = starh2_mod },
-            .{ .name = "starh2_h2_client", .module = h2_client_mod },
-            .{ .name = "zio", .module = zio_dep.module("zio") },
-            .{ .name = "tls", .module = tls_mod },
-        };
         const canary = b.addTest(.{
             .name = "tsan_canary",
             .root_module = b.createModule(.{
@@ -1889,7 +1211,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .sanitize_thread = true,
-                .imports = tsan_imports,
+                .imports = test_imports,
             }),
         });
         run.addArg("--canary");
@@ -1906,7 +1228,7 @@ pub fn build(b: *std.Build) void {
         };
         // The executor watchdog: an OS thread reading every executor's
         // activity while handlers run. Its test needs the test hooks, so it
-        // takes the observe-on starh2 (see `test-watchdog`).
+        // takes the observe-on starh2, as in `test_binaries`.
         {
             const t = b.addTest(.{
                 .name = "watchdog",
@@ -1929,7 +1251,7 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                     .sanitize_thread = true,
-                    .imports = tsan_imports,
+                    .imports = test_imports,
                 }),
             });
             run.addArgs(&.{ "--bin", name });
@@ -1948,8 +1270,8 @@ pub fn build(b: *std.Build) void {
     ci_step.dependOn(test_step);
     // Placement and balancer gates; each test says what it checks under the
     // scheduling this `ci` was built with.
-    ci_step.dependOn(placement_step);
-    ci_step.dependOn(test_exact_step);
+    ci_step.dependOn(namedStep(b, "test-placement"));
+    ci_step.dependOn(namedStep(b, "test-exact"));
     ci_step.dependOn(fuzz_smoke_step);
     ci_step.dependOn(&tls_smoke_run.step);
     ci_step.dependOn(&h1_smoke_run.step);
