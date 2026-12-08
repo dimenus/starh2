@@ -322,7 +322,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     starh2.edge.connection.test_write_delay_ms = 15;
     defer starh2.edge.connection.test_write_delay_ms = 0;
 
-    const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, initial_win, .empty);
+    const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, initial_win, &.{});
     defer gpa.free(open);
     try writeAllStream(stream, open);
 
@@ -461,7 +461,7 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     defer stream.close();
     starh2.edge.connection.test_write_delay_ms = 5;
     defer starh2.edge.connection.test_write_delay_ms = 0;
-    const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, .empty);
+    const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
     try writeAllStream(stream, open);
     // SETTINGS enlarges only the per-stream send window. Raise the connection
@@ -549,7 +549,7 @@ fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: 
     defer stream.close();
     starh2.edge.connection.test_write_delay_ms = 50;
     defer starh2.edge.connection.test_write_delay_ms = 0;
-    const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, .empty);
+    const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
     try writeAllStream(stream, open);
 
@@ -609,7 +609,7 @@ fn runExactRst(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
     var stream = try peer.connect(.{});
     // Keep socket open until result received (defer close after wait).
-    const open = try h2c.buildClientHelloWindow(gpa, "/rstblock", stream_id, 256, .empty);
+    const open = try h2c.buildClientHelloWindow(gpa, "/rstblock", stream_id, 256, &.{});
     defer gpa.free(open);
     try writeAllStream(stream, open);
 
@@ -669,7 +669,6 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         handler_entered.store(false, .release);
         starh2.edge.connection.test_wire_sends.store(0, .release);
         starh2.edge.connection.test_force_wire_fail_after.store(0, .release);
-        starh2.edge.connection.test_write_fail_after = 0;
         starh2.edge.connection.test_observed_writer_fail_handled.store(false, .release);
         starh2.edge.connection.test_queue_wire_bypass.store(0, .release);
 
@@ -677,7 +676,7 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         var stream = try peer.connect(.{});
         defer stream.close();
         // Tiny stream window so handler blocks inside send after HEADERS/DATA start.
-        const open = try h2c.buildClientHelloWindow(gpa, "/wf", 1, 256, .empty);
+        const open = try h2c.buildClientHelloWindow(gpa, "/wf", 1, 256, &.{});
         defer gpa.free(open);
         try writeAllStream(stream, open);
 
@@ -745,7 +744,7 @@ fn runExactSlowConsumer(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
         defer stream.close();
-        const open = try h2c.buildClientHelloWindow(gpa, "/slow", 1, 256, .empty);
+        const open = try h2c.buildClientHelloWindow(gpa, "/slow", 1, 256, &.{});
         defer gpa.free(open);
         try writeAllStream(stream, open);
         const evt = try result_ch.waitOne(3000);
@@ -760,7 +759,7 @@ fn runExactSlowConsumer(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
         defer stream.close();
-        const open = try h2c.buildClientHelloWindow(gpa, "/ok", 1, 64 * 1024, .empty);
+        const open = try h2c.buildClientHelloWindow(gpa, "/ok", 1, 64 * 1024, &.{});
         defer gpa.free(open);
         try writeAllStream(stream, open);
         var buf: [4096]u8 = undefined;
@@ -812,7 +811,7 @@ fn runExactShutdownBlocked(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
     var stream = try peer.connect(.{});
     defer stream.close();
-    const open = try h2c.buildClientHelloWindow(gpa, "/big", 1, 256, .empty);
+    const open = try h2c.buildClientHelloWindow(gpa, "/big", 1, 256, &.{});
     defer gpa.free(open);
     try writeAllStream(stream, open);
 

@@ -475,7 +475,7 @@ const Run = struct {
 
     fn write(self: *Run, len: usize) []const u8 {
         const p = self.pump();
-        const idx = self.t.write_pool.tryRentIndex(self.g.io) orelse std.debug.panic("dst: a write was legal with the slab rented", .{});
+        const idx = self.t.write_pool.tryRentIndex() orelse std.debug.panic("dst: a write was legal with the slab rented", .{});
         @memset(self.t.out[0..len], 'x');
         var chunk = wire_pump.WireChunk{ .bytes = self.t.out[0..len], .len = len, .pool_index = idx };
         p.stampPush(&chunk);

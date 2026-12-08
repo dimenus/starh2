@@ -1786,8 +1786,7 @@ fn runTlsSmallRecords(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackH1ClientConnector();
-    try client.handshakeClientH1(&connector, rt.io());
+    try client.handshakeClientH1(rt.io());
 
     const req = "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
     for (req) |byte| {
@@ -1910,8 +1909,7 @@ fn runTlsTaskPostReuses(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackH1ClientConnector();
-    try client.handshakeClientH1(&connector, rt.io());
+    try client.handshakeClientH1(rt.io());
 
     observed.gpa = gpa;
     defer observed.deinit();
@@ -1954,8 +1952,7 @@ fn runAlpnBoth(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackBothAlpnClientConnector();
-    try client.handshakeClientAny(&connector, rt.io());
+    try client.handshakeClientAny(&.{ starh2.edge.tls_edge.alpn_h2, starh2.edge.tls_edge.alpn_http11 }, rt.io());
     const alpn = client.selectedAlpn() orelse return error.NoAlpn;
     try std.testing.expectEqualStrings("h2", alpn);
 
@@ -1996,8 +1993,7 @@ fn runAlpnH1Only(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackH1ClientConnector();
-    try client.handshakeClientH1(&connector, rt.io());
+    try client.handshakeClientH1(rt.io());
     try tlsGet200(&client);
     ts.server.requestShutdown();
     try ts.serve.join();
@@ -2022,8 +2018,7 @@ fn runAlpnNone(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackNoAlpnClientConnector();
-    try client.handshakeClientAny(&connector, rt.io());
+    try client.handshakeClientAny(&.{}, rt.io());
     try std.testing.expect(starh2.edge.tls_edge.isHttp11Alpn(client.selectedAlpn()));
     try tlsGet200(&client);
     ts.server.requestShutdown();
@@ -2198,8 +2193,7 @@ fn runZeroAllocTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var client: starh2.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    const connector = starh2.edge.tls_edge.loopbackH1ClientConnector();
-    try client.handshakeClientH1(&connector, rt.io());
+    try client.handshakeClientH1(rt.io());
     try tlsGet200(&client);
     const before = count.allocs.load(.acquire);
     var n: usize = 0;

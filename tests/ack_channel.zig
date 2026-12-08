@@ -300,8 +300,8 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
     starh2.edge.emit_batch.test_pack_small_data.store(false, .release);
     defer starh2.edge.emit_batch.test_pack_small_data.store(true, .release);
     conn_mod.test_ack_room_pauses.store(0, .release);
-    if (comptime @hasDecl(conn_mod, "test_ack_room_waits")) conn_mod.test_ack_room_waits.store(0, .release);
-    if (comptime @hasDecl(conn_mod, "test_ack_bound_refusals")) conn_mod.test_ack_bound_refusals.store(0, .release);
+    conn_mod.test_ack_room_waits.store(0, .release);
+    conn_mod.test_ack_bound_refusals.store(0, .release);
     flush_gate.store(false, .release);
     flushers_started.store(0, .release);
     defer flush_gate.store(true, .release);
@@ -350,8 +350,8 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
     starh2.test_sleep.joinThread(thread);
 
     const want = client.body_total + client.flush_total;
-    const waits: usize = if (comptime @hasDecl(conn_mod, "test_ack_room_waits")) conn_mod.test_ack_room_waits.load(.acquire) else 0;
-    const refusals: usize = if (comptime @hasDecl(conn_mod, "test_ack_bound_refusals")) conn_mod.test_ack_bound_refusals.load(.acquire) else 0;
+    const waits = conn_mod.test_ack_room_waits.load(.acquire);
+    const refusals = conn_mod.test_ack_bound_refusals.load(.acquire);
     std.debug.print("ack channel {s}: outbound={d} answered {d} of {d}, {d} DATA frames while completions were held, {d} held pops, {d} barrier waits, {d} refused pushes\n", .{ @tagName(case), outbound_bytes, client.answered(), want, frames_while_held, conn_mod.test_ack_room_pauses.load(.acquire), waits, refusals });
     if (client.err) |err| {
         std.debug.print("ack channel client failed: {s} (answered {d} of {d}, {d} while held)\n", .{ @errorName(err), client.answered(), want, answered_while_held });
@@ -367,7 +367,7 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
     try std.testing.expect(frames_while_held >= capacity / 2);
     try std.testing.expect(answered_while_held < want);
     try std.testing.expectEqual(want, client.answered());
-    if (comptime conn_mod.test_observe) {
+    if (comptime starh2.edge.test_hook.on) {
         try std.testing.expect(conn_mod.test_ack_room_pauses.load(.acquire) > 0);
         // A refused push fails the connection closed, so the client would
         // have failed already; this names the cause.

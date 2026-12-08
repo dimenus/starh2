@@ -38,9 +38,6 @@ const test_hook = @import("test_hook.zig");
 const zio = @import("zio");
 const response = @import("../http/response.zig");
 
-/// Gates the r158 `waiting` flag, so the official bench path does not
-/// store it.
-pub const observe = @import("build_options").observe;
 const dst_mutant = @import("build_options").dst_mutant;
 
 /// Coverage marks for the DST connection harness (`tools/dst-conn`), counted
@@ -77,9 +74,9 @@ pub const TicketWait = struct {
     ticket: std.atomic.Value(u64) = .init(0),
     /// Actor-written, actor-read link for tickets sharing one wire chunk.
     completion_next: std.atomic.Value(u32) = .init(no_completion_slot),
-    /// Test sequencing for r158-parked. Written only when `observe` is on
+    /// Test sequencing for r158-parked. Written only when `test_hook.on` is on
     /// (Debug, or `-Dobserve=true`). The official bench path does not store.
-    waiting: if (observe) std.atomic.Value(bool) else void = if (observe) .init(false) else {},
+    waiting: if (test_hook.on) std.atomic.Value(bool) else void = if (test_hook.on) .init(false) else {},
 };
 
 fn publishOk(slot: *TicketWait, passed: bool) void {
@@ -201,10 +198,10 @@ pub const TicketTable = struct {
     }
 
     /// Nonblocking probe: `wait` is inside `zio.select` / `event.wait`.
-    /// Observe-only: the flag is not stored when `observe` is off.
+    /// Observe-only: the flag is not stored when `test_hook.on` is off.
     pub fn isWaiting(self: *TicketTable, slot_i: u32) bool {
-        if (comptime !observe) {
-            @compileError("TicketTable.isWaiting is observe-only; waiting is not stored");
+        if (comptime !test_hook.on) {
+            @compileError("TicketTable.isWaiting is test_hook.on-only; waiting is not stored");
         } else {
             if (slot_i >= self.slots.len) return false;
             return self.slots[slot_i].waiting.load(.acquire);
@@ -212,10 +209,10 @@ pub const TicketTable = struct {
     }
 
     /// True if any slot is inside `wait`'s select / `event.wait`.
-    /// Observe-only: the flag is not stored when `observe` is off.
+    /// Observe-only: the flag is not stored when `test_hook.on` is off.
     pub fn anyWaiting(self: *const TicketTable) bool {
-        if (comptime !observe) {
-            @compileError("TicketTable.anyWaiting is observe-only; waiting is not stored");
+        if (comptime !test_hook.on) {
+            @compileError("TicketTable.anyWaiting is test_hook.on-only; waiting is not stored");
         } else {
             var i: usize = 0;
             while (i < self.slots.len) : (i += 1) {
@@ -278,8 +275,8 @@ pub const TicketTable = struct {
         if (slot_i >= self.slots.len) return error.OutOfMemory;
         const slot = &self.slots[slot_i];
         defer self.releaseReserved(slot_i);
-        if (comptime observe) slot.waiting.store(true, .release);
-        defer if (comptime observe) slot.waiting.store(false, .release);
+        if (comptime test_hook.on) slot.waiting.store(true, .release);
+        defer if (comptime test_hook.on) slot.waiting.store(false, .release);
         var canceled = false;
         var parked = false;
         if (!slot.event.isSet()) {

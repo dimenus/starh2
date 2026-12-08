@@ -208,7 +208,7 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     if (!std.mem.eql(u8, alpn, "h2")) return error.Alpn;
     var conn: tls.nonblock.Connection = .init(hs.cipher().?);
 
-    var wire = try h2c.buildClientPreface(gpa, .empty);
+    var wire = try h2c.buildClientPreface(gpa, &.{});
     defer wire.deinit(gpa);
     {
         var sbuf: [64]u8 = undefined;

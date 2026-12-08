@@ -76,10 +76,6 @@ pub const ChannelMutation = enum {
 
 pub var test_channel_mutation: ChannelMutation = .none;
 
-/// After connection setup, a counting GPA should see this stay flat for a
-/// request whose head fits `h1_head_bytes` (I4). Tests snapshot it.
-pub var test_gpa_allocs: std.atomic.Value(usize) = .init(0);
-
 /// Everything an HTTP/1.1 handler can reach between starh2 calls: the shared
 /// link core (`connection.LinkCore`: gate, references, arena, terminal
 /// cause, token, orphan count), the request copied into the arena, and the
@@ -468,7 +464,7 @@ pub const H1Tls = struct {
         self.to_actor_buf = try gpa.alloc(wire_pump.WireChunk, 1);
         self.write_ch_buf = try gpa.alloc(wire_pump.WireChunk, 4);
         self.ack_buf = try gpa.alloc(wire_pump.WriteCompletion, 4);
-        self.write_pool = try slab_pool.SlabPool.init(gpa, io, limits_mod.WIRE_CHUNK_SIZE, 1);
+        self.write_pool = try slab_pool.SlabPool.init(gpa, limits_mod.WIRE_CHUNK_SIZE, 1);
         self.out = self.write_pool.slabAt(0);
 
         self.to_actor = .init(self.to_actor_buf);
@@ -878,7 +874,6 @@ fn feedHead(self: *H1Conn, bytes: []const u8) parser.Accumulator.Feed {
             const new_buf = self.gpa.alloc(u8, self.acc.buf.len + bytes.len + 1024) catch {
                 return .{ .reject = .{ .status = 431, .consumed = 0 } };
             };
-            _ = test_gpa_allocs.fetchAdd(1, .monotonic);
             @memcpy(new_buf[0..self.acc.filled], self.acc.buf[0..self.acc.filled]);
             const old = self.head_buf;
             self.head_buf = new_buf;
@@ -1232,9 +1227,7 @@ fn waitShutdown(ev: *zio.Event, io: std.Io) std.Io.Cancelable!void {
     ev.wait() catch return error.Canceled;
 }
 
-fn nowNs(io: std.Io) u64 {
-    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-}
+const nowNs = wire_pump.nowNs;
 
 fn suppressPayload(method: request.Method, status: u16) bool {
     return method == .HEAD or status < 200 or status == 204 or status == 304;
@@ -1483,8 +1476,8 @@ fn dispatch(
 fn runJob(link: *H1Link) void {
     connection.notePlacement(link.core.actor_thread);
     var marker: @TypeOf(connection.handler_job_marker).Node = .unset;
-    if (comptime connection.test_observe) connection.handler_job_marker.set(&marker, {});
-    defer if (comptime connection.test_observe) connection.handler_job_marker.clear(&marker);
+    if (comptime test_hook.on) connection.handler_job_marker.set(&marker, {});
+    defer if (comptime test_hook.on) connection.handler_job_marker.clear(&marker);
     defer finishJob(link);
     runTaskBody(link);
 }
@@ -1554,7 +1547,7 @@ fn driveHandlerTlsWrite(self: *H1Conn, n: u32) bool {
         ackTlsWrite(self, false);
         return true;
     };
-    const idx = self.tls_t.write_pool.tryRentIndex(self.io) orelse {
+    const idx = self.tls_t.write_pool.tryRentIndex() orelse {
         ackTlsWrite(self, false);
         return true;
     };
@@ -2164,7 +2157,7 @@ fn writeRawTlsOwner(self: *H1Conn, bytes: []const u8) response.ResponseError!voi
     while (off < bytes.len) {
         const n = @min(bytes.len - off, self.tls_t.out.len);
         @memcpy(self.tls_t.out[0..n], bytes[off..][0..n]);
-        const idx = self.tls_t.write_pool.tryRentIndex(self.io) orelse return error.WriteFailed;
+        const idx = self.tls_t.write_pool.tryRentIndex() orelse return error.WriteFailed;
         var chunk = wire_pump.WireChunk{
             .bytes = self.tls_t.out[0..n],
             .len = n,

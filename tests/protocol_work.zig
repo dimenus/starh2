@@ -499,7 +499,7 @@ test "a refused upload that stops sending gets its 413 and RST_STREAM NO_ERROR, 
 }
 
 fn holdEmit(on: bool) void {
-    if (comptime @hasDecl(conn_mod, "test_hold_emit") and @TypeOf(conn_mod.test_hold_emit) != void) conn_mod.test_hold_emit.store(on, .release);
+    if (comptime starh2.edge.test_hook.on) conn_mod.test_hold_emit.store(on, .release);
 }
 
 /// `refusedInner`, with the server's drain held while the upload is refused,
@@ -544,20 +544,16 @@ fn heldRefusedClient(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *Refus
     };
 }
 
-fn holdCompiledIn() bool {
-    return @hasDecl(conn_mod, "test_hold_emit") and @TypeOf(conn_mod.test_hold_emit) != void;
-}
-
 /// Turns in which the reset sweep found a 413 still queued (observe builds).
 fn resetWaited() usize {
-    if (comptime !@hasDecl(conn_mod, "test_reset_waited_on_response") or @TypeOf(conn_mod.test_reset_waited_on_response) == void) return 0;
+    if (comptime !starh2.edge.test_hook.on) return 0;
     return conn_mod.test_reset_waited_on_response.load(.acquire);
 }
 
 fn heldRefusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     // Without the hold this would be `refusedUpload` again, passing without
     // testing the case it names.
-    if (comptime !holdCompiledIn()) {
+    if (comptime !starh2.edge.test_hook.on) {
         std.debug.print("protocol work refused upload, drain held ({s}): SKIPPED: connection.test_hold_emit is compiled out (build without -Dobserve)\n", .{@tagName(tr)});
         return error.SkipZigTest;
     }
@@ -910,7 +906,6 @@ test "a padded body does not satisfy the body minimum rate; the same bytes as bo
 // 3. Parked leases released on RST.
 
 fn parkedReleased() u64 {
-    if (comptime !@hasDecl(conn_mod, "parked_released_on_rst")) return 0;
     return conn_mod.parked_released_on_rst.load(.acquire);
 }
 
@@ -1052,7 +1047,6 @@ fn clientBytes(rig: *Rig) usize {
 }
 
 fn routeBytes(rig: *Rig) usize {
-    if (comptime !@hasDecl(accounts, "RouteTable")) return 0;
     const rec = rig.server.accounting.routes.recordOf(1) orelse return 0;
     return rec.count(.request_bytes);
 }
@@ -1141,7 +1135,7 @@ fn parkedLease(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     try expectExactly("task handlers", rig.server.accounting.task_handlers.load(.acquire), 0);
     try expectExactly("server underflows", rig.server.accounting.underflows.load(.acquire), 0);
     try expectExactly("client table underflows", rig.server.clients.stats().underflows, 0);
-    if (comptime @hasDecl(accounts, "RouteTable")) try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
+    try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
 }
 
 test "a parked request whose stream is reset gives its lease back at once, before any slot frees, and only once (h2c)" {
@@ -1155,7 +1149,6 @@ test "a parked request whose stream is reset gives its lease back at once, befor
 // 4. A parked request that no slot frees for.
 
 fn parkedExpired() u64 {
-    if (comptime !@hasDecl(conn_mod, "parked_expired")) return 0;
     return conn_mod.parked_expired.load(.acquire);
 }
 
@@ -1259,7 +1252,7 @@ fn parkedWait(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     try expectExactly("request pool at the end", rig.server.requests.held_bytes.load(.acquire), 0);
     try expectExactly("server underflows", rig.server.accounting.underflows.load(.acquire), 0);
     try expectExactly("client table underflows", rig.server.clients.stats().underflows, 0);
-    if (comptime @hasDecl(accounts, "RouteTable")) try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
+    try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
 }
 
 test "a parked request that no slot frees for is answered 503 after the wait limit, and its lease released once (h2c)" {
@@ -1535,7 +1528,7 @@ fn lateData(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport, how: LateDa
     try expectExactly("request pool", rig.server.requests.held_bytes.load(.acquire), 0);
     try expectExactly("server underflows", rig.server.accounting.underflows.load(.acquire), 0);
     try expectExactly("client table underflows", rig.server.clients.stats().underflows, 0);
-    if (comptime @hasDecl(accounts, "RouteTable")) try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
+    try expectExactly("route underflows", rig.server.accounting.routes.underflows.load(.acquire), 0);
 }
 
 fn lateEmpty(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {

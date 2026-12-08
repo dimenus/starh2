@@ -181,17 +181,11 @@ then stops.
 
 ## Datastar
 
-Signal reads live in their own module, `starh2_datastar`. Add it beside the core
-module only if you want them:
-
-<!-- doctest: build -->
-```zig
-exe_mod.addImport("starh2_datastar", starh2.module("starh2_datastar"));
-```
+Signal reads live in `starh2.datastar`:
 
 <!-- doctest: handler -->
 ```zig
-const ds = @import("starh2_datastar");
+const ds = starh2.datastar;
 
 const Signals = struct { query: []const u8 = "" };
 const signals = try ds.readSignalsFromQuery(Signals, req); // or ...FromBody

@@ -61,7 +61,6 @@ pub const edge = struct {
     pub const wire_pump = @import("edge/wire_pump.zig");
     pub const tls_edge = @import("edge/tls.zig");
     pub const h1 = @import("edge/h1.zig");
-    pub const h2c = @import("edge/h2c.zig");
     pub const ticket_table = @import("edge/ticket_table.zig");
     pub const control_pool = @import("edge/control_pool.zig");
     pub const emit_batch = @import("edge/emit_batch.zig");
@@ -74,6 +73,7 @@ pub const edge = struct {
     pub const accounts = @import("edge/accounts.zig");
     pub const proxy_protocol = @import("edge/proxy_protocol.zig");
     pub const watchdog = @import("edge/watchdog.zig");
+    pub const test_hook = @import("edge/test_hook.zig");
 };
 
 pub const http = struct {
@@ -86,6 +86,10 @@ pub const http = struct {
     pub const content_coding = @import("http/content_coding.zig");
     pub const brotli = @import("http/brotli.zig");
 };
+
+/// Datastar signal reads: `starh2.datastar.readSignalsFromQuery` and
+/// `readSignalsFromBody`. It needs no Datastar SDK.
+pub const datastar = @import("datastar.zig");
 
 pub const http1 = struct {
     /// The HTTP/1.1 request-head parser `edge/h1.zig` uses.
@@ -131,12 +135,14 @@ test {
     _ = core.session;
     _ = core.limits;
     _ = core.rates;
+    _ = core.wire_const;
     _ = edge.server;
+    _ = edge.balancer;
+    _ = edge.watchdog;
     _ = edge.connection;
     _ = edge.wire_pump;
     _ = edge.tls_edge;
     _ = edge.h1;
-    _ = edge.h2c;
     _ = edge.ticket_table;
     _ = edge.control_pool;
     _ = edge.emit_batch;
@@ -158,4 +164,5 @@ test {
     _ = http.content_coding;
     _ = http.brotli;
     _ = http1.parser;
+    _ = datastar;
 }

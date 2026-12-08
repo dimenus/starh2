@@ -30,9 +30,6 @@
 //! as a zero. Every server ends with `Server.deinit`, which checks that every
 //! client account is back to zero (`Table.checkEmpty`) and logs an error
 //! otherwise, which fails the test.
-//!
-//! The file compiles against 42c65d8, the commit before shares, where every
-//! attack test fails: `@hasDecl` keeps the counter reads out there.
 const std = @import("std");
 const zio = @import("zio");
 const starh2 = @import("starh2");
@@ -220,9 +217,8 @@ const Rig = struct {
         return e.count(res);
     }
 
-    /// Charges refused by share for `res` (0 on 42c65d8, which has none).
+    /// Charges refused by share for `res`.
     fn refusals(self: *Rig, res: accounts.Resource) u64 {
-        if (comptime !@hasDecl(accounts.Table, "shareRefusals")) return 0;
         return self.server.clients.shareRefusals(res);
     }
 };
@@ -249,12 +245,6 @@ fn ip6(text: []const u8) [16]u8 {
 
 const attacker = v4Key(.{ 127, 0, 0, 1 });
 const defender = v6Key(ip6("::1"));
-
-/// Set a `Limits` field this commit added, so the file still compiles
-/// against 42c65d8, where the field does not exist (and the test fails).
-fn setLimit(l: *starh2.Limits, comptime name: []const u8, v: anytype) void {
-    if (comptime @hasField(starh2.Limits, name)) @field(l, name) = v;
-}
 
 fn testLimits() starh2.Limits {
     var l = starh2.Limits.defaults;
@@ -629,7 +619,6 @@ fn connectionsRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
                 (s.rig.count(attacker, .connections) >= 12);
         }
     };
-    // On 42c65d8 nothing is refused and all twelve are held.
     waitFor("every attempt admitted or refused", Settled{ .rig = &rig, .r1 = r1 }, Settled.f, 5 * std.time.ns_per_s) catch {};
     const held_once = rig.count(attacker, .connections);
     var second2: Tally = .{};
@@ -1058,7 +1047,6 @@ fn requestBytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // read: 2.3 MiB asked of a 2 MiB pool.
     const r1 = rig.refusals(.request_bytes);
     try blocking(memAtOnce, .{ &a, tr, rig.port(0), 12 });
-    // On 42c65d8 nothing is refused by share, so this runs to its timeout.
     waitFor("every holder held or refused", Settle{ .rig = &rig, .res = .request_bytes, .r0 = r1, .n = 12 }, Settle.f, 5 * std.time.ns_per_s) catch {};
     const held_once = rig.count(attacker, .request_bytes);
     std.debug.print("shares request bytes {s} at once: 127.0.0.1 holds {d} KiB from 12 holders sent at once (mark {d} KiB, plus at most {d} charges of 128 KiB in flight); refusals {d}\n", .{ @tagName(tr), held_once / kib, mark / kib, executors, rig.refusals(.request_bytes) - r1 });
@@ -1561,12 +1549,10 @@ test "share connections (PROXY v2): a source over its share is closed after its 
 // starts), and the rate-only records that keep them.
 
 fn rateRefusals(rig: *Rig, kind: u1) u64 {
-    if (comptime !@hasField(accounts.Stats, "rate_refusals")) return 0;
     return rig.server.clients.stats().rate_refusals[kind];
 }
 
 fn rateOnly(rig: *Rig, k: accounts.Key) bool {
-    if (comptime !@hasDecl(accounts.Table, "rateOnly")) return false;
     return rig.server.clients.rateOnly(k);
 }
 
@@ -1607,8 +1593,8 @@ fn reconnectRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // Connections: share 2, mark 4. A connection-start burst of 4 that
     // refills one a minute, so none comes back during the test.
     limits.max_connections = 16;
-    setLimit(&limits, "connection_start_burst", 4);
-    setLimit(&limits, "connection_start_refill_ns", 60 * std.time.ns_per_s);
+    limits.connection_start_burst = 4;
+    limits.connection_start_refill_ns = 60 * std.time.ns_per_s;
     var rig: Rig = undefined;
     try rig.startPair(rt, gpa, tr, limits);
     defer rig.stop();
@@ -1674,8 +1660,8 @@ fn handshakeStarts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = testLimits();
     limits.concurrent_tls_handshakes = 16;
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
-    setLimit(&limits, "handshake_start_burst", 4);
-    setLimit(&limits, "handshake_start_refill_ns", 60 * std.time.ns_per_s);
+    limits.handshake_start_burst = 4;
+    limits.handshake_start_refill_ns = 60 * std.time.ns_per_s;
     var rig: Rig = undefined;
     try rig.startPair(rt, gpa, .tls, limits);
     defer rig.stop();
@@ -1725,9 +1711,9 @@ fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     limits.concurrent_tls_handshakes = 1;
     limits.max_task_handlers = 1;
     limits.max_endpoints = 1;
-    setLimit(&limits, "client_rate_records", 2);
-    setLimit(&limits, "connection_start_burst", 2);
-    setLimit(&limits, "connection_start_refill_ns", 600 * std.time.ns_per_s);
+    limits.client_rate_records = 2;
+    limits.connection_start_burst = 2;
+    limits.connection_start_refill_ns = 600 * std.time.ns_per_s;
     var rig: Rig = undefined;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     try rig.start(rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
@@ -1762,7 +1748,7 @@ fn evictionChurn(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try blocking(Churn.run, .{ &rig, &a, Peer{ .ip4 = .{ 198, 51, 100, 1 } }, &got });
     const st = rig.server.clients.stats();
     const records = rig.server.clients.records.len;
-    const evictions: u64 = if (@hasField(accounts.Stats, "evictions")) st.evictions else 0;
+    const evictions = st.evictions;
     std.debug.print("shares rate-only churn: a table of {d} records; 198.51.100.1 admitted {d} of 3, twenty others {d} of 20, then 198.51.100.1 {d} of 2; evictions {d}, insert failures {d}\n", .{ records, got[0], got[1], got[2], evictions, st.insert_failures });
     try expectExactly("198.51.100.1 before the churn", got[0], 2);
     try expectExactly("the twenty", got[1], 20);
@@ -1785,8 +1771,8 @@ fn proxyStartReading(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = testLimits();
     // Connections: share 2, mark 4. A burst of one.
     limits.max_connections = 16;
-    setLimit(&limits, "connection_start_burst", 1);
-    setLimit(&limits, "connection_start_refill_ns", 600 * std.time.ns_per_s);
+    limits.connection_start_burst = 1;
+    limits.connection_start_refill_ns = 600 * std.time.ns_per_s;
     var rig: Rig = undefined;
     const ep = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     try rig.start(rt, gpa, &.{.{ .h2c_prior_knowledge = .{ .address = ep, .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }}, limits, false);
@@ -1845,12 +1831,12 @@ fn aggregateStarts(rt: *zio.Runtime, gpa: std.mem.Allocator, which: AggStart) !v
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
     switch (which) {
         .connection => {
-            setLimit(&limits, "connection_start_burst", 4);
-            setLimit(&limits, "connection_start_refill_ns", 600 * std.time.ns_per_s);
+            limits.connection_start_burst = 4;
+            limits.connection_start_refill_ns = 600 * std.time.ns_per_s;
         },
         .handshake => {
-            setLimit(&limits, "handshake_start_burst", 4);
-            setLimit(&limits, "handshake_start_refill_ns", 600 * std.time.ns_per_s);
+            limits.handshake_start_burst = 4;
+            limits.handshake_start_refill_ns = 600 * std.time.ns_per_s;
         },
     }
     var rig: Rig = undefined;
@@ -1967,8 +1953,7 @@ test "bucket TLS handshake starts (PROXY v2): five /64s of one /48 share the /48
 // and a header deadline of their own (t-3820).
 
 fn waiterCount(server: *starh2.Server) usize {
-    if (comptime @hasDecl(starh2.Server, "proxyWaiters")) return server.proxyWaiters();
-    return @field(server, "proxy_waiters").load(.acquire);
+    return server.proxyWaiters();
 }
 
 /// A raw connection to a PROXY endpoint that sends its header (or, with
@@ -2008,15 +1993,14 @@ fn proxyTlsRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, limits: star
 /// header that arrives on endpoint 0 holds a waiter. With 8 waiters over two
 /// endpoints each has a floor of 2 and 4 are shared: endpoint 0 takes its
 /// floor and the shared 4 (the pool absorbs its burst), and parks; endpoint
-/// 1 still gets its floor. With one cap for all (42c65d8), endpoint 0 takes
-/// all 8 and endpoint 1 parks.
+/// 1 still gets its floor.
 fn proxyFloors(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     resetRoutes();
     var limits = testLimits();
     limits.proxy_header_waiters = 8;
     limits.concurrent_tls_handshakes = 1;
     limits.preface_timeout_ns = 20 * std.time.ns_per_s;
-    if (@hasField(starh2.Limits, "proxy_header_timeout_ns")) @field(limits, "proxy_header_timeout_ns") = 5 * std.time.ns_per_s;
+    limits.proxy_header_timeout_ns = 5 * std.time.ns_per_s;
     var rig: Rig = undefined;
     try proxyTlsRig(&rig, rt, gpa, limits, 2);
     defer rig.stop();
@@ -2038,14 +2022,9 @@ fn proxyFloors(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try blocking(proxyRawMany, .{ &c, rig.port(1), 3, 40 });
     try blocking(waitWaiters, .{ &rig.server, after0 + 2 });
     const after1 = waiterCount(&rig.server);
-    var floor0: usize = 0;
-    var floor1: usize = 0;
-    var shared: usize = 0;
-    if (comptime @hasDecl(starh2.Server, "proxyFloorUsed")) {
-        floor0 = rig.server.proxyFloorUsed(0);
-        floor1 = rig.server.proxyFloorUsed(1);
-        shared = rig.server.proxy_shared_used.load(.acquire);
-    }
+    const floor0 = rig.server.proxyFloorUsed(0);
+    const floor1 = rig.server.proxyFloorUsed(1);
+    const shared = rig.server.proxy_shared_used.load(.acquire);
     std.debug.print("shares PROXY floors: endpoint 0's burst of 10 holds {d} waiters (floor {d}, shared {d}); then endpoint 1 adds {d} (its floor {d}); {d} of 8 in all\n", .{ after0, floor0, shared, after1 - after0, floor1, after1 });
     try expectExactly("endpoint 0's waiters (its floor and the pool)", after0, 6);
     try expectExactly("endpoint 1's waiters during endpoint 0's stall", after1 - after0, 2);
@@ -2073,7 +2052,7 @@ fn proxyHeaderDeadline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = testLimits();
     limits.concurrent_tls_handshakes = 1;
     limits.preface_timeout_ns = 1500 * ms;
-    setLimit(&limits, "proxy_header_timeout_ns", 600 * ms);
+    limits.proxy_header_timeout_ns = 600 * ms;
     var rig: Rig = undefined;
     try proxyTlsRig(&rig, rt, gpa, limits, 1);
     defer rig.stop();
@@ -2156,7 +2135,6 @@ test "PROXY waiters: the header deadline is the header's own; the wait for a TLS
 }
 
 test "PROXY waiters: more PROXY endpoints than waiters, and a header deadline past the preface's, are boot errors" {
-    if (comptime !@hasField(starh2.Limits, "proxy_header_timeout_ns")) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(1) });
     defer rt.deinit();

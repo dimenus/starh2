@@ -1698,7 +1698,7 @@ fn raceCycle(kind: RaceKind, gpa: std.mem.Allocator, ports: [2]u16, server: *sta
 }
 
 fn admissionRace(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: RaceKind) !void {
-    if (!@import("starh2").edge.connection.test_observe) return error.SkipZigTest;
+    if (!starh2.edge.test_hook.on) return error.SkipZigTest;
     resetRoutes();
     var rig: Rig = undefined;
     var limits = testLimits();

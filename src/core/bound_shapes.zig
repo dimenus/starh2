@@ -24,8 +24,3 @@ pub fn pendingSlabBytes(max_streams: usize, bytes_per_stream: usize) error{Overf
     const bitmap = try std.math.mul(usize, words, @sizeOf(std.atomic.Value(u64)));
     return std.math.add(usize, storage, bitmap);
 }
-
-test "concrete sizes nonzero" {
-    try std.testing.expect(ROUTE_SIZE > 0);
-    try std.testing.expect(LISTENER_SIZE > 0);
-}

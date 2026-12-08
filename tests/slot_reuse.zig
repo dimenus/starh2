@@ -372,7 +372,7 @@ fn runCancel(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var rig: Rig = .{
         .gpa = gpa,
         .io = io,
-        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, io, starh2.Limits.defaults.outbound_bytes_per_stream, 8),
+        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 8),
         .requests = try starh2.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig()),
         .accounting = .{
             .max_streams = starh2.Limits.defaults.max_streams_per_server,

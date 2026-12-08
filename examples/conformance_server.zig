@@ -4,8 +4,8 @@ const std = @import("std");
 const zio = @import("zio");
 const starh2 = @import("starh2");
 // Signals come from starh2's Datastar layer; the emitters come from the SDK
-// itself. starh2's core module knows nothing about either.
-const ds = @import("starh2_datastar");
+// itself. starh2 does not depend on the SDK.
+const ds = starh2.datastar;
 const sdk = @import("datastar");
 
 const Signals = struct {

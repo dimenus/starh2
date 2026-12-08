@@ -746,7 +746,7 @@ fn runInline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // The budget is full. A complete handler takes its place BEHIND the
     // waiting writer: the actor does not run it, and does not reset it.
     c.cmd.store(@backingInt(Cmd.send_inline), .release);
-    if (comptime conn_mod.test_observe) {
+    if (comptime starh2.edge.test_hook.on) {
         const Ctx = struct { n: usize };
         try waitFor("the inline gate to hold the job back", Ctx{ .n = gated_0 }, struct {
             fn f(x: Ctx) bool {

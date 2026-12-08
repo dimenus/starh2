@@ -622,7 +622,7 @@ test "T6: a handler write that starts a response-rate clock wakes the parked act
             defer stream.close();
             // Every stream window is zero, so the handler's DATA waits on the
             // peer from its first byte.
-            const hello = try h2c.buildClientHelloWindow(a, "/late", 1, 0, .empty);
+            const hello = try h2c.buildClientHelloWindow(a, "/late", 1, 0, &.{});
             defer a.free(hello);
             try writeAllStream(stream, hello);
 

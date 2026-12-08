@@ -128,7 +128,6 @@ const content_coding = @import("../http/content_coding.zig");
 const brotli = @import("../http/brotli.zig");
 const wire_pump = @import("wire_pump.zig");
 const tls_edge = @import("tls.zig");
-const h2c = @import("h2c.zig");
 const rates_mod = @import("../core/rates.zig");
 const ticket_table = @import("ticket_table.zig");
 const control_pool = @import("control_pool.zig");
@@ -203,7 +202,7 @@ pub fn connPlacement() zio.Placement {
 
 /// The placement check needs tasks that never change thread, so it is off
 /// under work_stealing. Off in release unless `-Dobserve=true`.
-pub const placement_check = test_observe and zio_scheduling != .work_stealing;
+pub const placement_check = test_hook.on and zio_scheduling != .work_stealing;
 /// Per-connection task starts that compared their thread with the actor's.
 /// Counted so a zero mismatch count can be told apart from a check that
 /// never ran.
@@ -290,8 +289,6 @@ pub var test_closing_write_shut: test_hook.Hook(std.atomic.Value(usize)) = if (t
 /// tests read). Written at the close itself, so a test can tell when the
 /// server let go of the peer, whatever the closing phase decided.
 pub var test_socket_closes: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
-/// Test-only (observe builds): TLS closing phases that staged close_notify.
-pub var test_close_notify_staged: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 /// Test-only (observe builds): peer EOFs the actor took as an event
 /// (`onPeerEof`), before or during the closing phase.
 pub var test_peer_eofs: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
@@ -368,7 +365,7 @@ pub var test_queue_push_refusals: test_hook.Hook(std.atomic.Value(usize)) = if (
 pub var test_ack_bound_refusals: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 /// Test-only: while true, `drainEmit` emits nothing, so frames a handler
 /// queued stay in the scheduler (a reset can then arrive before them).
-/// Compiled out unless `test_observe`.
+/// Compiled out unless `test_hook.on`.
 pub var test_hold_emit: test_hook.Hook(std.atomic.Value(bool)) = if (test_hook.on) .init(false) else {};
 /// Test-only: actor turns whose reset sweep (`Session.resetAnsweredStreams`)
 /// left a stream waiting because its early response was still queued.
@@ -401,13 +398,6 @@ pub var test_fail_dispatch_alloc: test_hook.Hook(std.atomic.Value(bool)) = if (t
 pub var test_fail_dispatch_request_cap: test_hook.Hook(std.atomic.Value(bool)) = if (test_hook.on) .init(false) else {};
 /// Test-only: delay write pump by N ms.
 pub var test_write_delay_ms: test_hook.Hook(u64) = if (test_hook.on) 0 else {};
-/// Test-only: fail write pump after N successful writes (0 = never).
-pub var test_write_fail_after: test_hook.Hook(u64) = if (test_hook.on) 0 else {};
-/// Hot test counters. On in Debug (the gate builds) and when `-Dobserve=true`.
-/// Off in ReleaseFast examples so the oneshot bench does not pay process-global
-/// RMWs. Mutation canaries stay in gate builds; they are not the price of the
-/// connection split.
-pub const test_observe = @import("build_options").observe;
 
 /// Test-only: handlers running across all connections. Published by the mutation
 /// itself, not by the actor loop: an idle actor parks until the next wakeup, so a
@@ -530,9 +520,7 @@ fn noteTestSocketClose() void {
     _ = test_socket_closes.fetchAdd(1, .acq_rel);
 }
 
-fn nowNs(io: std.Io) u64 {
-    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-}
+const nowNs = wire_pump.nowNs;
 
 /// A handler's `waitUntil` deadline as the awake clock's u64 nanoseconds,
 /// saturated the way zio's `Timeout` saturates: before zero is already past
@@ -621,7 +609,7 @@ pub const outbound_memory = struct {
     /// Write chunks handed to the pump, leased ones and owned frames alike,
     /// counted after the push succeeded. Wire frames per chunk is the packing
     /// measure; `chunks_leased` alone misses a frame that was built in a chunk
-    /// and sent as it is. Counted only when `test_observe` is on (debug builds
+    /// and sent as it is. Counted only when `test_hook.on` is on (debug builds
     /// and `-Dobserve=true`): a release build adds nothing to the handoff, and
     /// the bench `/mem` shows 0 unless it was built with `-Dobserve=true`.
     pub var chunks_to_pump: std.atomic.Value(u64) = .init(0);
@@ -736,14 +724,6 @@ pub const trace = struct {
     pub var send_ns: std.atomic.Value(u64) = .init(0);
     pub var send_n: std.atomic.Value(u64) = .init(0);
     pub var send_bytes: std.atomic.Value(u64) = .init(0);
-    /// Unused after TLS-as-stream (decrypt lives in TlsPump). Kept so the
-    /// phase-trace printer does not grow a second schema.
-    pub var acc_append_ns: std.atomic.Value(u64) = .init(0);
-    pub var acc_append_n: std.atomic.Value(u64) = .init(0);
-    pub var acc_append_bytes: std.atomic.Value(u64) = .init(0);
-    pub var acc_compact_ns: std.atomic.Value(u64) = .init(0);
-    pub var acc_compact_n: std.atomic.Value(u64) = .init(0);
-    pub var acc_compact_bytes: std.atomic.Value(u64) = .init(0);
     /// `drainEmit` turns that flushed at least one ticket, and tickets in those
     /// turns. Mean tickets/turn is a batching signal distinct from wall waits.
     pub var emit_turns: std.atomic.Value(u64) = .init(0);
@@ -1531,7 +1511,7 @@ const LeaseIndex = struct {
         while (true) : (i = (i + 1) & mask) {
             const v = self.slots[i];
             if (v == 0) return null;
-            if (comptime test_observe) _ = test_lease_probes.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_lease_probes.fetchAdd(1, .monotonic);
             if (leases[v - 1].stream_id == stream_id) return v - 1;
         }
     }
@@ -1786,7 +1766,7 @@ fn dropLink(comptime L: type, link: *L) void {
     arena.gate = null;
     if (core.gate.isClosed()) {
         arena.budget = null;
-    } else if (comptime test_observe) {
+    } else if (comptime test_hook.on) {
         // An open gate means the connection is alive, and then the actor is
         // the last holder, never the handler's own task.
         std.debug.assert(handler_job_marker.get() == null);
@@ -1818,7 +1798,7 @@ fn dropLink(comptime L: type, link: *L) void {
     if (accounting) |a| {
         if (orphaned) a.releaseOrphan();
     }
-    if (comptime test_observe) _ = test_links_freed.fetchAdd(1, .acq_rel);
+    if (comptime test_hook.on) _ = test_links_freed.fetchAdd(1, .acq_rel);
 }
 
 /// An HTTP/2 handler's link: the shared core (`LinkCore`) plus the decoded
@@ -1887,6 +1867,9 @@ pub const complete_receipt_capacity: usize = 4;
 /// `runPendingInline`. Matches receipt capacity so K requests can share
 /// one drain-turn. Do not size this with `io_queue.chanLen`.
 pub const inbound_chunk_batch: usize = 4;
+comptime {
+    std.debug.assert(inbound_chunk_batch <= complete_receipt_capacity);
+}
 
 /// Non-end `wait` writes (SSE `writeAll`) park while this stream's pending
 /// DATA is at or above this watermark, then enqueue without a ticket.
@@ -1916,14 +1899,6 @@ const PendingCompleteReceipt = struct {
     ticket_slot: u32 = ticket_table.no_completion_slot,
     send_trace: ?SendTrace = null,
 };
-
-comptime {
-    if (complete_receipt_capacity != 4) @compileError("complete receipt pipeline capacity must stay 4");
-    if (inbound_chunk_batch != 4) @compileError("inbound chunk batch must stay 4");
-    if (inbound_chunk_batch > complete_receipt_capacity) {
-        @compileError("inbound chunk batch cannot exceed the receipt window");
-    }
-}
 
 /// The byte layout of a slot's boot buffer for `mode`: the TLS `Conn` first,
 /// when there is one, then everything `Connection.init` takes. `mode` must be
@@ -1986,9 +1961,9 @@ pub threadlocal var test_in_boot: test_hook.Hook(bool) = if (test_hook.on) false
 /// runs. The read-chunk free list is seeded here rather than in `init` for the
 /// same reason: the queues are only live once the struct has its final address.
 pub fn serveAccepted(stream: std.Io.net.Stream, config: ConnConfig, slot: *conn_slot.ConnSlot) std.Io.Cancelable!void {
-    if (comptime test_observe) test_in_boot = true;
+    if (comptime test_hook.on) test_in_boot = true;
     const booted = Connection.init(slot.bootAllocator(), stream, config);
-    if (comptime test_observe) test_in_boot = false;
+    if (comptime test_hook.on) test_in_boot = false;
     slot.conn = booted catch {
         if (config.handshake_held) {
             if (config.accounting) |a| a.releaseHandshake(config.charge);
@@ -2010,12 +1985,12 @@ pub fn serveAccepted(stream: std.Io.net.Stream, config: ConnConfig, slot: *conn_
     const conn = &slot.conn;
     defer {
         conn.quiesce();
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (testTakeDirtyTicket()) conn.dirtyOnPurpose(test_dirty_kind);
         }
     }
     conn.finishBoot() catch return;
-    if (comptime test_observe) test_boot_ready.store(true, .release);
+    if (comptime test_hook.on) test_boot_ready.store(true, .release);
     conn.run() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         // Transport/protocol failure is connection-local and closes below.
@@ -2337,9 +2312,6 @@ pub const Connection = struct {
     slots_claimed: usize = 0,
     slots_rolled_back: usize = 0,
     slots_finalized: std.atomic.Value(usize) = .init(0),
-    /// Handlers still running when this connection ended (`orphanSlot`).
-    /// Diagnosis and tests only.
-    slots_orphaned: usize = 0,
     /// Actor-owned drain turns whose receipt is attached but not yet
     /// consumed. Separate from `inline_sids`, which is the ready queue.
     pending_complete_receipts: [complete_receipt_capacity]PendingCompleteReceipt = .{ .{}, .{}, .{}, .{} },
@@ -2501,7 +2473,7 @@ pub const Connection = struct {
                 fn f(ctx: *anyopaque, stream_id: u31) void {
                     const c: *Connection = @ptrCast(@alignCast(ctx));
                     const dropped = c.sched.retireTerminalRst(stream_id);
-                    if (comptime test_observe) {
+                    if (comptime test_hook.on) {
                         if (dropped) _ = test_rst_retired.fetchAdd(1, .monotonic);
                     }
                 }
@@ -2549,7 +2521,7 @@ pub const Connection = struct {
         errdefer boot.free(read_chunk_storage);
         const read_free_buf = try boot.alloc(u32, n_chunks);
         errdefer boot.free(read_free_buf);
-        var write_pool = try slab_pool.SlabPool.init(boot, config.io, limits_mod.WIRE_CHUNK_SIZE, n_chunks);
+        var write_pool = try slab_pool.SlabPool.init(boot, limits_mod.WIRE_CHUNK_SIZE, n_chunks);
         errdefer write_pool.deinit(boot);
 
         var tls_read_buf: []u8 = &.{};
@@ -2562,13 +2534,12 @@ pub const Connection = struct {
         }
         var frame_pool = try slab_pool.SlabPool.init(
             boot,
-            config.io,
             config.limits.frame_slab_bytes,
             config.limits.frame_slabs_per_connection,
         );
         errdefer frame_pool.deinit(boot);
         const terminal_frames = try config.limits.terminalFrames();
-        var terminal_store = try slab_pool.SlabPool.init(boot, config.io, frame.goaway_frame_bytes, terminal_frames);
+        var terminal_store = try slab_pool.SlabPool.init(boot, frame.goaway_frame_bytes, terminal_frames);
         errdefer terminal_store.deinit(boot);
         const sid_scratch = try boot.alloc(u31, config.limits.max_streams_per_connection);
         errdefer boot.free(sid_scratch);
@@ -2739,7 +2710,7 @@ pub const Connection = struct {
         // Drain channels before their backing buffers are released.
         while (io_queue.tryRecv(wire_pump.WireChunk, &self.write_ch)) |chunk| {
             if (chunk.pool_index) |idx| {
-                self.write_pool.releaseIndex(io, idx);
+                self.write_pool.releaseIndex(idx);
             } else if (chunk.bytes.len != 0) {
                 self.config.gpa.free(chunk.bytes);
             }
@@ -2762,7 +2733,7 @@ pub const Connection = struct {
             while (true) {
                 const chunk = self.tls_write_ch.tryReceive() catch break;
                 if (chunk.pool_index) |idx| {
-                    self.write_pool.releaseIndex(io, idx);
+                    self.write_pool.releaseIndex(idx);
                 } else if (chunk.bytes.len != 0) {
                     self.config.gpa.free(chunk.bytes);
                 }
@@ -2871,7 +2842,7 @@ pub const Connection = struct {
         if (!self.socket_closed.load(.acquire)) {
             self.stream.close(io);
             self.socket_closed.store(true, .release);
-            if (comptime test_observe) noteTestSocketClose();
+            if (comptime test_hook.on) noteTestSocketClose();
         }
     }
 
@@ -2879,7 +2850,7 @@ pub const Connection = struct {
     fn dirtyOnPurpose(self: *Connection, kind: DirtyKind) void {
         self.dirty_planted = kind;
         switch (kind) {
-            .write_chunk_rented => _ = self.write_pool.tryRentIndex(self.config.io),
+            .write_chunk_rented => _ = self.write_pool.tryRentIndex(),
             .request_bytes_reserved => _ = self.request_budget.held.fetchAdd(1, .acq_rel),
             .stream_still_admitted => self.session.active_streams += 1,
             // Only the "is it null" of the join is read, never the handle.
@@ -2933,7 +2904,7 @@ pub const Connection = struct {
         if (self.write_pool.rentedCount() != 0) return DirtyKind.write_chunk_rented.reason();
         if (self.frame_pool.rentedCount() != 0) return "frame pool slab still rented";
         if (self.terminal_store.rentedCount() != 0) return "terminal frame store slot still rented";
-        if (self.sched.terminal_len != 0 or self.sched.ordinary_len != 0 or self.sched.framed_len != 0) {
+        if (self.sched.terminal_len != 0 or self.sched.ordinary_len != 0) {
             return "scheduler still holds a queued frame";
         }
         for (self.sched.pending_slots.slice()) |ps| {
@@ -3121,7 +3092,7 @@ pub const Connection = struct {
             if (self.budget_head == budget_none) self.budget_tail = budget_none;
             slot.budget.next = budget_none;
             _ = self.budget_waiters.fetchSub(1, .seq_cst);
-            if (comptime test_observe) {
+            if (comptime test_hook.on) {
                 const n = test_budget_grants.fetchAdd(1, .monotonic);
                 test_budget_grant_log[n % test_budget_grant_log.len].store(slot.stream_id, .monotonic);
             }
@@ -3134,7 +3105,7 @@ pub const Connection = struct {
                 // inline entry was granted. A grant made by a handler's release
                 // of pending bytes is also followed by that handler's unlock;
                 // the ring here covers both, and a second token coalesces.
-                if (comptime test_observe) _ = test_budget_doorbell_rings.fetchAdd(1, .monotonic);
+                if (comptime test_hook.on) _ = test_budget_doorbell_rings.fetchAdd(1, .monotonic);
                 self.ring();
             }
         }
@@ -3253,11 +3224,11 @@ pub const Connection = struct {
         std.debug.assert(self.held_ack_n < complete_receipt_capacity);
         self.held_acks[self.held_ack_n] = ack;
         self.held_ack_n += 1;
-        if (comptime test_observe) test_complete_receipt_ack_held.store(true, .release);
+        if (comptime test_hook.on) test_complete_receipt_ack_held.store(true, .release);
     }
 
     fn shouldHoldCompleteAck(ack: wire_pump.WriteCompletion) bool {
-        if (comptime !test_observe) return false;
+        if (comptime !test_hook.on) return false;
         return ack.ticket != 0 and ack.complete_batch_receipt and
             test_hold_complete_receipt_ack.load(.acquire);
     }
@@ -3277,7 +3248,7 @@ pub const Connection = struct {
     }
 
     fn flushHeldWriteAcks(self: *Connection) void {
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_complete_receipt_ack.load(.acquire) and self.held_ack_n > 0) {
                 test_complete_receipt_ack_held.store(true, .release);
                 return;
@@ -3289,7 +3260,7 @@ pub const Connection = struct {
         }
         if (self.held_ack_n != 0) {
             self.held_ack_n = 0;
-            if (comptime test_observe) test_complete_receipt_ack_held.store(false, .release);
+            if (comptime test_hook.on) test_complete_receipt_ack_held.store(false, .release);
         }
     }
 
@@ -3324,7 +3295,7 @@ pub const Connection = struct {
     }
 
     fn ackReceiveHeld() bool {
-        if (comptime !test_observe) return false;
+        if (comptime !test_hook.on) return false;
         return test_hold_ack_receive.load(.acquire);
     }
 
@@ -3354,7 +3325,7 @@ pub const Connection = struct {
             _ = self.applyWriteAck(self.held_acks[i]);
         }
         self.held_ack_n = 0;
-        if (comptime test_observe) test_complete_receipt_ack_held.store(false, .release);
+        if (comptime test_hook.on) test_complete_receipt_ack_held.store(false, .release);
         while (io_queue.tryRecv(wire_pump.WriteCompletion, &self.write_ack_ch)) |ack| {
             if (wire_pump.countsChunk(ack)) {
                 self.acks.sub();
@@ -3415,7 +3386,7 @@ pub const Connection = struct {
         if (!self.writer_failed.load(.acquire)) return;
         if (self.writer_fail_handled) return;
         self.writer_fail_handled = true;
-        if (comptime test_observe) test_observed_writer_fail_handled.store(true, .release);
+        if (comptime test_hook.on) test_observed_writer_fail_handled.store(true, .release);
 
         for (self.handlers.slice()) |*slot| {
             if (!slot.in_use) continue;
@@ -3456,9 +3427,6 @@ pub const Connection = struct {
         }
         while (self.sched.popOrdinary()) |e| {
             self.sched.ctrl.release(e.control_n, 1);
-            self.sched.freePayload(e.payload);
-        }
-        while (self.sched.popFramed()) |e| {
             self.sched.freePayload(e.payload);
         }
 
@@ -3807,7 +3775,7 @@ pub const Connection = struct {
     }
 
     fn drainCompletions(self: *Connection) usize {
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_completion_drain.load(.acquire)) return 0;
         }
         var n: usize = 0;
@@ -4106,7 +4074,7 @@ pub const Connection = struct {
             const deadline = if (self.idle_since_ns) |since| self.idleCloseAt(since) else nowNs(self.config.io) +| self.idleLimitNs();
             if (next == null or deadline < next.?) next = deadline;
         }
-        const canary_tick: u64 = if (comptime test_observe) test_polling_canary_tick_ns.load(.acquire) else 0;
+        const canary_tick: u64 = if (comptime test_hook.on) test_polling_canary_tick_ns.load(.acquire) else 0;
         if (canary_tick != 0) {
             const deadline = nowNs(self.config.io) +% canary_tick;
             if (next == null or deadline < next.?) next = deadline;
@@ -4150,8 +4118,8 @@ pub const Connection = struct {
         // is what ends the phase. Only the lock block decides that, so a turn
         // that took one goes round again instead of parking on the timer.
         var polled_progress = false;
-        if (comptime test_observe) _ = test_tls_turns.fetchAdd(1, .monotonic);
-        if (comptime test_observe) {
+        if (comptime test_hook.on) _ = test_tls_turns.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) {
             if (test_hold_idle_tls_turn.load(.acquire) and pump.pending_cipher == null and pump.pending_read == null and
                 !pump.conn.pendingInbound() and pump.pending_n == 0 and !pump.send_armed and pump.carried == null and
                 pump.write_ch.isEmpty())
@@ -4172,7 +4140,7 @@ pub const Connection = struct {
         if (pump.pending_n > 0) {
             if (!pump.drivePending()) return true;
         }
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_stash.load(.acquire) and !pump.write_ch.isEmpty()) {
                 _ = test_hold_stash_entered.fetchAdd(1, .release);
                 while (test_hold_stash.load(.acquire)) try self.config.io.sleep(.fromMilliseconds(1), .awake);
@@ -4293,7 +4261,7 @@ pub const Connection = struct {
     /// consumes, and write acks apply locally in `Pump.post`.
     fn waitForActivity(self: *Connection) !?wire_pump.WireChunk {
         const io = self.config.io;
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_before_actor_wait.swap(false, .acq_rel)) {
                 test_actor_waiting.set();
                 try test_release_actor_wait.wait();
@@ -4315,11 +4283,11 @@ pub const Connection = struct {
             self.config.shutdown_event orelse &no_shutdown_event;
         // The hold leaves completions buffered in the channel, exactly as the
         // gated drain leaves them queued.
-        const comps_ch = if ((comptime test_observe) and test_hold_completion_drain.load(.acquire))
+        const comps_ch = if ((comptime test_hook.on) and test_hold_completion_drain.load(.acquire))
             &hold_dummy_completion_ch
         else
             &self.completion_ch;
-        const ack_hold_ev = if ((comptime test_observe) and self.held_ack_n > 0)
+        const ack_hold_ev = if ((comptime test_hook.on) and self.held_ack_n > 0)
             &test_release_complete_receipt_ack
         else
             &no_ack_hold_event;
@@ -4339,8 +4307,8 @@ pub const Connection = struct {
             std.debug.assert(pump.recv_armed or pump.send_armed or pump.inbound_eof);
             self.assertNoLostWake("the TLS select");
             const winner = blk: {
-                if (comptime test_observe) _ = test_actors_in_select.fetchAdd(1, .acq_rel);
-                defer if (comptime test_observe) {
+                if (comptime test_hook.on) _ = test_actors_in_select.fetchAdd(1, .acq_rel);
+                defer if (comptime test_hook.on) {
                     _ = test_actors_in_select.fetchSub(1, .acq_rel);
                 };
                 break :blk try zio.select(.{
@@ -4399,8 +4367,8 @@ pub const Connection = struct {
         }
         self.assertNoLostWake("the h2c select");
         const winner = blk: {
-            if (comptime test_observe) _ = test_actors_in_select.fetchAdd(1, .acq_rel);
-            defer if (comptime test_observe) {
+            if (comptime test_hook.on) _ = test_actors_in_select.fetchAdd(1, .acq_rel);
+            defer if (comptime test_hook.on) {
                 _ = test_actors_in_select.fetchSub(1, .acq_rel);
             };
             break :blk try zio.select(.{
@@ -4530,7 +4498,7 @@ pub const Connection = struct {
     /// (`orphanSlot`).
     fn run(self: *Connection) !void {
         self.runBody() catch |err| {
-            if (comptime test_observe) {
+            if (comptime test_hook.on) {
                 if (err == error.Canceled) _ = test_run_canceled.fetchAdd(1, .acq_rel);
             }
             self.teardownExhaustive();
@@ -4567,7 +4535,7 @@ pub const Connection = struct {
                 // Shutdown is best-effort; task cancellation is the authoritative unblock.
             };
             if (tls_started) {
-                if (comptime test_observe) {
+                if (comptime test_hook.on) {
                     const dwell = test_detach_dwell_ms.load(.acquire);
                     if (dwell != 0) {
                         test_detach_in_dwell.store(true, .release);
@@ -4579,14 +4547,14 @@ pub const Connection = struct {
                 self.detachTlsPump();
                 self.tls_pump.failDrain();
                 self.tls_pump.shutdownCq();
-                if (comptime test_observe) _ = test_tls_pump_shuts.fetchAdd(1, .acq_rel);
+                if (comptime test_hook.on) _ = test_tls_pump_shuts.fetchAdd(1, .acq_rel);
             }
             if (write_handle) |*h| h.cancel();
             if (read_handle) |*h| h.cancel();
             self.drainWriteAcksForced();
             if (!self.socket_closed.swap(true, .acq_rel)) {
                 self.stream.close(io);
-                if (comptime test_observe) noteTestSocketClose();
+                if (comptime test_hook.on) noteTestSocketClose();
             }
         }
 
@@ -4619,8 +4587,7 @@ pub const Connection = struct {
                 .n_chunks = self.read_pool_n,
                 .write_free = &self.write_pool,
                 .live_task_handlers = &self.live_task_handlers,
-                .test_delay_ms = if (comptime test_observe) test_write_delay_ms else 0,
-                .test_fail_after = if (comptime test_observe) test_write_fail_after else 0,
+                .test_delay_ms = if (comptime test_hook.on) test_write_delay_ms else 0,
             };
             if (!self.tls_pump.start()) return;
             self.tls_driver = &self.tls_pump;
@@ -4663,8 +4630,7 @@ pub const Connection = struct {
                 .ledger = &self.acks,
                 .gpa = gpa,
                 .free_indices = &self.write_pool,
-                .test_delay_ms = if (comptime test_observe) test_write_delay_ms else 0,
-                .test_fail_after = if (comptime test_observe) test_write_fail_after else 0,
+                .test_delay_ms = if (comptime test_hook.on) test_write_delay_ms else 0,
             };
             read_handle = try zio.spawnInto(connPlacement(), runReadPump, .{ self, &self.read_pump });
             write_handle = try zio.spawnInto(connPlacement(), runWritePump, .{ self, &self.write_pump });
@@ -4692,7 +4658,7 @@ pub const Connection = struct {
             if (self.config.tls_leftover.len != 0) {
                 std.debug.assert(self.config.mode == .tls);
                 _ = h2_work.tls_leftovers.fetchAdd(1, .monotonic);
-                if (comptime test_observe) _ = test_tls_leftover_connections.fetchAdd(1, .acq_rel);
+                if (comptime test_hook.on) _ = test_tls_leftover_connections.fetchAdd(1, .acq_rel);
                 try self.ingestAndProcess(self.config.tls_leftover);
             }
             // A connection error in the first flight starts the closing phase
@@ -4717,7 +4683,7 @@ pub const Connection = struct {
         // hold they already have; they must not drop and reacquire.
         var leaving = false;
         while (true) {
-            if (comptime test_observe) self.releases_at_turn_top = self.releases_started.load(.seq_cst);
+            if (comptime test_hook.on) self.releases_at_turn_top = self.releases_started.load(.seq_cst);
             _ = self.sched_refilled.swap(false, .acq_rel);
             self.drainWriteAcks();
             self.noteWireDrained();
@@ -4778,7 +4744,7 @@ pub const Connection = struct {
                         break :blk true;
                     };
                     if (reset) try self.materializeAndDrain();
-                    if (comptime test_observe) {
+                    if (comptime test_hook.on) {
                         if (self.session.reset_after_response_n != 0) _ = test_reset_waited_on_response.fetchAdd(1, .monotonic);
                     }
                 }
@@ -4933,7 +4899,7 @@ pub const Connection = struct {
     /// once (t-3696 asks whether this order is still needed).
     fn teardownExhaustive(self: *Connection) void {
         std.debug.assert(shutdown_sweep.get() == null);
-        if (comptime test_observe) _ = test_actor_teardowns.fetchAdd(1, .release);
+        if (comptime test_hook.on) _ = test_actor_teardowns.fetchAdd(1, .release);
         self.closeWriterQueues();
         {
             self.lockSessionUncancelable();
@@ -5042,7 +5008,7 @@ pub const Connection = struct {
         std.debug.assert(stream_id != 0);
         slot.in_use = true;
         self.slots_claimed += 1;
-        if (comptime test_observe) _ = test_observed_slots_in_use.fetchAdd(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_observed_slots_in_use.fetchAdd(1, .acq_rel);
         slot.stream_id = stream_id;
         std.debug.assert(slot.link == null);
         slot.finalize_count.store(0, .release);
@@ -5063,7 +5029,7 @@ pub const Connection = struct {
         std.debug.assert(!slot.admitted);
         slot.admitted = true;
         _ = self.live_handlers.fetchAdd(1, .acq_rel);
-        if (comptime test_observe) _ = test_observed_live_handlers.fetchAdd(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_observed_live_handlers.fetchAdd(1, .acq_rel);
         std.debug.assert(slot.admitted);
     }
 
@@ -5109,7 +5075,7 @@ pub const Connection = struct {
                 return self.scratchMem((l.arena.refusal orelse request_pool.Reason.server_cap).status());
             }
         }
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_no_request_lease.load(.acquire)) return self.scratchMem(503);
         }
         const lease = self.newLease(stream_id) orelse return self.scratchMem(503);
@@ -5143,7 +5109,7 @@ pub const Connection = struct {
     }
 
     fn releaseLease(self: *Connection, lease: *RequestLease) void {
-        if (comptime test_observe) std.debug.assert(handler_job_marker.get() == null);
+        if (comptime test_hook.on) std.debug.assert(handler_job_marker.get() == null);
         lease.arena.release();
         self.forgetLease(lease);
     }
@@ -5201,7 +5167,7 @@ pub const Connection = struct {
         self.assertBudgetEntryIdle(slot, i);
         slot.in_use = false;
         slot.admitted = false;
-        if (comptime test_observe) _ = test_observed_slots_in_use.fetchSub(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_observed_slots_in_use.fetchSub(1, .acq_rel);
         if (slot.link) |link| {
             slot.link = null;
             dropActorRef(StreamLink, link, &self.request_budget);
@@ -5229,7 +5195,6 @@ pub const Connection = struct {
         const link = slot.link.?;
         recordFinalize(slot);
         _ = self.slots_finalized.fetchAdd(1, .acq_rel);
-        self.slots_orphaned += 1;
         _ = self.live_handlers.fetchSub(1, .acq_rel);
         if (link.core.task_counted) _ = self.live_task_handlers.fetchSub(1, .acq_rel);
         if (self.handler_joins[i]) |*handle| handle.detach();
@@ -5238,7 +5203,7 @@ pub const Connection = struct {
         self.assertBudgetEntryIdle(slot, i);
         slot.in_use = false;
         slot.admitted = false;
-        if (comptime test_observe) _ = test_observed_slots_in_use.fetchSub(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_observed_slots_in_use.fetchSub(1, .acq_rel);
         slot.link = null;
         link.core.orphan();
         dropActorRef(StreamLink, link, &self.request_budget);
@@ -5494,7 +5459,7 @@ pub const Connection = struct {
     fn onPeerEof(self: *Connection) !void {
         if (self.closing_peer_eof) return;
         self.closing_peer_eof = true;
-        if (comptime test_observe) _ = test_peer_eofs.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) _ = test_peer_eofs.fetchAdd(1, .monotonic);
         self.lockSessionUncancelable();
         defer self.unlockSession();
         if (self.closing_deadline_ns != null) return;
@@ -5525,11 +5490,11 @@ pub const Connection = struct {
     fn closeFlushed(self: *Connection, deadline_ns: u64) bool {
         self.assertSessionHeld("closeFlushed");
         if (self.writer_failed.load(.acquire)) {
-            if (comptime test_observe) _ = test_closing_ended_writer_failed.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_closing_ended_writer_failed.fetchAdd(1, .monotonic);
             return true;
         }
         if (nowNs(self.config.io) >= deadline_ns) {
-            if (comptime test_observe) {
+            if (comptime test_hook.on) {
                 if (self.outboundFlushed()) _ = test_closing_ended_deadline_flushed.fetchAdd(1, .monotonic) else _ = test_closing_ended_deadline_blocked.fetchAdd(1, .monotonic);
             }
             return true;
@@ -5542,16 +5507,15 @@ pub const Connection = struct {
             if (!self.closing_notify_staged) {
                 self.closing_notify_staged = true;
                 if (!pump.stageCloseNotify()) return true;
-                if (comptime test_observe) _ = test_close_notify_staged.fetchAdd(1, .monotonic);
                 if (!self.outboundFlushed()) return false;
             }
         }
         if (!self.closing_write_shut) {
             self.closing_write_shut = true;
             self.stream.shutdown(self.config.io, .send) catch {};
-            if (comptime test_observe) _ = test_closing_write_shut.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_closing_write_shut.fetchAdd(1, .monotonic);
         }
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (self.closing_peer_eof) _ = test_closing_ended_peer_eof.fetchAdd(1, .monotonic);
         }
         return self.closing_peer_eof;
@@ -5621,17 +5585,17 @@ pub const Connection = struct {
 
     fn h2cPauseFor(self: *Connection, reserve: usize) bool {
         if (self.outboundMemoryPaused()) {
-            if (comptime test_observe) {
+            if (comptime test_hook.on) {
                 if (self.h2c_ending) _ = test_closing_emit_deferred.fetchAdd(1, .monotonic);
             }
             return true;
         }
         if (self.ack_room_armed and !self.h2cAckRoom(reserve)) {
-            if (comptime test_observe) _ = test_ack_room_pauses.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_ack_room_pauses.fetchAdd(1, .monotonic);
             return true;
         }
         if (self.h2cQueueRoom(h2c_queue_room_per_pop)) return false;
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (self.h2c_ending) _ = test_closing_emit_deferred.fetchAdd(1, .monotonic);
         }
         return true;
@@ -6064,7 +6028,7 @@ pub const Connection = struct {
             // The actor is the only receiver; a handler running on it would
             // wait for itself.
             if (hctx.runs_inline) return error.WriteFailed;
-            if (comptime test_observe) _ = test_ack_room_waits.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_ack_room_waits.fetchAdd(1, .monotonic);
             const event = if (self.spaceIndex(stream_id)) |i| &self.space_events[i] else null;
             if (event) |e| e.reset();
             _ = self.ack_room_waiters.fetchAdd(1, .seq_cst); // W1
@@ -6169,7 +6133,7 @@ pub const Connection = struct {
             if (hctx.runs_inline) return error.WriteFailed;
             // Prove sparse/dense capacity wait for live gates. Debug (and
             // -Dobserve=true) only: same gate as the other hot test hooks.
-            if (comptime test_observe) test_waiting_for_space.store(@as(u32, stream_id), .release);
+            if (comptime test_hook.on) test_waiting_for_space.store(@as(u32, stream_id), .release);
             // Explicit lock ownership: unlock for wait, always reacquire uncancelable
             // before any return so caller defer unlock stays balanced.
             const event = if (self.spaceIndex(stream_id)) |i| &self.space_events[i] else null;
@@ -6360,7 +6324,7 @@ pub const Connection = struct {
             if (!parked) {
                 parked = true;
                 _ = self.budget_parks.fetchAdd(1, .monotonic);
-                if (comptime test_observe) _ = test_budget_waits.fetchAdd(1, .monotonic);
+                if (comptime test_hook.on) _ = test_budget_waits.fetchAdd(1, .monotonic);
             }
             self.unlockSession();
             const wait_res: anyerror!void = blk: {
@@ -6522,7 +6486,7 @@ pub const Connection = struct {
     /// window state the peer does not share.
     fn drainEmit(self: *Connection) !void {
         self.assertSessionHeld("drainEmit");
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_emit.load(.acquire)) return;
         }
         // The drain does not wait for memory. Pause hooks re-check room before
@@ -6562,8 +6526,8 @@ pub const Connection = struct {
             ) anyerror!void {
                 // A completed batch is still scheduler-originated output even
                 // when it is handed off after `sched.drain` returns.
-                if (comptime test_observe) test_in_sched_sink = true;
-                defer if (comptime test_observe) {
+                if (comptime test_hook.on) test_in_sched_sink = true;
+                defer if (comptime test_hook.on) {
                     test_in_sched_sink = false;
                 };
                 if (trace.enabled) batch.tickets_emitted += ticket_count;
@@ -6748,7 +6712,7 @@ pub const Connection = struct {
                 trace.bumpMax(&trace.emit_max, sink_ctx.tickets_emitted);
             }
         }
-        if (comptime test_observe) test_observed_sched_emits.store(self.sched.emits_total, .release);
+        if (comptime test_hook.on) test_observed_sched_emits.store(self.sched.emits_total, .release);
     }
 
     /// Complete-handler drain: join unticketed DATA while a drain-turn receipt
@@ -6781,8 +6745,8 @@ pub const Connection = struct {
             ) anyerror!void {
                 // A completed batch is still scheduler-originated output even
                 // when it is handed off after `sched.drain` returns.
-                if (comptime test_observe) test_in_sched_sink = true;
-                defer if (comptime test_observe) {
+                if (comptime test_hook.on) test_in_sched_sink = true;
+                defer if (comptime test_hook.on) {
                     test_in_sched_sink = false;
                 };
                 if (trace.enabled) batch.tickets_emitted += ticket_count;
@@ -7013,7 +6977,7 @@ pub const Connection = struct {
                 trace.bumpMax(&trace.emit_max, sink_ctx.tickets_emitted);
             }
         }
-        if (comptime test_observe) test_observed_sched_emits.store(self.sched.emits_total, .release);
+        if (comptime test_hook.on) test_observed_sched_emits.store(self.sched.emits_total, .release);
     }
 
     fn applyStreamResetIntent(self: *Connection, r: anytype) void {
@@ -7165,7 +7129,7 @@ pub const Connection = struct {
                     queued catch |err| switch (err) {
                         error.PoolFull, error.QueueFull => {
                             // Payload already freed by enqueueControl.
-                            if (comptime test_observe) {
+                            if (comptime test_hook.on) {
                                 if (class != .terminal) {
                                     if (err == error.PoolFull) _ = test_ctrl_ordinary_pool_full.fetchAdd(1, .monotonic) else _ = test_ctrl_ordinary_queue_full.fetchAdd(1, .monotonic);
                                 }
@@ -7176,7 +7140,7 @@ pub const Connection = struct {
                             if (class == .terminal) {
                                 self.finishIntentsAfterEnqueueFail(self.intent_batch[consumed..n]);
                                 consumed = n;
-                                if (comptime test_observe) _ = test_ctrl_terminal_full.fetchAdd(1, .monotonic);
+                                if (comptime test_hook.on) _ = test_ctrl_terminal_full.fetchAdd(1, .monotonic);
                                 self.noteServerClose("ctrl_terminal_full");
                                 self.writer_failed.store(true, .release);
                                 return error.OutOfMemory;
@@ -7218,7 +7182,7 @@ pub const Connection = struct {
                             continue;
                         },
                     };
-                    if (comptime test_observe) {
+                    if (comptime test_hook.on) {
                         if (f.typ == .rst_stream and self.controlPausedNow()) _ = test_rst_queued_paused.fetchAdd(1, .monotonic);
                         if (class == .terminal) {
                             const len = self.sched.terminal_len;
@@ -7296,7 +7260,7 @@ pub const Connection = struct {
     fn pushBareBarrier(self: *Connection, hctx: *HandlerCtx, stream_id: u31, ticket: u64, slot: u32) response.ResponseError!void {
         try self.waitForAckRoom(hctx, stream_id);
         self.sendFlushTicket(ticket, slot, false) catch return error.WriteFailed;
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (self.tls_driver) |pump| {
                 // Under `session_mu`, so nothing was pushed since: the room the
                 // barrier left. A drain's pop needs `pushes_per_pop` slots and
@@ -7390,7 +7354,7 @@ pub const Connection = struct {
         // build: the pump would panic on a completion it cannot post, so the
         // connection fails closed instead.
         if (self.ack_room_armed and self.acks.owed.load(.acquire) + wire_pump.terminal_posts > self.write_ack_buf.len) {
-            if (comptime test_observe) _ = test_ack_bound_refusals.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_ack_bound_refusals.fetchAdd(1, .monotonic);
             self.noteServerClose("ack_bound");
             self.writer_failed.store(true, .release);
             return error.WriteFailed;
@@ -7413,8 +7377,8 @@ pub const Connection = struct {
         // The teardown sentinel is uncounted, so a full queue after it is the
         // connection ending, not a gate that failed: no trap, no refusal.
         if (self.write_queue_ending.load(.seq_cst)) return error.WriteFailed;
-        if (comptime test_observe) _ = test_queue_push_refusals.fetchAdd(1, .monotonic);
-        if (std.debug.runtime_safety and !self.writeGoingAway() and !((comptime test_observe) and test_allow_full_queue_push.load(.acquire))) {
+        if (comptime test_hook.on) _ = test_queue_push_refusals.fetchAdd(1, .monotonic);
+        if (std.debug.runtime_safety and !self.writeGoingAway() and !((comptime test_hook.on) and test_allow_full_queue_push.load(.acquire))) {
             std.debug.panic("h2c write queue is full at a push: a pause hook or the barrier gate let it through", .{});
         }
         self.noteServerClose("queue_full");
@@ -7462,7 +7426,7 @@ pub const Connection = struct {
             }
         }
         if (n <= self.frame_pool.slab_bytes) {
-            if (self.frame_pool.tryRent(self.config.io)) |slab| {
+            if (self.frame_pool.tryRent()) |slab| {
                 _ = outbound_memory.frames_built.fetchAdd(1, .monotonic);
                 _ = outbound_memory.frames_from_slab.fetchAdd(1, .monotonic);
                 return slab;
@@ -7471,7 +7435,7 @@ pub const Connection = struct {
         if (n <= limits_mod.WIRE_CHUNK_SIZE) {
             const keep: usize = if (self.building_pop_frame) 0 else wire_const.POP_PUSHES;
             if (self.write_pool.freeCount() > keep) {
-                if (self.write_pool.tryRentIndex(self.config.io)) |idx| {
+                if (self.write_pool.tryRentIndex()) |idx| {
                     _ = outbound_memory.frames_built.fetchAdd(1, .monotonic);
                     _ = outbound_memory.frames_from_chunk.fetchAdd(1, .monotonic);
                     return self.write_pool.slabAt(idx);
@@ -7505,7 +7469,7 @@ pub const Connection = struct {
         std.debug.assert(n <= self.terminal_store.slab_bytes);
         const keep: usize = if (class == .final_goaway) 0 else 1;
         if (self.terminal_store.freeCount() > keep) {
-            if (self.terminal_store.tryRent(self.config.io)) |slot| {
+            if (self.terminal_store.tryRent()) |slot| {
                 _ = outbound_memory.frames_built.fetchAdd(1, .monotonic);
                 _ = outbound_memory.frames_from_terminal_store.fetchAdd(1, .monotonic);
                 return slot;
@@ -7563,15 +7527,15 @@ pub const Connection = struct {
         // Built in the drain-turn scratch: it owns no pool memory.
         if (self.payloadInScratch(buf)) return;
         if (self.frame_pool.containsPtr(buf.ptr)) {
-            self.frame_pool.release(self.config.io, self.frame_pool.slabFromPtr(buf.ptr));
+            self.frame_pool.release(self.frame_pool.slabFromPtr(buf.ptr));
             return;
         }
         if (self.terminal_store.containsPtr(buf.ptr)) {
-            self.terminal_store.release(self.config.io, self.terminal_store.slabFromPtr(buf.ptr));
+            self.terminal_store.release(self.terminal_store.slabFromPtr(buf.ptr));
             return;
         }
         if (self.write_pool.containsPtr(buf.ptr)) {
-            self.write_pool.releaseIndex(self.config.io, self.write_pool.indexFromPtr(buf.ptr));
+            self.write_pool.releaseIndex(self.write_pool.indexFromPtr(buf.ptr));
             return;
         }
         std.debug.panic("frame buffer of {d} bytes is in neither the frame pool nor the write pool", .{buf.len});
@@ -7599,7 +7563,7 @@ pub const Connection = struct {
     /// and a refusal fails the connection like any other write failure.
     fn leaseWriteChunk(self: *Connection, n: usize) error{OutOfMemory}!WriteLease {
         if (n <= limits_mod.WIRE_CHUNK_SIZE) {
-            if (self.write_pool.tryRentIndex(self.config.io)) |idx| {
+            if (self.write_pool.tryRentIndex()) |idx| {
                 _ = outbound_memory.chunks_leased.fetchAdd(1, .monotonic);
                 return .{
                     .bytes = self.write_pool.slabAt(idx),
@@ -7612,7 +7576,7 @@ pub const Connection = struct {
     }
 
     fn returnWriteChunk(self: *Connection, lease: WriteLease) void {
-        self.write_pool.releaseIndex(self.config.io, lease.pool_index);
+        self.write_pool.releaseIndex(lease.pool_index);
     }
 
     /// Hand `src` to the WritePump with accounting attached. With `owned` null,
@@ -7688,7 +7652,7 @@ pub const Connection = struct {
             // `err` is `WriteFailed` or `Canceled`; a cancel must not become a failed write.
             return err;
         };
-        if (comptime test_observe) _ = outbound_memory.chunks_to_pump.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) _ = outbound_memory.chunks_to_pump.fetchAdd(1, .monotonic);
     }
 
     /// The single exit from protocol bytes to transport bytes. Called ONLY by
@@ -7736,7 +7700,7 @@ pub const Connection = struct {
     /// Panics in safe builds; one predictable branch in ReleaseFast (the
     /// `wire_started` test at the call site).
     fn assertPrefaceFirst(plain: []const u8) void {
-        if (comptime test_observe) _ = test_preface_checks.fetchAdd(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_preface_checks.fetchAdd(1, .acq_rel);
         if (comptime !std.debug.runtime_safety) return;
         const check = checkPrefaceFirst(plain);
         if (check != .ok) {
@@ -7758,7 +7722,7 @@ pub const Connection = struct {
         owns_bytes: bool,
         complete_batch_receipt: bool,
     ) anyerror!void {
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (!test_in_sched_sink) {
                 _ = test_queue_wire_bypass.fetchAdd(1, .acq_rel);
             }
@@ -7774,7 +7738,7 @@ pub const Connection = struct {
         if (trace.enabled) trace.noteHandoff(ticket_count, plain.len);
         const trace_batch = trace.enabled and self.batchContainsTraceTicket(ticket_slot, ticket_count);
         if (trace_batch) self.trace_emit_ns.store(nowNs(self.config.io), .release);
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             const sends = test_wire_sends.fetchAdd(1, .acq_rel);
             const fail_after = test_force_wire_fail_after.load(.acquire);
             if (fail_after != 0 and sends + 1 >= fail_after) {
@@ -8039,7 +8003,7 @@ pub const Connection = struct {
             lease.arena.charge = lease.arena.charge.withRoute(r);
         }
 
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_fail_dispatch_alloc.load(.acquire)) {
                 if (test_fail_dispatch_request_cap.load(.acquire)) lease.arena.refusal = .request_cap;
                 return self.refuseDispatchForMemory(d, lease);
@@ -8182,7 +8146,7 @@ pub const Connection = struct {
         // zio's `registerTask` yields this actor while it holds `session_mu`:
         // a short convoy behind the new handlers, not a deadlock, because the
         // yield reschedules the actor and a handler blocked on the mutex parks.
-        const handle = if ((comptime test_observe) and test_force_spawn_fail)
+        const handle = if ((comptime test_hook.on) and test_force_spawn_fail)
             error.OutOfMemory
         else
             zio.spawnInto(connPlacement(), runHandlerJob, .{link});
@@ -8245,15 +8209,15 @@ pub const Connection = struct {
             if (link.core.task_counted) _ = self.live_task_handlers.fetchSub(1, .acq_rel);
         }
         link.core.noteHandlerEnd();
-        if (comptime test_observe) _ = test_observed_live_handlers.fetchSub(1, .acq_rel);
+        if (comptime test_hook.on) _ = test_observed_live_handlers.fetchSub(1, .acq_rel);
         dropHandlerRef(StreamLink, link);
     }
 
     fn runHandlerJob(link: *StreamLink) void {
         notePlacement(link.core.actor_thread);
         var marker: @TypeOf(handler_job_marker).Node = .unset;
-        if (comptime test_observe) handler_job_marker.set(&marker, {});
-        defer if (comptime test_observe) handler_job_marker.clear(&marker);
+        if (comptime test_hook.on) handler_job_marker.set(&marker, {});
+        defer if (comptime test_hook.on) handler_job_marker.clear(&marker);
         defer finishHandlerJob(link);
         runHandlerJobBody(link);
     }
@@ -8410,7 +8374,7 @@ pub const Connection = struct {
             .refused => .shed,
             .queued => blk: {
                 if (fresh) {
-                    if (comptime test_observe) _ = test_inline_budget_gated.fetchAdd(1, .monotonic);
+                    if (comptime test_hook.on) _ = test_inline_budget_gated.fetchAdd(1, .monotonic);
                 }
                 break :blk .wait;
             },
@@ -8466,7 +8430,7 @@ pub const Connection = struct {
             const job = self.handlers.slice()[idx].link.?;
             if (!self.sched.ctrl.hasOrdinaryEntry()) {
                 if (trace.enabled) _ = trace.inline_ctrl_full_n.fetchAdd(1, .monotonic);
-                if (comptime test_observe) _ = test_observed_inline_ctrl_full.fetchAdd(1, .monotonic);
+                if (comptime test_hook.on) _ = test_observed_inline_ctrl_full.fetchAdd(1, .monotonic);
                 break;
             }
             // Budget gate. The actor must not park, so a complete handler
@@ -8505,7 +8469,7 @@ pub const Connection = struct {
                     .wait => break,
                 }
             }
-            if (comptime test_observe) _ = test_observed_inline_jobs.fetchAdd(1, .monotonic);
+            if (comptime test_hook.on) _ = test_observed_inline_jobs.fetchAdd(1, .monotonic);
             job.hctx.runs_inline = true;
             runHandlerJobBody(job);
             // Give back what the job did not write.
@@ -8570,7 +8534,7 @@ pub const Connection = struct {
             if (!reservation_failed) {
                 self.processIntentsWithReceipt(receipt_ticket, receipt_slot, &receipt_attached) catch |err| {
                     if (err == error.Canceled) {
-                        if (comptime test_observe) _ = test_inline_drain_canceled.fetchAdd(1, .acq_rel);
+                        if (comptime test_hook.on) _ = test_inline_drain_canceled.fetchAdd(1, .acq_rel);
                         canceled = true;
                     } else {
                         self.failClosedOnIntentError();
@@ -8717,12 +8681,12 @@ pub const Connection = struct {
         self.session_mu.unlock();
         if (actor_marker.get() != self) {
             // Two counters, because one cannot be right (`lostWakeSince`).
-            const seq = if (comptime test_observe) self.releaseStarted() else 0;
-            if (comptime test_observe) {
+            const seq = if (comptime test_hook.on) self.releaseStarted() else 0;
+            if (comptime test_hook.on) {
                 if (test_release_hook) |h| h(self, .before_ring);
             }
             self.ring();
-            if (comptime test_observe) {
+            if (comptime test_hook.on) {
                 if (test_release_hook) |h| h(self, .after_ring);
                 self.releaseRung(seq);
             }
@@ -8784,7 +8748,7 @@ pub const Connection = struct {
     /// and moves before the ring; `releases_rung_max` is compared and moves
     /// after.
     fn lostWakeSince(self: *Connection, snapshot: usize) bool {
-        if (comptime !test_observe) return false;
+        if (comptime !test_hook.on) return false;
         if (self.releases_rung_max.load(.seq_cst) <= snapshot) return false;
         const empty = io_queue.chanLen(u8, &self.doorbell) == 0;
         return empty;
@@ -8801,7 +8765,7 @@ pub const Connection = struct {
     /// `driveTlsTurn`, and the send completion that frees a control entry is the
     /// next wake). The two rings that guard that case have their own unit tests.
     fn assertNoLostWake(self: *Connection, comptime where: []const u8) void {
-        if (comptime !test_observe) return;
+        if (comptime !test_hook.on) return;
         if (self.parkCheckFailed()) {
             std.debug.panic("actor parks in {s} with no wake token waiting after a handler released the session lock since its turn began (a lost wake)", .{where});
         }
@@ -8812,7 +8776,7 @@ pub const Connection = struct {
     /// absorbed (round 2 loaded `releases_at_park` here), so the wake audit
     /// compares against the turn-top snapshot instead.
     fn parkCheckFailed(self: *Connection) bool {
-        if (comptime !test_observe) return false;
+        if (comptime !test_hook.on) return false;
         if (self.lostWakeSince(self.releases_at_turn_top)) return true;
         if (test_release_hook) |h| h(self, .park_after_check);
         return false;
@@ -8835,7 +8799,7 @@ pub const Connection = struct {
     /// `lostWakeSince`, with the turn-top snapshot (`wakeAuditFailed`): the
     /// doorbell has one consumer, this task, and the wake was not a `.bell` arm.
     fn auditWake(self: *Connection, comptime where: []const u8) void {
-        if (comptime !test_observe) return;
+        if (comptime !test_hook.on) return;
         if (self.wakeAuditFailed()) {
             std.debug.panic("actor woke in {s} by something other than the bell after a handler released the session lock while it slept, and no wake token is waiting (a lost wake)", .{where});
         }
@@ -9362,8 +9326,8 @@ pub const Connection = struct {
         const deadline_ns = handlerDeadlineNs(deadline);
         const armed_ns = self.config.limits.handlerDeadlineNs(deadline_ns);
 
-        if (comptime test_observe) _ = test_deadline_waits.fetchAdd(1, .acq_rel);
-        defer if (comptime test_observe) {
+        if (comptime test_hook.on) _ = test_deadline_waits.fetchAdd(1, .acq_rel);
+        defer if (comptime test_hook.on) {
             _ = test_deadline_waits.fetchSub(1, .acq_rel);
         };
 
@@ -9647,7 +9611,7 @@ pub const Connection = struct {
         const self = link.enter() orelse return link.closedError();
         defer link.exit();
         const hctx = &link.hctx;
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             if (test_hold_abort.swap(false, .acq_rel)) {
                 _ = test_abort_held.fetchAdd(1, .acq_rel);
                 while (!test_release_abort.load(.acquire)) self.config.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -9655,7 +9619,7 @@ pub const Connection = struct {
         }
         try self.lockSession();
         defer self.unlockSession();
-        if (comptime test_observe) {
+        if (comptime test_hook.on) {
             const dwell = test_abort_dwell_ms.load(.acquire);
             if (dwell != 0) {
                 const attached = self.tls_driver != null;
@@ -9751,9 +9715,8 @@ pub const BenchHop = struct {
 
     /// One chunk of `drainLocalWrites`, for a test that reads the chunk first.
     fn completeLocalWrite(self: *BenchHop, chunk: wire_pump.WireChunk) void {
-        const io = self.conn.config.io;
         if (chunk.pool_index) |idx| {
-            self.conn.write_pool.releaseIndex(io, idx);
+            self.conn.write_pool.releaseIndex(idx);
         } else if (chunk.bytes.len != 0) {
             self.conn.config.gpa.free(chunk.bytes);
         }
@@ -9807,24 +9770,14 @@ test "t-894 leftover write acks: skip Forced is visible, Forced then deinit is q
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const limits = limits_mod.Limits.defaults;
-    var slabs = try slab_pool.SlabPool.init(gpa, io, limits.outbound_bytes_per_stream, 8);
+    var slabs = try slab_pool.SlabPool.init(gpa, limits.outbound_bytes_per_stream, 8);
     defer slabs.deinit(gpa);
     var requests = try testRequestPool();
     defer requests.deinit();
 
-    const bind = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try bind.listen(io, .{ .reuse_address = true });
-    const dest = listener.socket.address;
-    const peer = dest.connect(io, .{ .mode = .stream }) catch |err| {
-        listener.socket.close(io);
-        return err;
-    };
-    const accepted = listener.accept(io) catch |err| {
-        peer.close(io);
-        listener.socket.close(io);
-        return err;
-    };
-    listener.socket.close(io);
+    const pair = try SocketPair.open(io);
+    const peer = pair.peer;
+    const accepted = pair.accepted;
 
     var hop: BenchHop = undefined;
     hop.open(accepted, .{
@@ -9865,23 +9818,13 @@ test "a connection-window wait ends when the peer's credit arrives, not at the n
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const limits = limits_mod.Limits.defaults;
-    var slabs = try slab_pool.SlabPool.init(gpa, io, limits.outbound_bytes_per_stream, 8);
+    var slabs = try slab_pool.SlabPool.init(gpa, limits.outbound_bytes_per_stream, 8);
     defer slabs.deinit(gpa);
     var requests = try testRequestPool();
     defer requests.deinit();
-    const bind = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try bind.listen(io, .{ .reuse_address = true });
-    const dest = listener.socket.address;
-    const peer = dest.connect(io, .{ .mode = .stream }) catch |err| {
-        listener.socket.close(io);
-        return err;
-    };
-    const accepted = listener.accept(io) catch |err| {
-        peer.close(io);
-        listener.socket.close(io);
-        return err;
-    };
-    listener.socket.close(io);
+    const pair = try SocketPair.open(io);
+    const peer = pair.peer;
+    const accepted = pair.accepted;
     var hop: BenchHop = undefined;
     hop.open(accepted, .{
         .io = io,
@@ -9962,7 +9905,7 @@ test "teardown's sentinel fills the h2c write queue while a handler flushes: the
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, io);
+    try openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     const capacity = conn.write_ch_buf.len;
@@ -9999,7 +9942,7 @@ test "a push into a full h2c write queue fails the connection closed and never w
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, io);
+    try openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     test_allow_full_queue_push.store(true, .release);
@@ -10025,7 +9968,7 @@ test "an h2c connection refuses a write queue smaller than one pop's reservation
     var trap: TrapHop = undefined;
     var limits = limits_mod.Limits.defaults;
     limits.inbound_wire_chunks_per_connection = limits_mod.H2C_MIN_WRITE_QUEUE_CHUNKS - 1;
-    try std.testing.expectError(error.InvalidConfig, openTrapHopLimits(&trap, std.testing.allocator, std.testing.io, &.{}, limits));
+    try std.testing.expectError(error.InvalidConfig, openTrapHop(&trap, std.testing.allocator, std.testing.io, &.{}, limits, null));
 }
 
 test "a full DATA frame is built in a write-pool chunk and reaches the pump without a copy" {
@@ -10042,7 +9985,7 @@ test "a full DATA frame is built in a write-pool chunk and reaches the pump with
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopBigBody } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10108,7 +10051,7 @@ test "a write-pool frame the write queue refuses goes back to the write pool, an
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, io);
+    try openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -10191,7 +10134,7 @@ test "budget: a DATA frame with no payload carries no credit and still posts a c
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, io);
+    try openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     const conn = &hop.conn;
@@ -10230,7 +10173,7 @@ test "budget: a DATA frame is counted once, pending until the pump has it, wire 
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopBigBody } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10273,7 +10216,7 @@ test "budget: a packed batch of small DATA frames and controls releases exactly 
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10311,7 +10254,7 @@ test "budget: an inline job waits for room and runs when it comes back, with no 
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10387,7 +10330,7 @@ fn endFakeWaiters(conn: *Connection) void {
 test "budget queue: waiters are served in arrival order, and room too small for the head wakes no one" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, std.testing.io);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10445,7 +10388,7 @@ test "budget queue: waiters are served in arrival order, and room too small for 
 test "budget queue: a head refused by the SERVER cap is woken to fail, not left queued" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, std.testing.io);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10481,7 +10424,7 @@ test "budget queue: a head refused by the SERVER cap is woken to fail, not left 
 test "budget queue: leaving the queue returns an unused grant exactly once" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, std.testing.io);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10532,7 +10475,7 @@ test "budget queue: a waiter that leaves hands its room to a follower that fits"
     // follower must be served by the exit itself.
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, std.testing.io);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10561,7 +10504,7 @@ test "budget: a grant that arrives with a reset or a failed writer goes back" {
     // handler, which finds its stream over (or the writer dead) when it runs.
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, std.testing.io);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10599,7 +10542,7 @@ fn parkedTaskMain(conn: *Connection, hctx: *HandlerCtx, out: *?anyerror) void {
 
 fn cancelParkedScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, rt.io());
+    try openTrapHop(&trap, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     defer endFakeWaiters(conn);
@@ -10654,7 +10597,7 @@ test "budget queue: a gated inline job is served in arrival order behind task wr
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10725,7 +10668,7 @@ test "budget queue: a complete job whose stream is reset while it waits leaves t
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     try hop.preparePreface();
@@ -10768,7 +10711,7 @@ test "budget queue: a complete job whose stream is reset while it waits leaves t
 /// ingested: its job sits in `inline_sids`. For the tests of a complete job's
 /// budget entry.
 fn inlineEntryHop(trap: *TrapHop, gpa: std.mem.Allocator, io: std.Io, routes: []const router_mod.Route) !void {
-    try openTrapHopRoutes(trap, gpa, io, routes);
+    try openTrapHop(trap, gpa, io, routes, limits_mod.Limits.defaults, null);
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
     const lim = conn.config.limits.outbound_bytes_per_connection;
@@ -10892,7 +10835,7 @@ test "budget queue: admitting a complete job to an empty queue rings no bell; a 
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, io, &routes);
+    try openTrapHop(&trap, gpa, io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     const conn = &hop.conn;
@@ -10954,7 +10897,7 @@ test "rentFrame: a queued frame leaves POP_PUSHES chunks free, a frame built in 
     lim.frame_slabs_per_connection = 4;
     lim.inbound_wire_chunks_per_connection = wire_const.POP_PUSHES + 2;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, std.testing.allocator, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, std.testing.allocator, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     dropQueuedPreface(conn);
@@ -11015,7 +10958,7 @@ test "rentFrame: a terminal frame never needs a frame slab or a write chunk, and
     lim.max_streams_per_connection = 4;
     lim.max_streams_per_server = 16;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, std.testing.allocator, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, std.testing.allocator, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     dropQueuedPreface(conn);
@@ -11026,8 +10969,8 @@ test "rentFrame: a terminal frame never needs a frame slab or a write chunk, and
     // Take every chunk and every slab away: ordinary traffic has used all of them.
     var chunks: [16]u32 = undefined;
     var n_chunks: usize = 0;
-    defer for (chunks[0..n_chunks]) |idx| conn.write_pool.releaseIndex(std.testing.io, idx);
-    while (conn.write_pool.tryRentIndex(std.testing.io)) |idx| {
+    defer for (chunks[0..n_chunks]) |idx| conn.write_pool.releaseIndex(idx);
+    while (conn.write_pool.tryRentIndex()) |idx| {
         chunks[n_chunks] = idx;
         n_chunks += 1;
     }
@@ -11063,7 +11006,7 @@ test "the terminal ring, the pool's terminal share and the frame store all hold 
         lim.outbound_slabs_per_server = @max(lim.outbound_slabs_per_server, lim.max_streams_per_server);
         lim.intent_entries_per_connection = @max(lim.intent_entries_per_connection, try lim.intentEntriesMin());
         var trap: TrapHop = undefined;
-        try openTrapHopLimits(&trap, std.testing.allocator, std.testing.io, &.{}, lim);
+        try openTrapHop(&trap, std.testing.allocator, std.testing.io, &.{}, lim, null);
         defer trap.close();
         const conn = &trap.hop.conn;
         try std.testing.expectEqual(m + 3, try lim.terminalFrames());
@@ -11178,7 +11121,7 @@ fn refuseEveryAdmit(_: *anyopaque) bool {
 fn refusedBurstCase(m: usize) !void {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, try limitsForStreams(m));
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, try limitsForStreams(m), null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11223,7 +11166,7 @@ test "a rapid reset under the rate limit in one read chunk keeps the connection:
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11262,7 +11205,7 @@ test "a rapid reset under the rate limit in one read chunk keeps the connection:
 fn gracefulFinishCase(m: usize) !void {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, try limitsForStreams(m));
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, try limitsForStreams(m), null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11302,7 +11245,7 @@ test "a graceful shutdown with M live streams sends M RSTs and no ENHANCE_YOUR_C
 test "a ticket travels with its own frame: a leftover HEADERS does not take the next handler's ticket (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11350,7 +11293,7 @@ test "a ticket travels with its own frame: a leftover HEADERS does not take the 
 test "a header block is admitted whole: one ordinary entry left and a two-fragment response refuse the block, reset its stream once, and keep the connection (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11391,7 +11334,7 @@ test "a header block is admitted whole: one ordinary entry left and a two-fragme
 test "acks the edge refuses are owed and sent once the share has room (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11470,7 +11413,7 @@ test "nine PINGs in one read with two frame slabs: the acks that find no frame a
     lim.frame_slabs_per_connection = 2;
     lim.inbound_wire_chunks_per_connection = wire_const.POP_PUSHES + 2;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11499,7 +11442,7 @@ test "nine PINGs in one read with two frame slabs: the acks that find no frame a
 test "graceful phase 1 with no ordinary frame left: the GOAWAY goes, the PING is dropped, and nothing is left queued (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11524,7 +11467,7 @@ test "an early 413 with no frame for its response resets the stream instead of f
     var lim = limits_mod.Limits.defaults;
     lim.request_body_bytes = 1024;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11566,7 +11509,7 @@ fn expectDispatchRefusalReset(request_cap: bool, path: RefusalPath, want: frame.
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopBigBody } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, std.testing.io, &routes);
+    try openTrapHop(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11642,7 +11585,7 @@ fn expectRouteRefusalReset(which: RouteRefusal, path: RefusalPath) !void {
         acct.task_handlers.store(2, .release);
     }
     var trap: TrapHop = undefined;
-    try openTrapHopWith(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults, &acct);
+    try openTrapHop(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults, &acct);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11713,7 +11656,7 @@ test "a handler's own 503, refused by the ordinary share (its bytes spent), is r
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHandler503 } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, std.testing.io, &routes);
+    try openTrapHop(&trap, gpa, std.testing.io, &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11771,7 +11714,7 @@ test "a request refused for want of job memory, its response refused by a full o
 test "an error exit from ingest materializes what the read queued before the unlock (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11793,7 +11736,7 @@ test "an error exit from ingest materializes what the read queued before the unl
 test "a failed round does not stop the next: intents a refusal queued are materialized before the unlock (t-3562)" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11838,7 +11781,7 @@ fn crossedInOneChunkCase(tombstones: usize) !void {
     var lim = limits_mod.Limits.defaults;
     lim.stream_tombstones = tombstones;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     try trap.hop.preparePreface();
@@ -11912,7 +11855,7 @@ test "a limit that breaks the terminal bound is InvalidConfig, not a small wrong
 
 test "leaseWriteChunk refuses an empty pool and an oversized chunk, and counts the refusal" {
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, std.testing.allocator, std.testing.io);
+    try openTrapHop(&trap, std.testing.allocator, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     const refused_before = outbound_memory.chunks_refused.load(.monotonic);
@@ -11930,13 +11873,6 @@ test "leaseWriteChunk refuses an empty pool and an oversized chunk, and counts t
     conn.returnWriteChunk(leases[n - 1]);
     n -= 1;
     try std.testing.expectError(error.OutOfMemory, conn.leaseWriteChunk(limits_mod.WIRE_CHUNK_SIZE + 1));
-}
-
-test "recordFinalize first call stores 1" {
-    var slot: HandlerSlot = .{};
-    slot.in_use = true;
-    Connection.recordFinalize(&slot);
-    try std.testing.expectEqual(@as(u8, 1), slot.finalize_count.load(.acquire));
 }
 
 /// A small request pool for the tests that need a Connection and make no
@@ -11961,40 +11897,19 @@ const TrapHop = struct {
     }
 };
 
-fn openTrapHop(out: *TrapHop, gpa: std.mem.Allocator, io: std.Io) !void {
-    return openTrapHopRoutes(out, gpa, io, &.{});
-}
-
-fn openTrapHopRoutes(out: *TrapHop, gpa: std.mem.Allocator, io: std.Io, routes: []const router_mod.Route) !void {
-    return openTrapHopLimits(out, gpa, io, routes, limits_mod.Limits.defaults);
-}
-
-fn openTrapHopLimits(out: *TrapHop, gpa: std.mem.Allocator, io: std.Io, routes: []const router_mod.Route, limits: limits_mod.Limits) !void {
-    return openTrapHopWith(out, gpa, io, routes, limits, null);
-}
-
-/// `openTrapHopLimits` with the server's accounting, for a test of a
-/// refusal by share (the caller owns `accounting` and its route table).
-fn openTrapHopWith(out: *TrapHop, gpa: std.mem.Allocator, io: std.Io, routes: []const router_mod.Route, limits: limits_mod.Limits, accounting: ?*GlobalAccounting) !void {
+/// An h2c connection on a loopback socket pair, opened but not served.
+/// `accounting` is the server's, for a test of a refusal by share (the
+/// caller owns it and its route table); null for the others.
+fn openTrapHop(out: *TrapHop, gpa: std.mem.Allocator, io: std.Io, routes: []const router_mod.Route, limits: limits_mod.Limits, accounting: ?*GlobalAccounting) !void {
     out.gpa = gpa;
     out.io = io;
-    out.slabs = try slab_pool.SlabPool.init(gpa, io, limits_mod.Limits.defaults.outbound_bytes_per_stream, 8);
+    out.slabs = try slab_pool.SlabPool.init(gpa, limits_mod.Limits.defaults.outbound_bytes_per_stream, 8);
     errdefer out.slabs.deinit(gpa);
     out.requests = try testRequestPool();
     errdefer out.requests.deinit();
-    const bind = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try bind.listen(io, .{ .reuse_address = true });
-    const dest = listener.socket.address;
-    const peer = dest.connect(io, .{ .mode = .stream }) catch |err| {
-        listener.socket.close(io);
-        return err;
-    };
-    const accepted = listener.accept(io) catch |err| {
-        peer.close(io);
-        listener.socket.close(io);
-        return err;
-    };
-    listener.socket.close(io);
+    const pair = try SocketPair.open(io);
+    const peer = pair.peer;
+    const accepted = pair.accepted;
     out.peer = peer;
     out.hop.open(accepted, .{
         .io = io,
@@ -12018,7 +11933,7 @@ test "lease lookup does not scan: after a burst that touched every lease, a find
     var lim = limits_mod.Limits.defaults;
     lim.max_streams_per_connection = 8;
     var trap: TrapHop = undefined;
-    try openTrapHopLimits(&trap, gpa, std.testing.io, &.{}, lim);
+    try openTrapHop(&trap, gpa, std.testing.io, &.{}, lim, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     const n = conn.request_leases.capacity();
@@ -12088,7 +12003,7 @@ test "lease lookup does not scan: after a burst that touched every lease, a find
 pub fn testTrapDoubleFinalize(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     const link = trapAdmitJob(&trap.hop.conn, 1);
     // The second report must reach `recordFinalize`, so the first must not
@@ -12102,7 +12017,7 @@ pub fn testTrapDoubleFinalize(io: std.Io) void {
 pub fn testTrapLockDuringShutdownSweep(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     var node: @TypeOf(shutdown_sweep).Node = .unset;
     shutdown_sweep.set(&node, {});
@@ -12114,7 +12029,7 @@ pub fn testTrapLockDuringShutdownSweep(io: std.Io) void {
 pub fn testTrapLockSessionDuringShutdownSweep(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     var node: @TypeOf(shutdown_sweep).Node = .unset;
     shutdown_sweep.set(&node, {});
@@ -12126,7 +12041,7 @@ pub fn testTrapLockSessionDuringShutdownSweep(io: std.Io) void {
 pub fn testTrapUnlockedWakeHandlerWaiters(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     std.debug.assert(!trap.hop.conn.session_held);
     trap.hop.conn.wakeHandlerWaiters(1);
@@ -12209,7 +12124,7 @@ fn trapR158ParkedHolder(link: *StreamLink) void {
 pub fn testTrapR158Parked(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     trap_r158_ticket_slot.store(ticket_table.no_completion_slot, .release);
     const link = trapAdmitJob(&trap.hop.conn, 1);
@@ -12247,7 +12162,7 @@ pub fn testTrapR158Parked(io: std.Io) void {
 pub fn testTrapConservation(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     _ = trap.hop.conn.allocSlot(1) orelse std.debug.panic("trap allocSlot failed", .{});
     std.debug.assert(trap.hop.conn.slots_claimed == 1);
     std.debug.assert(trap.hop.conn.slots_finalized.load(.acquire) == 0);
@@ -12261,7 +12176,7 @@ pub fn testTrapConservation(io: std.Io) void {
 pub fn testTrapDeinitLive(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     const slot = trap.hop.conn.allocSlot(1) orelse std.debug.panic("trap allocSlot failed", .{});
     trap.hop.conn.admitHandler(slot);
     std.debug.assert(trap.hop.conn.live_handlers.load(.acquire) == 1);
@@ -12274,7 +12189,7 @@ pub fn testTrapDeinitLive(io: std.Io) void {
 pub fn testTrapErrorPathFreeze(io: std.Io) void {
     const gpa = std.heap.page_allocator;
     var trap: TrapHop = undefined;
-    openTrapHop(&trap, gpa, io) catch std.debug.panic("trap hop open failed", .{});
+    openTrapHop(&trap, gpa, io, &.{}, limits_mod.Limits.defaults, null) catch std.debug.panic("trap hop open failed", .{});
     defer trap.close();
     _ = trapAdmitJob(&trap.hop.conn, 1);
     std.debug.assert(trap.hop.conn.inline_sids.len != 0);
@@ -12312,7 +12227,7 @@ fn bootIntoBuffer(io: std.Io, lim: limits_mod.Limits, mode: Mode, bytes: usize) 
     var fba: std.heap.FixedBufferAllocator = .init(buffer);
     const boot = fba.allocator();
 
-    var slabs = try slab_pool.SlabPool.init(gpa, io, lim.outbound_bytes_per_stream, 8);
+    var slabs = try slab_pool.SlabPool.init(gpa, lim.outbound_bytes_per_stream, 8);
     defer slabs.deinit(gpa);
     var requests = try testRequestPool();
     defer requests.deinit();
@@ -12449,7 +12364,7 @@ fn drainDoorbell(conn: *Connection) void {
 
 fn releaseWakesScenario(rt: *zio.Runtime, gpa: std.mem.Allocator, way: ReleaseWay) !void {
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, rt.io());
+    try openTrapHop(&trap, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     drainDoorbell(conn);
@@ -12493,10 +12408,10 @@ test "release wake: a deferred unlock on an error return leaves a wake that a pa
 
 fn markerScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var trap_a: TrapHop = undefined;
-    try openTrapHop(&trap_a, gpa, rt.io());
+    try openTrapHop(&trap_a, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap_a.close();
     var trap_b: TrapHop = undefined;
-    try openTrapHop(&trap_b, gpa, rt.io());
+    try openTrapHop(&trap_b, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap_b.close();
     const a = &trap_a.hop.conn;
     const b = &trap_b.hop.conn;
@@ -12539,7 +12454,7 @@ test "release wake: an unlock by the actor's own task rings nothing; bound to an
 
 fn coalesceScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, rt.io());
+    try openTrapHop(&trap, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     drainDoorbell(conn);
@@ -12577,7 +12492,7 @@ fn selfDispatchScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         .handler = .{ .complete = .{ .ptr = undefined, .runFn = hopHundredBytes } },
     }};
     var trap: TrapHop = undefined;
-    try openTrapHopRoutes(&trap, gpa, rt.io(), &routes);
+    try openTrapHop(&trap, gpa, rt.io(), &routes, limits_mod.Limits.defaults, null);
     defer trap.close();
     const hop = &trap.hop;
     const conn = &hop.conn;
@@ -12670,7 +12585,7 @@ fn overlapHook(conn: *Connection, point: ReleasePoint) void {
 
 fn interleaveScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var trap: TrapHop = undefined;
-    try openTrapHop(&trap, gpa, rt.io());
+    try openTrapHop(&trap, gpa, rt.io(), &.{}, limits_mod.Limits.defaults, null);
     defer trap.close();
     const conn = &trap.hop.conn;
     hook_target = conn;
@@ -12808,7 +12723,7 @@ test "the oldest parked request's wait limit is an actor deadline: since_ns + co
         const bytes = try lim.slotBootBytes(.h2c);
         const buffer = try gpa.alignedAlloc(u8, .fromByteUnits(boot_plan.slot_align), bytes);
         defer gpa.free(buffer);
-        var slabs = try slab_pool.SlabPool.init(gpa, io, lim.outbound_bytes_per_stream, 8);
+        var slabs = try slab_pool.SlabPool.init(gpa, lim.outbound_bytes_per_stream, 8);
         defer slabs.deinit(gpa);
         var requests = try testRequestPool();
         defer requests.deinit();

@@ -17,10 +17,6 @@
 //! account is back to zero and logs an error otherwise, which fails the
 //! test; each test also checks the route counts at zero itself after its
 //! orphans returned.
-//!
-//! The file compiles against 35a2f7b, the commit before route shares, where
-//! every attack test fails: `@hasDecl` and `@hasField` keep the route reads
-//! out there.
 const std = @import("std");
 const zio = @import("zio");
 const starh2 = @import("starh2");
@@ -38,9 +34,6 @@ const Peer = starh2.Peer;
 const ms = std.time.ns_per_ms;
 const kib = 1024;
 const dummy: u8 = 0;
-
-/// True from this step on; false at 35a2f7b.
-const has_routes = @hasDecl(accounts, "RouteTable");
 
 fn nowNs() u64 {
     return zio.Timestamp.now(.monotonic).toNanoseconds();
@@ -341,22 +334,18 @@ const Rig = struct {
         if (self.key.len != 0) self.gpa.free(self.key);
     }
 
-    /// What route `route` holds of `res` (0 at 35a2f7b, which has no route
-    /// accounts).
+    /// What route `route` holds of `res`.
     fn routeCount(self: *Rig, route: u32, res: Res) usize {
-        if (comptime !has_routes) return 0;
         const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
-        return rec.count(@fromBackingInt(@intCast(@backingInt(res))));
+        return rec.count(res);
     }
 
     fn routeRefusals(self: *Rig, route: u32, res: Res) u64 {
-        if (comptime !has_routes) return 0;
         const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
         return rec.refusals[@backingInt(res)].load(.acquire);
     }
 
     fn routeShare(self: *Rig, route: u32, res: Res) usize {
-        if (comptime !has_routes) return 0;
         const rec = self.server.accounting.routes.recordOf(route) orelse return 0;
         return rec.shares[@backingInt(res)];
     }
@@ -366,14 +355,11 @@ const Rig = struct {
     }
 
     fn routeUnderflows(self: *Rig) u64 {
-        if (comptime !has_routes) return 0;
         return self.server.accounting.routes.underflows.load(.acquire);
     }
 };
 
-/// The route resources, by `accounts.RouteResource`'s order (which does not
-/// exist at 35a2f7b).
-const Res = enum(u2) { task_handlers, request_bytes, compression };
+const Res = accounts.RouteResource;
 
 fn testLimits() starh2.Limits {
     var l = starh2.Limits.defaults;
@@ -407,7 +393,7 @@ fn waitFor(comptime what: []const u8, ctx: anytype, comptime done: fn (@TypeOf(c
 }
 
 /// `waitFor` that only waits: the row prints its counters and its checks
-/// fail after, so an attack that never engaged (at 35a2f7b) is still shown.
+/// fail after, so an attack that never engaged is still shown.
 fn settle(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, timeout_ns: u64) void {
     const deadline = nowNs() + timeout_ns;
     while (!done(ctx) and nowNs() < deadline) zio.sleep(.fromMilliseconds(2)) catch {};
@@ -797,7 +783,6 @@ fn letGo(rig: *Rig, conns: []const *Conns) !void {
 }
 
 fn routesQuiet(rig: *Rig) bool {
-    if (comptime !has_routes) return true;
     const n: u32 = @intCast(rig.server.routes.len);
     for (0..n) |i| {
         inline for (.{ Res.task_handlers, Res.request_bytes, Res.compression }) |res| {
@@ -1157,10 +1142,8 @@ fn bytesRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     resetHandlers();
     const share = 4 * holder_bytes + 64 * kib;
     var routes = bytes_routes;
-    if (comptime @hasField(starh2.Route, "share")) {
-        routes[hold_route].share = .{ .request_bytes = share };
-        routes[post_route].share = .{ .request_bytes = 64 * kib };
-    }
+    routes[hold_route].share = .{ .request_bytes = share };
+    routes[post_route].share = .{ .request_bytes = 64 * kib };
     var rig: Rig = undefined;
     try rig.start(rt, gpa, tr, &routes, bytesLimits());
     defer rig.stop();
@@ -1409,7 +1392,6 @@ fn bootServer(rt: *zio.Runtime, gpa: std.mem.Allocator, routes: []const starh2.R
 /// route. The warn line and the error for an override above the server's
 /// limit log, so they run in a child (`shutdown_child route-share-boot`).
 fn bootShares(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
-    if (comptime !has_routes) return error.NoRouteAccounts;
     const l = starh2.Limits.defaults;
     inline for (.{ 1, 2, 8 }) |n| {
         const routes = bootRoutes(n);

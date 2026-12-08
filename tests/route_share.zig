@@ -13,11 +13,8 @@ const starh2 = @import("starh2");
 
 /// `routes` with every task route's share set to `limits`' server-wide limit
 /// of each route resource, so no route share refuses before the server does.
-/// Before route shares existed (`starh2.Route` has no `share`) it returns
-/// `routes` as they are, so a file that uses it still compiles there.
 pub fn wholeServer(comptime n: usize, routes: [n]starh2.Route, limits: starh2.Limits) [n]starh2.Route {
     var out = routes;
-    if (comptime !@hasField(starh2.Route, "share")) return out;
     for (&out) |*r| {
         if (r.handler != .task) continue;
         r.share = .{

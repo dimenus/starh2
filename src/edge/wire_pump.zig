@@ -245,7 +245,6 @@ pub var test_fail_next_write: test_hook.Hook(std.atomic.Value(bool)) = if (test_
 /// writing them, as a socket write that never completes would. Unlike
 /// `test_write_delay_ms`, it can be set after a connection is running.
 pub var test_hold_writes: test_hook.Hook(std.atomic.Value(bool)) = if (test_hook.on) .init(false) else {};
-const observe = @import("build_options").observe;
 /// Test-only: how many times a WritePump has entered the hold above. A test
 /// that sets the flag waits for this to rise before it relies on a held pump.
 pub var test_hold_entered: test_hook.Hook(std.atomic.Value(u64)) = if (test_hook.on) .init(0) else {};
@@ -363,8 +362,6 @@ pub const WritePump = struct {
     free_indices: ?*slab_pool.SlabPool = null,
     stopped: std.atomic.Value(bool) = .init(false),
     test_delay_ms: u64 = 0,
-    test_fail_after: u64 = 0,
-    writes_done: u64 = 0,
 
     fn post(self: *WritePump, c: WriteCompletion) void {
         _ = release_ledger.posted.fetchAdd(c.outbound_release, .monotonic);
@@ -386,7 +383,7 @@ pub const WritePump = struct {
             // A bitmap release never blocks, so returning a chunk cannot
             // deadlock shutdown the way a put into a full queue could.
             const pool = self.free_indices orelse unreachable;
-            pool.releaseIndex(self.io, idx);
+            pool.releaseIndex(idx);
         } else if (chunk.bytes.len != 0) {
             self.gpa.free(chunk.bytes);
         }
@@ -394,7 +391,7 @@ pub const WritePump = struct {
             var written_ns: u64 = 0;
             if (ok and chunk.ticket != 0) {
                 written_ns = nowNs(self.io);
-                if (comptime observe) {
+                if (comptime test_hook.on) {
                     test_last_ticket_ok_ns.store(written_ns, .release);
                     test_last_ticket_ok_id.store(chunk.ticket, .release);
                 }
@@ -501,8 +498,8 @@ pub const WritePump = struct {
             chunks[0] = first;
             var count: usize = 1;
             // Keep fault-injection timing exact: those tests describe one
-            // attempted chunk per configured delay/failure boundary.
-            if (self.test_delay_ms == 0 and self.test_fail_after == 0) {
+            // attempted chunk per configured delay.
+            if (self.test_delay_ms == 0) {
                 while (count < max_batch) {
                     const next = io_queue.tryRecv(WireChunk, self.from_actor) orelse break;
                     if (next.len == 0 and next.bytes.len == 0) {
@@ -513,7 +510,7 @@ pub const WritePump = struct {
                     count += 1;
                 }
             }
-            if ((comptime observe) and test_hold_writes.load(.acquire)) {
+            if ((comptime test_hook.on) and test_hold_writes.load(.acquire)) {
                 // Tells a test the pump is in the hold, with chunks taken and
                 // none written: the flag being set is not that, because the
                 // pump may read it later than the test wrote it.
@@ -536,8 +533,8 @@ pub const WritePump = struct {
                     return;
                 };
             }
-            const fail_next = if (comptime observe) test_fail_next_write.swap(false, .acq_rel) else false;
-            if (fail_next or (self.test_fail_after > 0 and self.writes_done >= self.test_fail_after)) {
+            const fail_next = if (comptime test_hook.on) test_fail_next_write.swap(false, .acq_rel) else false;
+            if (fail_next) {
                 for (chunks[0..count]) |chunk| self.releaseChunk(chunk, false, false);
                 self.failDrain();
                 self.post(.{ .shutdown = true });
@@ -569,7 +566,6 @@ pub const WritePump = struct {
                 self.post(.{ .shutdown = true });
                 return;
             };
-            self.writes_done += count;
             for (chunks[0..count]) |chunk| self.releaseChunk(chunk, true, false);
         }
         writer.interface.flush() catch {};
@@ -581,7 +577,8 @@ pub const WritePump = struct {
     }
 };
 
-fn nowNs(io: std.Io) u64 {
+/// The awake clock in nanoseconds. The one copy for the edge files.
+pub fn nowNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 

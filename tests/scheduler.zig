@@ -3,7 +3,7 @@ const std = @import("std");
 const starh2 = @import("starh2");
 
 fn testPool(gpa: std.mem.Allocator, slab_bytes: usize, capacity: usize) !starh2.edge.slab_pool.SlabPool {
-    return starh2.edge.slab_pool.SlabPool.init(gpa, std.testing.io, slab_bytes, capacity);
+    return starh2.edge.slab_pool.SlabPool.init(gpa, slab_bytes, capacity);
 }
 
 const SinkState = struct {
@@ -242,11 +242,6 @@ test "fair scheduler: terminal when ordinary full; zero windows" {
     defer sink3.emitted.deinit(gpa);
     try s3.drain(selfPtr(&sink3), SinkState.sink, selfPtr(&sink3), win0.stream, win0.conn, win0.build, selfPtr(&sink3));
     try std.testing.expect(s3.ctrl.entries_held.load(.acquire) >= 1 or sink3.emitted.items.len >= 1);
-}
-
-test "connection ControlPool constants match FairScheduler" {
-    const cp = starh2.edge.control_pool;
-    try std.testing.expectEqual(@as(usize, 64), cp.CONTROL_BEFORE_DATA);
 }
 
 test "zero stream window does not block other stream or control (session)" {

@@ -45,7 +45,6 @@ pub const ControlPool = struct {
     entries_held: std.atomic.Value(usize) = .init(0),
     terminal_bytes_held: std.atomic.Value(usize) = .init(0),
     terminal_entries_held: std.atomic.Value(usize) = .init(0),
-    controls_since_data: usize = 0,
 
     /// The two shares are separate arguments, so no caller can size the pool
     /// without saying how much is terminal.
@@ -120,18 +119,6 @@ pub const ControlPool = struct {
         const prev_b = self.terminal_bytes_held.fetchSub(n, .acq_rel);
         std.debug.assert(prev_b >= n);
     }
-
-    pub fn noteControl(self: *ControlPool) void {
-        self.controls_since_data += 1;
-    }
-
-    pub fn noteDataQuantum(self: *ControlPool) void {
-        self.controls_since_data = 0;
-    }
-
-    pub fn shouldForceData(self: *const ControlPool) bool {
-        return self.controls_since_data >= CONTROL_BEFORE_DATA;
-    }
 };
 
 const test_terminal_entries: usize = 16;
@@ -161,31 +148,6 @@ test "ordinary and terminal shares do not starve each other" {
     // And the other way: a full terminal share leaves ordinary frames alone.
     pool.release(1, 1);
     try std.testing.expect(pool.tryReserveOrdinary(1));
-}
-
-// The fairness gate. It replaced a `simulateFairnessGaps` helper that ignored
-// its argument and returned an empty slice — a checker that reports "clean"
-// while measuring nothing. This test drives the real counters instead, and
-// asserts both directions: DATA is forced often enough, and no gap ever
-// exceeds the bound.
-test "10k nonterminal controls force DATA at <=64 gaps" {
-    var pool = ControlPool.init(64 * 1024, 256, test_terminal_bytes, test_terminal_entries);
-    var max_gap: usize = 0;
-    var gap: usize = 0;
-    var data_quanta: usize = 0;
-    var i: usize = 0;
-    while (i < 10_000) : (i += 1) {
-        pool.noteControl();
-        gap += 1;
-        if (pool.shouldForceData()) {
-            if (gap > max_gap) max_gap = gap;
-            pool.noteDataQuantum();
-            data_quanta += 1;
-            gap = 0;
-        }
-    }
-    try std.testing.expect(data_quanta >= 10_000 / CONTROL_BEFORE_DATA);
-    try std.testing.expect(max_gap <= CONTROL_BEFORE_DATA);
 }
 
 test "a header block is reserved whole or not at all" {

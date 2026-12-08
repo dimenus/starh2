@@ -165,28 +165,6 @@ fn endsWithIgnoreCase(hay: []const u8, suffix: []const u8) bool {
     return eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
 }
 
-/// Join multiple Accept-Encoding field values with ", " (RFC 9110 combined form).
-pub fn joinAcceptEncoding(allocator: std.mem.Allocator, values: []const []const u8) std.mem.Allocator.Error![]u8 {
-    if (values.len == 0) return try allocator.dupe(u8, "");
-    var total: usize = 0;
-    for (values, 0..) |v, i| {
-        total += v.len;
-        if (i + 1 < values.len) total += 2;
-    }
-    var out = try allocator.alloc(u8, total);
-    var off: usize = 0;
-    for (values, 0..) |v, i| {
-        @memcpy(out[off..][0..v.len], v);
-        off += v.len;
-        if (i + 1 < values.len) {
-            out[off] = ',';
-            out[off + 1] = ' ';
-            off += 2;
-        }
-    }
-    return out;
-}
-
 /// Merge `accept-encoding` into an existing Vary value without duplicating it.
 pub fn mergeVaryAcceptEncoding(allocator: std.mem.Allocator, existing: ?[]const u8) std.mem.Allocator.Error![]u8 {
     const token = "accept-encoding";

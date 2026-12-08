@@ -742,7 +742,7 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     flushers_started.store(0, .release);
     defer flush_gate.store(true, .release);
     defer wire_pump.test_hold_writes.store(false, .release);
-    const waits_0 = if (comptime conn_mod.test_observe and @hasDecl(conn_mod, "test_ack_room_waits")) conn_mod.test_ack_room_waits.load(.monotonic) else 0;
+    const waits_0 = if (comptime starh2.edge.test_hook.on) conn_mod.test_ack_room_waits.load(.monotonic) else 0;
     const held_0 = wire_pump.test_hold_entered.load(.acquire);
     bulk_started.store(false, .release);
 
@@ -841,11 +841,11 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     zio.sleep(.fromMilliseconds(150)) catch {};
     try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
     try std.testing.expectEqual(@as(usize, flusher_streams + 1), server.accounting.active_streams.load(.acquire));
-    if (comptime conn_mod.test_observe and @hasDecl(conn_mod, "test_ack_room_waits")) {
+    if (comptime starh2.edge.test_hook.on) {
         // The barriers really waited: without a wait there was nothing to test.
         try std.testing.expect(conn_mod.test_ack_room_waits.load(.monotonic) > waits_0);
     }
-    if (comptime conn_mod.test_observe and @hasDecl(conn_mod, "test_queue_push_refusals")) {
+    if (comptime starh2.edge.test_hook.on) {
         try std.testing.expectEqual(@as(usize, 0), conn_mod.test_queue_push_refusals.load(.monotonic));
     }
 
@@ -1209,7 +1209,7 @@ fn runPack(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void
     };
     try server.waitUntilListening(5 * std.time.ns_per_s);
 
-    // `chunks_to_pump` counts only under `test_observe` (debug builds): in a
+    // `chunks_to_pump` counts only under `test_hook.on` (debug builds): in a
     // build without it this stays 0 and the `chunks > 0` check below fails.
     const chunks_0 = om.chunks_to_pump.load(.monotonic);
     const pauses_0 = om.drain_memory_pauses.load(.monotonic);

@@ -294,31 +294,6 @@ pub const Parser = struct {
         return r.event;
     }
 
-    /// Ingest all complete frames from `input`, calling `handler` for each.
-    /// `handler` must `event.deinit(gpa)` before it returns; that is a no-op
-    /// when the payload is a scratch borrow.
-    pub fn ingestAll(
-        self: *Parser,
-        input: []const u8,
-        context: anytype,
-        comptime handler: fn (@TypeOf(context), FrameEvent) anyerror!void,
-    ) ParseError!void {
-        var remaining = input;
-        while (remaining.len > 0) {
-            const before_len = remaining.len;
-            // Feed one byte at a time through a sliding approach: try whole remaining
-            const maybe = try self.ingestOne(remaining);
-            if (maybe) |result| {
-                try handler(context, result.event);
-                remaining = remaining[result.consumed..];
-            } else {
-                // consumed all remaining into partial state
-                return;
-            }
-            if (remaining.len == before_len) return error.ProtocolError; // no progress
-        }
-    }
-
     const IngestOneResult = struct { event: FrameEvent, consumed: usize };
 
     pub fn ingestOne(self: *Parser, input: []const u8) ParseError!?IngestOneResult {
@@ -397,20 +372,6 @@ pub const Parser = struct {
 };
 
 pub const Serializer = struct {
-    pub fn writeFrame(writer: anytype, typ: FrameType, flags: FrameFlags, stream_id: u31, payload: []const u8) !void {
-        if (payload.len > DEFAULT_MAX_FRAME_SIZE) return error.FrameSizeError;
-        var hdr_buf: [FRAME_HEADER_LEN]u8 = undefined;
-        const hdr = FrameHeader{
-            .length = @intCast(payload.len),
-            .type = typ,
-            .flags = flags,
-            .stream_id = stream_id,
-        };
-        hdr.encode(&hdr_buf);
-        try writer.writeAll(&hdr_buf);
-        try writer.writeAll(payload);
-    }
-
     pub fn settingsFrame(buf: []u8, ack: bool, settings: []const Setting) error{BufferTooSmall}!usize {
         if (ack) {
             if (buf.len < FRAME_HEADER_LEN) return error.BufferTooSmall;

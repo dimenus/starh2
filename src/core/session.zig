@@ -872,8 +872,6 @@ pub const Session = struct {
         return self.intent_storage[0..n];
     }
 
-    pub fn releaseDrainedIntents(_: *Session, _: []Intent) void {}
-
     pub fn intentCapacity(self: *const Session) usize {
         return self.intent_storage.len;
     }
@@ -3279,7 +3277,6 @@ test "bad preface" {
             else => {},
         }
     }
-    session.releaseDrainedIntents(intents);
     try session.ingest("GET / HTTP/1.1\r\n");
     try std.testing.expect(session.terminal == .goaway);
     // Drain connection-error intents produced by failure
@@ -3291,7 +3288,6 @@ test "bad preface" {
                 else => {},
             }
         }
-        session.releaseDrainedIntents(more);
     }
 }
 

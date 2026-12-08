@@ -35,19 +35,6 @@ pub const Method = enum {
         if (std.mem.eql(u8, s, "PATCH")) return .PATCH;
         return .other;
     }
-
-    pub fn toString(self: Method) []const u8 {
-        return switch (self) {
-            .GET => "GET",
-            .POST => "POST",
-            .PUT => "PUT",
-            .DELETE => "DELETE",
-            .HEAD => "HEAD",
-            .OPTIONS => "OPTIONS",
-            .PATCH => "PATCH",
-            .other => "OTHER",
-        };
-    }
 };
 
 pub const Header = struct {

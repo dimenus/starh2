@@ -23,10 +23,6 @@
 //!   are free.
 //! - Boot: a `Server.init` whose `max_connections` needs more descriptors than
 //!   the process can get fails with `FileLimitTooLow`.
-//!
-//! The file compiles against the tree before these defences too (the new
-//! `Limits` fields and counters are reached through `@hasField` and
-//! `@hasDecl`), so the same gates show the attacks succeed there.
 const std = @import("std");
 const builtin = @import("builtin");
 const zio = @import("zio");
@@ -48,28 +44,6 @@ const nowNs = wire_client.nowNs;
 
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
-
-// ---------------------------------------------------------------------------
-// Limits and counters that may not exist in the tree under test.
-
-fn setLimit(limits: *starh2.Limits, comptime name: []const u8, value: anytype) void {
-    if (@hasField(starh2.Limits, name)) @field(limits, name) = value;
-}
-
-fn counter(comptime Container: type, comptime name: []const u8) u64 {
-    if (@hasDecl(Container, name)) return @field(Container, name).load(.acquire);
-    return 0;
-}
-
-/// The response grace under either name: the old tree calls it
-/// `slow_consumer_timeout_ns` and measures any progress.
-fn setResponseGrace(limits: *starh2.Limits, value: u64) void {
-    if (@hasField(starh2.Limits, "response_min_rate_grace_ns")) {
-        @field(limits, "response_min_rate_grace_ns") = value;
-    } else {
-        @field(limits, "slow_consumer_timeout_ns") = value;
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Routes.
@@ -484,11 +458,11 @@ fn silentMain(gpa: std.mem.Allocator, transport: Transport, port: u16, r: *Silen
 
 fn runSilent(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void {
     var limits = starh2.Limits.defaults;
-    setLimit(&limits, "request_body_min_rate_grace_ns", @as(u64, body_grace_ms * ms));
+    limits.request_body_min_rate_grace_ns = @as(u64, body_grace_ms * ms);
     var run: Running = undefined;
     try startServer(rt, gpa, if (transport == .tls) .tls else .h2c, limits, &run);
     defer run.stop();
-    const rate_before = counter(session_mod, "body_rate_expiries");
+    const rate_before = session_mod.body_rate_expiries.load(.acquire);
 
     var r: SilentResult = .{};
     const t = try std.Thread.spawn(.{}, silentMain, .{ gpa, transport, run.port(), &r });
@@ -499,7 +473,7 @@ fn runSilent(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !vo
     try serveGood(gpa, transport, run.port());
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
     if (r.err) |err| return err;
-    const rate_fired = counter(session_mod, "body_rate_expiries") - rate_before;
+    const rate_fired = session_mod.body_rate_expiries.load(.acquire) - rate_before;
     const after_ms = if (r.last_reset_ns == 0) 0 else (r.last_reset_ns - r.sent_ns) / ms;
     std.debug.print("hardening {s} silent HEADERS: {d} of {d} streams reset (CANCEL: {d}), last {d} ms after HEADERS; body_rate_expiries +{d}; active_streams now {d}\n", .{
         @tagName(transport),                                 r.resets, silent_streams, r.resets - r.wrong_code, after_ms, rate_fired,
@@ -536,8 +510,8 @@ const drip_grace_ms = 500;
 
 fn rateLimits() starh2.Limits {
     var limits = starh2.Limits.defaults;
-    setLimit(&limits, "request_body_min_rate_bytes_per_s", rate_limit_bps);
-    setLimit(&limits, "request_body_min_rate_grace_ns", @as(u64, drip_grace_ms * ms));
+    limits.request_body_min_rate_bytes_per_s = rate_limit_bps;
+    limits.request_body_min_rate_grace_ns = @as(u64, drip_grace_ms * ms);
     return limits;
 }
 
@@ -705,8 +679,8 @@ fn runBodyRate(rt: *zio.Runtime, gpa: std.mem.Allocator, ep: Endpoint) !void {
     var run: Running = undefined;
     try startServer(rt, gpa, ep, rateLimits(), &run);
     defer run.stop();
-    const h2_rate_before = counter(session_mod, "body_rate_expiries");
-    const h1_rate_before = counter(h1_mod, "body_rate_expiries");
+    const h2_rate_before = session_mod.body_rate_expiries.load(.acquire);
+    const h1_rate_before = h1_mod.body_rate_expiries.load(.acquire);
 
     // The drip and the honest upload run at once; the good client is served
     // while the drip holds its stream.
@@ -724,7 +698,7 @@ fn runBodyRate(rt: *zio.Runtime, gpa: std.mem.Allocator, ep: Endpoint) !void {
     if (dripped.err) |err| return err;
     if (fair.err) |err| return err;
     if (good.err) |err| return err;
-    const fired = (counter(session_mod, "body_rate_expiries") - h2_rate_before) + (counter(h1_mod, "body_rate_expiries") - h1_rate_before);
+    const fired = (session_mod.body_rate_expiries.load(.acquire) - h2_rate_before) + (h1_mod.body_rate_expiries.load(.acquire) - h1_rate_before);
     std.debug.print("hardening {s} body rate: drip ended {s} ({d}) after {d} ms with {d} of {d} bytes sent; honest upload ended {s} ({d}) after {d} ms with {d} bytes; body_rate_expiries +{d}\n", .{
         @tagName(ep),       @tagName(dripped.end), dripped.status_or_code, dripped.elapsed_ms, dripped.sent, drip.total,
         @tagName(fair.end), fair.status_or_code,   fair.elapsed_ms,        fair.sent,          fired,
@@ -793,7 +767,7 @@ const Held = enum { stream, connection };
 fn trickleClient(gpa: std.mem.Allocator, transport: Transport, port: u16, held: Held, r: *TrickleResult) !void {
     const w = try openShort(gpa, transport, port);
     defer w.close();
-    var req = try h2c.buildClientPreface(gpa, .empty);
+    var req = try h2c.buildClientPreface(gpa, &.{});
     defer req.deinit(gpa);
     var sbuf: [64]u8 = undefined;
     const settings = [_]frame.Setting{.{ .id = .initial_window_size, .value = if (held == .stream) 0 else 1 << 30 }};
@@ -894,13 +868,13 @@ fn runConnectionRate(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transp
 
 fn runResponseRateHeld(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, held: Held) !void {
     var limits = starh2.Limits.defaults;
-    setResponseGrace(&limits, response_grace_ms * ms);
-    setLimit(&limits, "response_min_rate_bytes_per_s", rate_limit_bps);
+    limits.response_min_rate_grace_ns = response_grace_ms * ms;
+    limits.response_min_rate_bytes_per_s = rate_limit_bps;
     var run: Running = undefined;
     try startServer(rt, gpa, if (transport == .tls) .tls else .h2c, limits, &run);
     defer run.stop();
-    const resets_before = counter(conn_mod, "response_rate_resets");
-    const rule_before = counter(conn_mod, "response_rate_rule_resets");
+    const resets_before = conn_mod.response_rate_resets.load(.acquire);
+    const rule_before = conn_mod.response_rate_rule_resets.load(.acquire);
     big_error.store(0, .release);
     big_done.store(false, .release);
     big_rounds = if (held == .stream) 1 else 4;
@@ -919,8 +893,8 @@ fn runResponseRateHeld(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Tran
     if (sse.err) |err| return err;
     const handler_deadline = nowNs() + 2 * std.time.ns_per_s;
     while (!big_done.load(.acquire) and nowNs() < handler_deadline) zio.sleep(.fromMilliseconds(5)) catch {};
-    const fired = counter(conn_mod, "response_rate_resets") - resets_before;
-    const rule_fired = counter(conn_mod, "response_rate_rule_resets") - rule_before;
+    const fired = conn_mod.response_rate_resets.load(.acquire) - resets_before;
+    const rule_fired = conn_mod.response_rate_rule_resets.load(.acquire) - rule_before;
     std.debug.print("hardening {s} response rate, {s} window: 1-byte window stream reset={} (code {d}) after {d} ms, {d} bytes taken over {d} updates; handler ended {s}; sparse SSE {d} events ended={} reset={}; response_rate_resets +{d} (rate rule +{d})\n", .{
         @tagName(transport),                                                        @tagName(held), trickle.reset, trickle.code, trickle.elapsed_ms, trickle.data_bytes, trickle.updates,
         @tagName(@as(BigEnd, @fromBackingInt(@intCast(big_error.load(.acquire))))), sse.events,     sse.ended,     sse.reset,    fired,              rule_fired,
@@ -1015,7 +989,7 @@ const QueuedClient = struct {
 fn runQueuedStall(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void {
     const wire_pump = starh2.edge.wire_pump;
     var limits = starh2.Limits.defaults;
-    setLimit(&limits, "write_byte_timeout_ns", @as(u64, write_byte_ms * ms));
+    limits.write_byte_timeout_ns = @as(u64, write_byte_ms * ms);
     var run: Running = undefined;
     try startServer(rt, gpa, .h2c, limits, &run);
     defer run.stop();
@@ -1088,7 +1062,7 @@ fn exactClientMain(gpa: std.mem.Allocator, transport: Transport, port: u16, whic
 fn exactClient(gpa: std.mem.Allocator, transport: Transport, port: u16, which: ExactWindow, r: *ExactResult) !void {
     const w = try Wire.open(gpa, transport, port);
     defer w.close();
-    var req = try h2c.buildClientPreface(gpa, .empty);
+    var req = try h2c.buildClientPreface(gpa, &.{});
     defer req.deinit(gpa);
     var sbuf: [64]u8 = undefined;
     const window: u32 = if (which == .stream) exact_len else 1 << 30;
@@ -1153,8 +1127,8 @@ const body_idle_ms = 600;
 fn runQueuedCredit(rt: *zio.Runtime, gpa: std.mem.Allocator, _: Transport) !void {
     var limits = starh2.Limits.defaults;
     // Only the body clock is under test: no socket clock, no rate rule.
-    setLimit(&limits, "write_byte_timeout_ns", @as(u64, 0));
-    setLimit(&limits, "request_body_idle_timeout_ns", @as(u64, body_idle_ms * ms));
+    limits.write_byte_timeout_ns = @as(u64, 0);
+    limits.request_body_idle_timeout_ns = @as(u64, body_idle_ms * ms);
     var path_buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/starh2-hard-{d}-credit.sock", .{std.c.getpid()});
     var run: Running = undefined;
@@ -1190,7 +1164,7 @@ fn creditClientMain(gpa: std.mem.Allocator, path: []const u8, r: *CreditResult) 
 fn creditClient(gpa: std.mem.Allocator, path: []const u8, r: *CreditResult) !void {
     const w = try Wire.connectUnix(gpa, .h2c, path, wb_rcvbuf);
     defer w.close();
-    var req = try h2c.buildClientPreface(gpa, .empty);
+    var req = try h2c.buildClientPreface(gpa, &.{});
     defer req.deinit(gpa);
     var sbuf: [64]u8 = undefined;
     const settings = [_]frame.Setting{.{ .id = .initial_window_size, .value = 1 << 30 }};
@@ -1381,7 +1355,7 @@ fn wbOpen(gpa: std.mem.Allocator, t: WbTransport, run: *const Running, path: []c
             // the socket, never by flow control (a 1 MiB stream window fits
             // in a Linux loopback send buffer, and the stream clock would
             // decide instead).
-            var req = try h2c.buildClientPreface(gpa, .empty);
+            var req = try h2c.buildClientPreface(gpa, &.{});
             defer req.deinit(gpa);
             var sbuf: [64]u8 = undefined;
             const settings = [_]frame.Setting{ .{ .id = .max_concurrent_streams, .value = 256 }, .{ .id = .initial_window_size, .value = 1 << 30 } };
@@ -1466,7 +1440,7 @@ fn runWriteByte(rt: *zio.Runtime, gpa: std.mem.Allocator, t: WbTransport) !void 
 
 fn runWriteByteRead(rt: *zio.Runtime, gpa: std.mem.Allocator, t: WbTransport, rd: WbRead) !void {
     var limits = starh2.Limits.defaults;
-    setLimit(&limits, "write_byte_timeout_ns", @as(u64, write_byte_ms * ms));
+    limits.write_byte_timeout_ns = @as(u64, write_byte_ms * ms);
     var path_buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/starh2-hard-{d}-{s}.sock", .{ std.c.getpid(), @tagName(t) });
     var run: Running = undefined;
@@ -1821,7 +1795,7 @@ fn tailClientRun(gpa: std.mem.Allocator, t: Transport, path: []const u8, shape: 
     const w = try Wire.connectUnix(gpa, t, path, wb_rcvbuf);
     defer w.close();
     try w.handshake();
-    var req = try h2c.buildClientPreface(gpa, .empty);
+    var req = try h2c.buildClientPreface(gpa, &.{});
     defer req.deinit(gpa);
     var sbuf: [64]u8 = undefined;
     const settings = [_]frame.Setting{ .{ .id = .max_concurrent_streams, .value = 256 }, .{ .id = .initial_window_size, .value = 1 << 30 } };
@@ -2109,8 +2083,8 @@ const RawConn = struct {
 };
 
 const AcceptResult = struct {
-    /// The server's accept error count, when the tree under test has one.
-    errors: ?*const std.atomic.Value(u64),
+    /// The server's accept error count.
+    errors: *const std.atomic.Value(u64),
     err: ?anyerror = null,
     done: std.atomic.Value(bool) = .init(false),
     errors_before: u64 = 0,
@@ -2126,7 +2100,7 @@ const AcceptResult = struct {
     restored: std.atomic.Value(bool) = .init(false),
 
     fn errorCount(r: *const AcceptResult) u64 {
-        return if (r.errors) |e| e.load(.acquire) else 0;
+        return r.errors.load(.acquire);
     }
 };
 
@@ -2239,14 +2213,11 @@ fn acceptClient(port: u16, r: *AcceptResult) !void {
         return err;
     };
     defer starved.close();
-    // The error happened: the server counts the failed accept. (The tree
-    // before these defences has no count; there the window is fixed.)
+    // The error happened: the server counts the failed accept.
     const error_deadline = nowNs() + 2 * std.time.ns_per_s;
     while (true) {
         r.absorbed.absorb();
-        if (r.errors == null) {
-            if (nowNs() >= error_deadline - 1700 * ms) break;
-        } else if (r.errorCount() > r.errors_before or nowNs() >= error_deadline) break;
+        if (r.errorCount() > r.errors_before or nowNs() >= error_deadline) break;
         threadSleepMs(1);
     }
     // While it holds: the starved client is not served (it cannot be, with
@@ -2292,7 +2263,7 @@ fn runAcceptError(rt: *zio.Runtime, gpa: std.mem.Allocator, _: Transport) !void 
     var run: Running = undefined;
     try startServer(rt, gpa, .h1c, starh2.Limits.defaults, &run);
     defer run.stop();
-    var r: AcceptResult = .{ .errors = if (@hasField(starh2.Server, "accept_errors")) &run.server.accept_errors else null };
+    var r: AcceptResult = .{ .errors = &run.server.accept_errors };
     const t = try std.Thread.spawn(.{}, acceptMain, .{ run.port(), &r });
     while (!r.go_restore.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
     r.restored.store(true, .release);

@@ -120,7 +120,7 @@ fn runHandshakeTimeout(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         // reason: it held the socket for most of the timeout, and it counted
         // a timeout rather than a failed handshake.
         try std.testing.expect(elapsed >= handshake_timeout_ns / 2);
-        if (conn_mod.test_observe) {
+        if (starh2.edge.test_hook.on) {
             try std.testing.expectEqual(timeouts_before + 1, timeouts.load(.acquire));
         }
     }
@@ -371,7 +371,7 @@ fn runHandshakeAlerts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const elapsed = try waitServerClose(stream);
         try std.testing.expect(elapsed < frag_timeout_ns / 4);
         try waitReleased(&server);
-        if (conn_mod.test_observe) {
+        if (starh2.edge.test_hook.on) {
             try std.testing.expectEqual(alerts_before + 1, tls_edge.test_handshake_alerts.load(.acquire));
         }
         if (case.alert == .no_application_protocol) {

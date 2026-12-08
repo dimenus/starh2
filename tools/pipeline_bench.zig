@@ -379,7 +379,6 @@ const ConnHopCtx = struct {
         self.gpa = gpa;
         self.slabs = try starh2.edge.slab_pool.SlabPool.init(
             gpa,
-            io,
             starh2.Limits.defaults.outbound_bytes_per_stream,
             8,
         );

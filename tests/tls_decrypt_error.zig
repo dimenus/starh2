@@ -317,7 +317,7 @@ fn runRounds(rt: *zio.Runtime, gpa: std.mem.Allocator, proto: Proto) !void {
 }
 
 fn runCase(proto: Proto) !void {
-    if (comptime !starh2.edge.tls_edge.observe) return error.SkipZigTest;
+    if (comptime !starh2.edge.test_hook.on) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(2) });
     defer rt.deinit();

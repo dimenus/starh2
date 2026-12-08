@@ -160,7 +160,7 @@ fn oneConnection(port: u16, gpa: std.mem.Allocator, shape: Shape) !void {
     if (!std.mem.eql(u8, alpn, "h2")) return error.Alpn;
     var conn: tls.nonblock.Connection = .init(hs.cipher().?);
 
-    var wire = try h2c.buildClientPreface(gpa, .empty);
+    var wire = try h2c.buildClientPreface(gpa, &.{});
     defer wire.deinit(gpa);
     switch (shape) {
         .refused_stream => for (0..stream_limit + refused_streams) |i|

@@ -42,25 +42,12 @@ const limits_mod = @import("../core/wire_const.zig");
 const io_queue = @import("io_queue.zig");
 const wire_pump = @import("wire_pump.zig");
 
-/// Same gate as `connection.test_observe`: Debug (the suite) and
-/// `-Dobserve=true` ReleaseFast. Plain ReleaseFast compiles the increments
-/// and the `pump_trace` fields of `/trace` out.
-pub const observe = @import("build_options").observe;
-
 /// Quiet-turn counters for TlsPump. Process-global like `test_observed_*`
 /// so `/trace` can read them without a pump pointer. One TLS connection is
-/// the bench shape; overlapping pumps would share the totals.
-///
-/// `select` / `select_write` / `select_peek` stay in the schema so a
-/// build that still Selects is visible: they must collapse to
-/// zero. Bump sites for those three are gone. `dirty_skip_wait` joins them
-/// with the CQ driver: the dirty-flag protocol is deleted, so a non-zero
-/// value would mean the old wake machinery came back.
+/// the bench shape; overlapping pumps would share the totals. Counted only
+/// when `test_hook.on`: plain ReleaseFast compiles the increments and these
+/// `/trace` fields out.
 pub const pump_trace = struct {
-    pub var turns: std.atomic.Value(u64) = .init(0);
-    pub var select: std.atomic.Value(u64) = .init(0);
-    pub var select_write: std.atomic.Value(u64) = .init(0);
-    pub var select_peek: std.atomic.Value(u64) = .init(0);
     pub var tryget_write: std.atomic.Value(u64) = .init(0);
     /// Send completions the driver handled (one per armed send).
     pub var send_complete: std.atomic.Value(u64) = .init(0);
@@ -70,62 +57,44 @@ pub const pump_trace = struct {
     pub var read_one: std.atomic.Value(u64) = .init(0);
     pub var want_read: std.atomic.Value(u64) = .init(0);
     pub var read_free_empty_yield: std.atomic.Value(u64) = .init(0);
-    pub var live_handler_yield: std.atomic.Value(u64) = .init(0);
-    pub var pending_read_retry: std.atomic.Value(u64) = .init(0);
     pub var write_chunks: std.atomic.Value(u64) = .init(0);
     pub var write_chunk_sum: std.atomic.Value(u64) = .init(0);
     pub var work_get: std.atomic.Value(u64) = .init(0);
     pub var cipher_chunks: std.atomic.Value(u64) = .init(0);
-    pub var dirty_skip_wait: std.atomic.Value(u64) = .init(0);
-    /// Stale CQ wakes absorbed at the select (see the .io arm comment).
-    pub var cq_spurious_wake: std.atomic.Value(u64) = .init(0);
 
     inline fn bump(counter: *std.atomic.Value(u64)) void {
-        if (comptime observe) _ = counter.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) _ = counter.fetchAdd(1, .monotonic);
     }
 
     inline fn add(counter: *std.atomic.Value(u64), n: u64) void {
-        if (comptime observe) _ = counter.fetchAdd(n, .monotonic);
+        if (comptime test_hook.on) _ = counter.fetchAdd(n, .monotonic);
     }
 
     /// Extra `/trace` fields. The `STARH2_PUMPTRACE` token is the strings
     /// canary: present in `-Dobserve=true`, absent from plain ReleaseFast.
     pub fn writeJson(w: *std.Io.Writer) !void {
-        if (comptime !observe) return;
+        if (comptime !test_hook.on) return;
         try w.print(
             ",\"STARH2_PUMPTRACE\":1," ++
-                "\"pump_turns\":{d},\"pump_select\":{d}," ++
-                "\"pump_select_write\":{d},\"pump_select_peek\":{d}," ++
                 "\"pump_tryget_write\":{d},\"pump_read_one\":{d}," ++
                 "\"pump_want_read\":{d},\"pump_read_free_yield\":{d}," ++
-                "\"pump_live_handler_yield\":{d},\"pump_pending_read_retry\":{d}," ++
                 "\"pump_write_chunks\":{d},\"pump_write_chunk_sum\":{d}," ++
-                "\"pump_work_get\":{d},\"pump_cipher_chunks\":{d}," ++
-                "\"pump_dirty_skip_wait\":{d}," ++
-                "\"pump_cq_spurious_wake\":{d}",
+                "\"pump_work_get\":{d},\"pump_cipher_chunks\":{d}",
             .{
-                turns.load(.acquire),
-                select.load(.acquire),
-                select_write.load(.acquire),
-                select_peek.load(.acquire),
                 tryget_write.load(.acquire),
                 read_one.load(.acquire),
                 want_read.load(.acquire),
                 read_free_empty_yield.load(.acquire),
-                live_handler_yield.load(.acquire),
-                pending_read_retry.load(.acquire),
                 write_chunks.load(.acquire),
                 write_chunk_sum.load(.acquire),
                 work_get.load(.acquire),
                 cipher_chunks.load(.acquire),
-                dirty_skip_wait.load(.acquire),
-                cq_spurious_wake.load(.acquire),
             },
         );
     }
 };
 
-/// Always-on TLS write-fail counters for `/trace`. Not gated on `observe` or
+/// Always-on TLS write-fail counters for `/trace`. Not gated on `test_hook.on` or
 /// `trace.enabled`: a ReleaseFast bench server must name a silent fail-close.
 pub var tls_write_overflow: std.atomic.Value(u64) = .init(0);
 pub var tls_stage_failed: std.atomic.Value(u64) = .init(0);
@@ -224,32 +193,6 @@ pub const Acceptor = struct {
         self.auth.deinit(self.gpa);
     }
 };
-
-/// Loopback client settings for tests and the bench server's
-/// `--self-drive-oneshots`: no certificate verification, `alpn_protocols`
-/// offered in order. Do not use this against a real peer.
-pub const ClientConnector = struct {
-    alpn_protocols: []const []const u8,
-};
-
-pub fn loopbackClientConnector() ClientConnector {
-    return .{ .alpn_protocols = &.{alpn_h2} };
-}
-
-/// Loopback HTTP/1.1 client.
-pub fn loopbackH1ClientConnector() ClientConnector {
-    return .{ .alpn_protocols = &.{alpn_http11} };
-}
-
-/// Client offers `h2` then `http/1.1`. The server must select `h2`.
-pub fn loopbackBothAlpnClientConnector() ClientConnector {
-    return .{ .alpn_protocols = &.{ alpn_h2, alpn_http11 } };
-}
-
-/// Client sends no ALPN. The server must select `http/1.1`.
-pub fn loopbackNoAlpnClientConnector() ClientConnector {
-    return .{ .alpn_protocols = &.{} };
-}
 
 /// Byte length of the first TLS record in `bytes` when all of it is
 /// present, else null. The record header is 5 bytes: type, version, and a
@@ -614,7 +557,7 @@ pub const Conn = struct {
             hs.inner.cipher.encrypt(&self.out_buf, .alert, &payload) catch return
         else
             &plain_record;
-        if (comptime observe) _ = test_handshake_alerts.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) _ = test_handshake_alerts.fetchAdd(1, .monotonic);
         self.tcp_writer.interface.writeAll(record) catch {
             if (self.tcp_writer.err) |e| {
                 if (e == error.Canceled) return error.Canceled;
@@ -649,20 +592,26 @@ pub const Conn = struct {
         return n;
     }
 
-    /// Single-task client handshake: this task is the ciphertext source.
-    pub fn handshakeClient(self: *Conn, connector: *const ClientConnector, io: std.Io) !void {
-        try self.handshakeClientAny(connector, io);
+    /// Single-task client handshake that offers `h2` and fails unless the
+    /// server selects it: this task is the ciphertext source.
+    pub fn handshakeClient(self: *Conn, io: std.Io) !void {
+        try self.handshakeClientAny(&.{alpn_h2}, io);
         if (!isHttp2Alpn(self.selectedAlpn())) return error.TlsHandshakeFailed;
     }
 
-    /// Single-task HTTP/1.1 client handshake.
-    pub fn handshakeClientH1(self: *Conn, connector: *const ClientConnector, io: std.Io) !void {
-        try self.handshakeClientAny(connector, io);
+    /// Single-task client handshake that offers `http/1.1` and fails unless
+    /// the server selects it.
+    pub fn handshakeClientH1(self: *Conn, io: std.Io) !void {
+        try self.handshakeClientAny(&.{alpn_http11}, io);
         if (!isHttp11Alpn(self.selectedAlpn())) return error.TlsHandshakeFailed;
     }
 
-    /// Handshake with no ALPN assertion. The caller checks `selectedAlpn`.
-    pub fn handshakeClientAny(self: *Conn, connector: *const ClientConnector, io: std.Io) !void {
+    /// Loopback client handshake for tests and the bench server's
+    /// `--self-drive-oneshots`: no certificate verification, and
+    /// `alpn_protocols` offered in order (empty sends no ALPN). No ALPN
+    /// assertion: the caller checks `selectedAlpn`. Do not use this against
+    /// a real peer.
+    pub fn handshakeClientAny(self: *Conn, alpn_protocols: []const []const u8, io: std.Io) !void {
         std.debug.assert(self.state == .tcp);
         self.bindIo(io);
         var rng: std.Random.IoSource = .{ .io = io };
@@ -675,7 +624,7 @@ pub const Conn = struct {
             // TLS 1.3 only, like the server; a TLS 1.2 cipher would keep a
             // pointer to `rng` past this frame.
             .cipher_suites = tls.config.cipher_suites.tls13,
-            .alpn_protocols = connector.alpn_protocols,
+            .alpn_protocols = alpn_protocols,
         });
         var iterations: u32 = 0;
         while (!hs.done()) {
@@ -885,7 +834,7 @@ pub const Pump = struct {
     /// socket. Only the driver touches it.
     stopped: std.atomic.Value(bool) = .init(false),
     test_delay_ms: u64 = 0,
-    test_fail_after: u64 = 0,
+    /// Write chunks whose records are staged. Only tests read it.
     writes_done: u64 = 0,
     /// Empty flush/sentinel pulled off the write queue while gathering a
     /// DATA batch. WritePump parks the same item in `carried`; dropping it
@@ -1001,7 +950,7 @@ pub const Pump = struct {
     fn releaseChunk(self: *Pump, chunk: wire_pump.WireChunk, ok: bool, fail_all: bool) void {
         if (chunk.pool_index) |idx| {
             const pool = self.write_free orelse unreachable;
-            pool.releaseIndex(self.io, idx);
+            pool.releaseIndex(idx);
         } else if (chunk.bytes.len != 0) {
             self.gpa.free(chunk.bytes);
         }
@@ -1011,7 +960,7 @@ pub const Pump = struct {
             var written_ns: u64 = 0;
             if (ok and chunk.ticket != 0) {
                 written_ns = nowNs(self.io);
-                if (comptime observe) {
+                if (comptime test_hook.on) {
                     wire_pump.test_last_ticket_ok_ns.store(written_ns, .release);
                     wire_pump.test_last_ticket_ok_id.store(chunk.ticket, .release);
                 }
@@ -1316,7 +1265,7 @@ pub const Pump = struct {
         self.pending_writes[0] = first;
         self.pending_n = 1;
         self.partial_off = 0;
-        if (!first.flush_barrier and self.test_delay_ms == 0 and self.test_fail_after == 0) {
+        if (!first.flush_barrier and self.test_delay_ms == 0) {
             while (self.pending_n < max_write_batch) {
                 if (self.pending_cipher != null) break;
                 const next = self.tryTakeWrite() orelse break;
@@ -1336,7 +1285,7 @@ pub const Pump = struct {
                 return false;
             };
         }
-        if (comptime observe) {
+        if (comptime test_hook.on) {
             // The TLS counterpart of the WritePump hold (observe builds only):
             // the batch is taken and nothing is written, as a socket that
             // never accepts would leave it. A test that needs a full budget
@@ -1355,8 +1304,8 @@ pub const Pump = struct {
                 }
             }
         }
-        const fail_next = if (comptime observe) wire_pump.test_fail_next_write.swap(false, .acq_rel) else false;
-        if (fail_next or (self.test_fail_after > 0 and self.writes_done >= self.test_fail_after)) {
+        const fail_next = if (comptime test_hook.on) wire_pump.test_fail_next_write.swap(false, .acq_rel) else false;
+        if (fail_next) {
             _ = tls_stage_failed.fetchAdd(1, .monotonic);
             self.failPending();
             self.failDrain();
@@ -1643,9 +1592,7 @@ pub const Pump = struct {
     }
 };
 
-fn nowNs(io: std.Io) u64 {
-    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-}
+const nowNs = wire_pump.nowNs;
 
 // In-source loopback fixture pair for the record tests. Deliberately NOT
 // testdata/*.pem: those are machine-local by convention (gitignored), and a
@@ -1983,7 +1930,7 @@ test "pump_trace moves on read_free-empty yield" {
     const y0 = pump_trace.read_free_empty_yield.load(.acquire);
     const r0 = pump_trace.read_one.load(.acquire);
     try std.testing.expectEqual(Pump.ReadOutcome.stuck, pump.readOne());
-    if (comptime observe) {
+    if (comptime test_hook.on) {
         try std.testing.expect(pump_trace.read_one.load(.acquire) >= r0 + 1);
         try std.testing.expect(pump_trace.read_free_empty_yield.load(.acquire) >= y0 + 1);
     }

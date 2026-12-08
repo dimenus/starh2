@@ -38,23 +38,6 @@ test "ticket table: failAll wakes every waiter" {
     try std.testing.expectError(error.WriteFailed, table.reserve());
 }
 
-test "WriteCompletion is integer-only payload" {
-    const W = starh2.edge.wire_pump.WriteCompletion;
-    try std.testing.expect(@sizeOf(W) <= 64);
-    try std.testing.expectEqual(u64, @TypeOf(@as(W, undefined).ticket));
-    try std.testing.expectEqual(u32, @TypeOf(@as(W, undefined).ticket_slot));
-    try std.testing.expectEqual(usize, @TypeOf(@as(W, undefined).outbound_release));
-}
-
-test "complete receipt pipeline is bounded at four drain turns" {
-    try std.testing.expectEqual(@as(usize, 4), starh2.edge.connection.complete_receipt_capacity);
-}
-
-test "inbound chunk batch is bounded at four and cannot exceed the receipt window" {
-    try std.testing.expectEqual(@as(usize, 4), starh2.edge.connection.inbound_chunk_batch);
-    try std.testing.expect(starh2.edge.connection.inbound_chunk_batch <= starh2.edge.connection.complete_receipt_capacity);
-}
-
 test "100x failAll vs reserve never hangs" {
     const ticket_table = starh2.edge.ticket_table;
     var storage: [8]ticket_table.TicketWait = undefined;

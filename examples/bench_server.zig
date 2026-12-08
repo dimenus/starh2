@@ -285,9 +285,7 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
             "\"decrypt_ns\":{d},\"decrypt_n\":{d},\"decrypt_in\":{d},\"decrypt_plain\":{d}," ++
             "\"inbound_records\":{d},\"decrypt_loop_ns\":{d},\"decrypt_loop_n\":{d}," ++
             "\"ingest_ns\":{d},\"ingest_n\":{d},\"intent_ns\":{d},\"intent_n\":{d}," ++
-            "\"send_ns\":{d},\"send_n\":{d},\"send_bytes\":{d}," ++
-            "\"acc_append_ns\":{d},\"acc_append_n\":{d},\"acc_append_bytes\":{d}," ++
-            "\"acc_compact_ns\":{d},\"acc_compact_n\":{d},\"acc_compact_bytes\":{d},",
+            "\"send_ns\":{d},\"send_n\":{d},\"send_bytes\":{d},",
         .{
             trace.encrypt_ns.load(.acquire),
             trace.encrypt_n.load(.acquire),
@@ -306,12 +304,6 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
             trace.send_ns.load(.acquire),
             trace.send_n.load(.acquire),
             trace.send_bytes.load(.acquire),
-            trace.acc_append_ns.load(.acquire),
-            trace.acc_append_n.load(.acquire),
-            trace.acc_append_bytes.load(.acquire),
-            trace.acc_compact_ns.load(.acquire),
-            trace.acc_compact_n.load(.acquire),
-            trace.acc_compact_bytes.load(.acquire),
         },
     );
     try w.print(
@@ -321,7 +313,7 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
         .{ allocs, alloc_bytes, alloc_ns, frees, free_bytes, free_ns, overflow, sites_buf[0..sites_len] },
     );
     try starh2.edge.tls_edge.writeFailJson(&w);
-    if (comptime starh2.edge.tls_edge.observe) {
+    if (comptime starh2.edge.test_hook.on) {
         try starh2.edge.tls_edge.pump_trace.writeJson(&w);
     }
     try w.writeAll("}\n");
@@ -1403,8 +1395,7 @@ fn driveOneshots(gpa: std.mem.Allocator, io: std.Io, tls: bool, peer: starh2.End
             conn.deinit();
             stream.close(io);
         }
-        const connector = tls_edge.loopbackClientConnector();
-        try conn.handshakeClient(&connector, io);
+        try conn.handshakeClient(io);
         try driveH2(gpa, .{ .tls = &conn }, n);
     } else {
         var read_buf: [tls_edge.stream_buffer_size]u8 = undefined;

@@ -18,28 +18,6 @@ const wire_const = @import("../core/wire_const.zig");
 /// is one flush of this buffer on the actor, not a record loop.
 pub const max_plaintext = wire_const.TLS_PLAINTEXT_SCRATCH_SIZE;
 
-pub const WireMeta = struct {
-    ticket: u64 = 0,
-    ticket_slot: u32 = 0,
-    ticket_count: u32 = 0,
-    control_n: usize = 0,
-    control_entries: u32 = 0,
-};
-
-/// Ticket, flush, and control-pool release ride on the LAST TLS record of one
-/// plaintext input. A receipt on an earlier record would tell handlers their
-/// writes were delivered while later bytes from the same input were still queued.
-pub fn lastRecordMeta(is_last: bool, meta: WireMeta) WireMeta {
-    if (is_last) return meta;
-    return .{};
-}
-
-/// An earlier record of a split encrypt must not flush the TLS layer: the
-/// later records of the same plaintext have not been queued yet.
-pub fn lastRecordFlush(is_last: bool, flush: bool) bool {
-    return is_last and flush;
-}
-
 /// A frame small enough that at least two fit one scratch. Its own chunk would
 /// carry little (a 4 KiB response body is a quarter of a 16 KiB chunk) and the
 /// chunk is the unit the pool, the write queue and the ack channel count, so
@@ -47,13 +25,11 @@ pub fn lastRecordFlush(is_last: bool, flush: bool) bool {
 /// chunk and is handed over without a copy (a full 16 KiB DATA frame is the
 /// case that exists for).
 pub fn packsWithNeighbours(payload_len: usize, capacity: usize) bool {
-    if (comptime observe) {
+    if (comptime test_hook.on) {
         if (!test_pack_small_data.load(.acquire)) return false;
     }
     return payload_len <= capacity / 2;
 }
-
-const observe = @import("build_options").observe;
 
 /// Test-only (observe builds): false puts back one chunk per unticketed DATA
 /// frame, for a gate whose subject needs one completion per frame to fill the
@@ -332,29 +308,6 @@ test "overflow is a flush then a new batch, not a concat past capacity" {
     const second = batch.take();
     try std.testing.expectEqualStrings("bbbb", second.bytes);
     try std.testing.expectEqual(@as(u32, 1), second.control_entries);
-}
-
-test "receipts attach only to the last TLS record of one plaintext" {
-    const meta: WireMeta = .{
-        .ticket = 9,
-        .ticket_slot = 3,
-        .ticket_count = 6,
-        .control_n = 120,
-        .control_entries = 6,
-    };
-    const early = lastRecordMeta(false, meta);
-    try std.testing.expectEqual(@as(u64, 0), early.ticket);
-    try std.testing.expectEqual(@as(u32, 0), early.ticket_count);
-    try std.testing.expectEqual(@as(u32, 0), early.control_entries);
-    try std.testing.expectEqual(@as(usize, 0), early.control_n);
-    try std.testing.expect(!lastRecordFlush(false, true));
-    const last = lastRecordMeta(true, meta);
-    try std.testing.expectEqual(meta.ticket, last.ticket);
-    try std.testing.expectEqual(meta.ticket_count, last.ticket_count);
-    try std.testing.expectEqual(meta.control_entries, last.control_entries);
-    try std.testing.expectEqual(meta.control_n, last.control_n);
-    try std.testing.expect(lastRecordFlush(true, true));
-    try std.testing.expect(!lastRecordFlush(true, false));
 }
 
 test "needs_flush stays set after a later non-flush frame" {

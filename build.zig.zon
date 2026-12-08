@@ -23,7 +23,7 @@
             .url = "git+https://github.com/dimenus/zio#db9b600ce57d823802adcad4cf1fd0395499f321",
             .hash = "zio-0.20.1-xHbVVGpEMgDrYpYKXWuc-9lpIcH5AcXgLLTu2Qt6Ziav",
         },
-        // Lazy: only `starh2_datastar` and the examples use the SDK, so a
+        // Lazy: only the examples use the SDK, so a
         // consumer of the core HTTP/2 module never fetches or compiles it.
         .datastar = .{
             .url = "git+https://github.com/zigster64/datastar-sdk.zig#0c1f91f3d82ecd1dad3c53b9450db12623fc3408",

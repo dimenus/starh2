@@ -23,12 +23,8 @@
 //! Everything parses into the request arena, so signal values live exactly as
 //! long as the request that carried them.
 const std = @import("std");
-// Reach these THROUGH the starh2 module, never by relative path: this file is
-// its own module, and a path import would compile a second copy of Request,
-// giving a distinct type that a handler's `*starh2.Request` cannot satisfy.
-const starh2 = @import("starh2");
-const request = starh2.http.request;
-const form = starh2.http.form;
+const request = @import("http/request.zig");
+const form = @import("http/form.zig");
 
 pub const SignalError = error{
     Missing,

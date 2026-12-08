@@ -23,16 +23,6 @@ pub const ValidateError = error{
     HeaderTooLarge,
 };
 
-pub const ParsedRequest = struct {
-    method: []const u8,
-    scheme: []const u8,
-    authority: []const u8,
-    path: []const u8,
-    query: []const u8,
-    headers: []hpack.HeaderField,
-    content_length: ?u64,
-};
-
 pub const ValidatedRequestFields = struct {
     method: []const u8,
     scheme: []const u8,

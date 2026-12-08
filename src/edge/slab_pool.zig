@@ -164,8 +164,7 @@ pub const SlabPool = struct {
     /// One contiguous allocation for the bytes, one atomic free bitmap.
     /// Both are sized at boot and never grow, so the pool's own cost is exactly
     /// what `resourceUpperBound` reports.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, slab_bytes: usize, capacity: usize) !SlabPool {
-        _ = io;
+    pub fn init(gpa: std.mem.Allocator, slab_bytes: usize, capacity: usize) !SlabPool {
         std.debug.assert(slab_bytes > 0);
         std.debug.assert(capacity > 0);
         std.debug.assert(capacity <= std.math.maxInt(u32));
@@ -203,16 +202,15 @@ pub const SlabPool = struct {
     /// A null is BACKPRESSURE, not an error: the caller must park the writer
     /// and retry, never drop the write. A stream that already holds a slab is
     /// unaffected, which is what keeps exhaustion from stalling the drainer.
-    pub fn tryRent(self: *SlabPool, io: std.Io) ?[]u8 {
-        const idx = self.tryRentIndex(io) orelse return null;
+    pub fn tryRent(self: *SlabPool) ?[]u8 {
+        const idx = self.tryRentIndex() orelse return null;
         return self.slabAt(idx);
     }
 
     /// `tryRent` for callers that carry the slab as an index (wire chunks: the
     /// index travels in `WireChunk.pool_index` and comes back through a pump).
     /// Same lowest-free-bit claim, same backpressure meaning of null.
-    pub fn tryRentIndex(self: *SlabPool, io: std.Io) ?u32 {
-        _ = io;
+    pub fn tryRentIndex(self: *SlabPool) ?u32 {
         const idx = self.free.claim() orelse return null;
         _ = self.rented.fetchAdd(1, .acq_rel);
         return idx;
@@ -263,19 +261,18 @@ pub const SlabPool = struct {
     /// so a slab cannot be returned to the wrong slot. The asserts catch a
     /// foreign pointer and a misaligned one, which is what a double return or a
     /// subslice would look like.
-    pub fn release(self: *SlabPool, io: std.Io, slab: []u8) void {
+    pub fn release(self: *SlabPool, slab: []u8) void {
         const base = @intFromPtr(self.storage.ptr);
         const here = @intFromPtr(slab.ptr);
         std.debug.assert(here >= base);
         const off = here - base;
         std.debug.assert(off % self.slab_bytes == 0);
         std.debug.assert(slab.len == self.slab_bytes);
-        self.releaseIndex(io, @intCast(off / self.slab_bytes));
+        self.releaseIndex(@intCast(off / self.slab_bytes));
     }
 
     /// `release` by index. A double return trips the bitmap assert below.
-    pub fn releaseIndex(self: *SlabPool, io: std.Io, idx: u32) void {
-        _ = io;
+    pub fn releaseIndex(self: *SlabPool, idx: u32) void {
         std.debug.assert(idx < self.capacity);
         const prev = self.rented.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
@@ -298,31 +295,31 @@ pub const SlabPool = struct {
 const testing = std.testing;
 
 test "containsPtr and slabFromPtr recover a used prefix" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 64, 2);
+    var pool = try SlabPool.init(testing.allocator, 64, 2);
     defer pool.deinit(testing.allocator);
-    const slab = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
+    const slab = pool.tryRent() orelse return error.ExpectedSlab;
     const prefix = slab[0..9];
     try testing.expect(pool.containsPtr(prefix.ptr));
     const full = pool.slabFromPtr(prefix.ptr);
     try testing.expectEqual(slab.ptr, full.ptr);
     try testing.expectEqual(slab.len, full.len);
-    pool.release(testing.io, full);
+    pool.release(full);
     var foreign: [8]u8 = undefined;
     try testing.expect(!pool.containsPtr((&foreign).ptr));
 }
 
 test "a fresh pool has every slab free" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 1024, 4);
+    var pool = try SlabPool.init(testing.allocator, 1024, 4);
     defer pool.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), pool.rentedCount());
     try testing.expectEqual(@as(usize, 4), pool.capacity);
 }
 
 test "a rented slab is exactly slab_bytes" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 1024, 4);
+    var pool = try SlabPool.init(testing.allocator, 1024, 4);
     defer pool.deinit(testing.allocator);
-    const slab = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    defer pool.release(testing.io, slab);
+    const slab = pool.tryRent() orelse return error.ExpectedSlab;
+    defer pool.release(slab);
     try testing.expectEqual(@as(usize, 1024), slab.len);
     try testing.expectEqual(@as(usize, 1), pool.rentedCount());
 }
@@ -330,41 +327,41 @@ test "a rented slab is exactly slab_bytes" {
 test "exhaustion returns null rather than allocating" {
     // The property preallocation gave for free. A writer that cannot rent must
     // be told so, not handed memory the bound did not count.
-    var pool = try SlabPool.init(testing.allocator, testing.io, 64, 2);
+    var pool = try SlabPool.init(testing.allocator, 64, 2);
     defer pool.deinit(testing.allocator);
 
-    const a = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    const b = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    try testing.expectEqual(@as(?[]u8, null), pool.tryRent(testing.io));
+    const a = pool.tryRent() orelse return error.ExpectedSlab;
+    const b = pool.tryRent() orelse return error.ExpectedSlab;
+    try testing.expectEqual(@as(?[]u8, null), pool.tryRent());
     try testing.expectEqual(@as(usize, 2), pool.rentedCount());
 
-    pool.release(testing.io, a);
-    pool.release(testing.io, b);
+    pool.release(a);
+    pool.release(b);
 }
 
 test "a released slab is reusable, and accounting returns to zero" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 64, 1);
+    var pool = try SlabPool.init(testing.allocator, 64, 1);
     defer pool.deinit(testing.allocator);
 
-    const first = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    try testing.expectEqual(@as(?[]u8, null), pool.tryRent(testing.io));
-    pool.release(testing.io, first);
+    const first = pool.tryRent() orelse return error.ExpectedSlab;
+    try testing.expectEqual(@as(?[]u8, null), pool.tryRent());
+    pool.release(first);
     try testing.expectEqual(@as(usize, 0), pool.rentedCount());
 
-    const second = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    defer pool.release(testing.io, second);
+    const second = pool.tryRent() orelse return error.ExpectedSlab;
+    defer pool.release(second);
     try testing.expectEqual(@as(usize, 64), second.len);
 }
 
 test "released low slab is reused before untouched slabs" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 64, 4);
+    var pool = try SlabPool.init(testing.allocator, 64, 4);
     defer pool.deinit(testing.allocator);
 
-    const first = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
+    const first = pool.tryRent() orelse return error.ExpectedSlab;
     const first_ptr = first.ptr;
-    pool.release(testing.io, first);
-    const second = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    defer pool.release(testing.io, second);
+    pool.release(first);
+    const second = pool.tryRent() orelse return error.ExpectedSlab;
+    defer pool.release(second);
     // Locality is load-bearing: rotating through all free slabs faults one OS
     // page per slab and turns a tiny working set into the pool's full RSS.
     try testing.expectEqual(first_ptr, second.ptr);
@@ -373,15 +370,15 @@ test "released low slab is reused before untouched slabs" {
 test "two live slabs never alias" {
     // A double return would hand the same bytes to two streams. Writing through
     // one lease must never be visible through another.
-    var pool = try SlabPool.init(testing.allocator, testing.io, 8, 3);
+    var pool = try SlabPool.init(testing.allocator, 8, 3);
     defer pool.deinit(testing.allocator);
 
-    const a = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    const b = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    const c = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
-    defer pool.release(testing.io, a);
-    defer pool.release(testing.io, b);
-    defer pool.release(testing.io, c);
+    const a = pool.tryRent() orelse return error.ExpectedSlab;
+    const b = pool.tryRent() orelse return error.ExpectedSlab;
+    const c = pool.tryRent() orelse return error.ExpectedSlab;
+    defer pool.release(a);
+    defer pool.release(b);
+    defer pool.release(c);
 
     @memset(a, 0xAA);
     @memset(b, 0xBB);
@@ -392,7 +389,7 @@ test "two live slabs never alias" {
 }
 
 test "accounting stays exact across an interleaved rent and release run" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 16, 4);
+    var pool = try SlabPool.init(testing.allocator, 16, 4);
     defer pool.deinit(testing.allocator);
 
     var held: [4]?[]u8 = .{ null, null, null, null };
@@ -400,10 +397,10 @@ test "accounting stays exact across an interleaved rent and release run" {
     while (round < 200) : (round += 1) {
         const slot = round % held.len;
         if (held[slot]) |slab| {
-            pool.release(testing.io, slab);
+            pool.release(slab);
             held[slot] = null;
         } else {
-            held[slot] = pool.tryRent(testing.io);
+            held[slot] = pool.tryRent();
         }
         // The pool never reports more rented than it owns.
         try testing.expect(pool.rentedCount() <= pool.capacity);
@@ -415,47 +412,47 @@ test "accounting stays exact across an interleaved rent and release run" {
         try testing.expectEqual(live, pool.rentedCount());
     }
     for (held) |maybe| {
-        if (maybe) |slab| pool.release(testing.io, slab);
+        if (maybe) |slab| pool.release(slab);
     }
     try testing.expectEqual(@as(usize, 0), pool.rentedCount());
 }
 
 test "a full pool drains and refills without losing a slab" {
     // The leak gate in miniature: rent everything, return everything, twice.
-    var pool = try SlabPool.init(testing.allocator, testing.io, 32, 8);
+    var pool = try SlabPool.init(testing.allocator, 32, 8);
     defer pool.deinit(testing.allocator);
 
     var pass: usize = 0;
     while (pass < 2) : (pass += 1) {
         var taken: [8][]u8 = undefined;
-        for (&taken) |*slot| slot.* = pool.tryRent(testing.io) orelse return error.ExpectedSlab;
+        for (&taken) |*slot| slot.* = pool.tryRent() orelse return error.ExpectedSlab;
         try testing.expectEqual(@as(usize, 8), pool.rentedCount());
-        try testing.expectEqual(@as(?[]u8, null), pool.tryRent(testing.io));
-        for (taken) |slab| pool.release(testing.io, slab);
+        try testing.expectEqual(@as(?[]u8, null), pool.tryRent());
+        for (taken) |slab| pool.release(slab);
         try testing.expectEqual(@as(usize, 0), pool.rentedCount());
     }
 }
 
 test "index rent reuses the lowest free index, so one writer at a time touches one slab" {
-    var pool = try SlabPool.init(testing.allocator, testing.io, 64, 4);
+    var pool = try SlabPool.init(testing.allocator, 64, 4);
     defer pool.deinit(testing.allocator);
     // One write in flight at a time, many times: always slab 0. A FIFO free
     // list would walk 0, 1, 2, 3 and fault every slab's pages.
     var round: usize = 0;
     while (round < 8) : (round += 1) {
-        const idx = pool.tryRentIndex(testing.io).?;
+        const idx = pool.tryRentIndex().?;
         try testing.expectEqual(@as(u32, 0), idx);
-        pool.releaseIndex(testing.io, idx);
+        pool.releaseIndex(idx);
     }
-    const a = pool.tryRentIndex(testing.io).?;
-    const b = pool.tryRentIndex(testing.io).?;
+    const a = pool.tryRentIndex().?;
+    const b = pool.tryRentIndex().?;
     try testing.expectEqual(@as(u32, 0), a);
     try testing.expectEqual(@as(u32, 1), b);
     try testing.expect(pool.slabAt(a).ptr != pool.slabAt(b).ptr);
-    pool.releaseIndex(testing.io, a);
-    try testing.expectEqual(@as(u32, 0), pool.tryRentIndex(testing.io).?);
-    pool.releaseIndex(testing.io, 0);
-    pool.releaseIndex(testing.io, b);
+    pool.releaseIndex(a);
+    try testing.expectEqual(@as(u32, 0), pool.tryRentIndex().?);
+    pool.releaseIndex(0);
+    pool.releaseIndex(b);
 }
 
 test "FreeBitmap claims the lowest free index and refuses past capacity" {

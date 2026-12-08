@@ -801,7 +801,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
     switch (stall) {
         .peer_holds_window => {
             // An endless stream with no window, then never read.
-            var req = try h2c.buildClientPreface(gpa, .empty);
+            var req = try h2c.buildClientPreface(gpa, &.{});
             defer req.deinit(gpa);
             var sbuf: [64]u8 = undefined;
             const settings = [_]frame.Setting{.{ .id = .initial_window_size, .value = 0 }};
@@ -813,7 +813,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
         },
         .peer_never_reads, .peer_floods_input => {
             // An endless stream with a huge window, then never read.
-            var req = try h2c.buildClientPreface(gpa, .empty);
+            var req = try h2c.buildClientPreface(gpa, &.{});
             defer req.deinit(gpa);
             var sbuf: [64]u8 = undefined;
             const settings = [_]frame.Setting{.{ .id = .initial_window_size, .value = 1 << 30 }};
@@ -874,7 +874,7 @@ fn stalledClient(port: u16, gpa: std.mem.Allocator, transport: Transport, stall:
             try wire.send(one.items);
         },
         .main_drain_parked => {
-            var req = try h2c.buildClientPreface(gpa, .empty);
+            var req = try h2c.buildClientPreface(gpa, &.{});
             defer req.deinit(gpa);
             var sbuf: [64]u8 = undefined;
             const settings = [_]frame.Setting{.{ .id = .initial_window_size, .value = 1 << 30 }};
@@ -2602,16 +2602,7 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
     };
     var limits = starh2.Limits.defaults;
     switch (kind) {
-        // Compiles against 6ea2fcf too, where the bound was the reaper queue
-        // and could not be below the stream bound: there the stream bound
-        // refuses instead, with the same answer.
-        .task_bound => if (@hasField(starh2.Limits, "max_task_handlers")) {
-            @field(limits, "max_task_handlers") = 1;
-        } else {
-            limits.max_streams_per_connection = 1;
-            limits.max_streams_per_server = 1;
-            @field(limits, "cancellation_reaper_jobs") = 1;
-        },
+        .task_bound => limits.max_task_handlers = 1,
         .complete_request_cap => {},
     }
     var server = try starh2.Server.init(gpa, io, .{
@@ -2994,10 +2985,8 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
     const port = server.localAddress(0).getPort();
-    const failures_before: u32 = if (@hasDecl(starh2.edge.h1, "test_tls_failures")) blk: {
-        @field(starh2.edge.h1, "test_tls_failures_max").store(0, .release);
-        break :blk @field(starh2.edge.h1, "test_tls_failures").load(.acquire);
-    } else 0;
+    starh2.edge.h1.test_tls_failures_max.store(0, .release);
+    const failures_before = starh2.edge.h1.test_tls_failures.load(.acquire);
     var c: H1Resetter = .{ .port = port };
     const t = try std.Thread.spawn(.{}, H1Resetter.main, .{&c});
     while (!c.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
@@ -3011,17 +3000,14 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }
     try h1ServedOk(port, .tls);
     std.debug.print("h1 tls reset: {d} connections reset during or right after the request; the server still serves\n", .{h1x_rounds});
-    // Compiles against versions without the counters too.
     const h1 = starh2.edge.h1;
-    if (@hasDecl(h1, "test_tls_failures")) {
-        const failures = @field(h1, "test_tls_failures").load(.acquire) - failures_before;
-        const most = @field(h1, "test_tls_failures_max").load(.acquire);
-        std.debug.print("h1 tls reset: {d} TLS pump failures in all, at most {d} on one connection\n", .{ failures, most });
-        // The attack reached the pump's failure path at all ...
-        try std.testing.expect(failures >= 1);
-        // ... and no connection went on writing after its pump failed.
-        try std.testing.expectEqual(@as(u32, 1), most);
-    }
+    const failures = h1.test_tls_failures.load(.acquire) - failures_before;
+    const most = h1.test_tls_failures_max.load(.acquire);
+    std.debug.print("h1 tls reset: {d} TLS pump failures in all, at most {d} on one connection\n", .{ failures, most });
+    // The attack reached the pump's failure path at all ...
+    try std.testing.expect(failures >= 1);
+    // ... and no connection went on writing after its pump failed.
+    try std.testing.expectEqual(@as(u32, 1), most);
 }
 
 test "h1 tls: clients that reset during a response do not crash the server (t-3759 round 2)" {

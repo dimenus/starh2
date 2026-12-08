@@ -168,7 +168,7 @@ fn runH1HandlerPlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const io = rt.io();
     const conn_at: zio.Placement = if (pinned) .{ .executor = 0 } else .auto;
 
-    var slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, io, starh2.Limits.defaults.outbound_bytes_per_stream, 4);
+    var slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 4);
     defer slabs.deinit(gpa);
     var requests = try starh2.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig());
     defer requests.deinit();

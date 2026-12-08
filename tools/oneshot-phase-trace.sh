@@ -12,7 +12,7 @@
 #   inbound_records/req = leftover counter from the old record loop (stays 0).
 #   encrypt/decrypt/send ns/req = Clock.awake around sendAccountedWire; encrypt
 #   and decrypt clocks stay 0 because encryption lives in TlsPump, not the actor.
-#   decrypt_loop / accAppend / accCompact = unused after TLS-as-stream.
+#   decrypt_loop = unused after TLS-as-stream.
 #   allocs/request   = counting-allocator calls on the server GPA (--trace only)
 #   alloc_ns/request = GPA rawAlloc wall time including two Clock.awake reads.
 #                      Overstates allocator cost; sample(1) is CPU-share authority.
@@ -150,10 +150,6 @@ print(f"    sendWire    {d("send_ns")/succeeded:8.0f} ns/req  n={send_n}  {d("se
 print(f"    decryptLoop {d("decrypt_loop_ns")/succeeded:8.0f} ns/req  n={loop_n}  {d("decrypt_loop_ns")/max(loop_n,1):.0f} ns/entry  [decrypt+ingest+intents under session_mu]")
 print(f"    ingest      {d("ingest_ns")/succeeded:8.0f} ns/req  n={d("ingest_n")}  {d("ingest_ns")/max(d("ingest_n"),1):.0f} ns/call")
 print(f"    intents     {d("intent_ns")/succeeded:8.0f} ns/req  n={d("intent_n")}  {d("intent_ns")/max(d("intent_n"),1):.0f} ns/call")
-acc_n = d("acc_append_n")
-cmp_n = d("acc_compact_n")
-print(f"    accAppend   {d("acc_append_ns")/succeeded:8.0f} ns/req  n={acc_n}  {d("acc_append_bytes")/succeeded:.1f} B/req  [socket chunk -> tls_recv_acc]")
-print(f"    accCompact  {d("acc_compact_ns")/succeeded:8.0f} ns/req  n={cmp_n}  {d("acc_compact_bytes")/succeeded:.1f} B/req  leftover/record={cmp_n/max(inbound,1):.2f}")
 emit_max = d("emit_max")
 receipt_depth = b.get("complete_receipt_depth_max", 0)
 print(f"    emit_turns={emit_turns}  mean tickets/turn={emit_tickets/max(emit_turns,1):.2f}  max={emit_max}  complete_receipt_depth={receipt_depth}")

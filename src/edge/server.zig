@@ -500,7 +500,6 @@ pub const Server = struct {
 
         var slabs = slab_pool.SlabPool.init(
             gpa,
-            io,
             config.limits.outbound_bytes_per_stream,
             config.limits.outbound_slabs_per_server,
         ) catch return error.OutOfMemory;
@@ -1016,7 +1015,7 @@ pub const Server = struct {
             }
             break :admit .ok;
         };
-        if ((got == .full_connections or got == .full_other) and comptime connection.test_observe) _ = test_admit_refused.fetchAdd(1, .monotonic);
+        if ((got == .full_connections or got == .full_other) and comptime test_hook.on) _ = test_admit_refused.fetchAdd(1, .monotonic);
         return got;
     }
 
@@ -1057,7 +1056,7 @@ pub const Server = struct {
         defer acct.admission_mu.unlock();
         _ = acct.admission_waiters.fetchAdd(1, .seq_cst);
         defer _ = acct.admission_waiters.fetchSub(1, .seq_cst);
-        if (comptime connection.test_observe) _ = test_admission_waits.fetchAdd(1, .monotonic);
+        if (comptime test_hook.on) _ = test_admission_waits.fetchAdd(1, .monotonic);
         while (true) {
             switch (ready(self, a, true)) {
                 .ok => return true,
@@ -1256,7 +1255,7 @@ pub const Server = struct {
         const timeout: zio.Timeout = .fromNanoseconds(config.limits.preface_timeout_ns);
         zio.withTimeout(timeout, tls_edge.Conn.handshake, .{ tls_conn, config.io }) catch |err| switch (err) {
             error.Timeout => {
-                if (comptime connection.test_observe) _ = test_handshake_timeouts.fetchAdd(1, .monotonic);
+                if (comptime test_hook.on) _ = test_handshake_timeouts.fetchAdd(1, .monotonic);
                 return error.TlsHandshakeTimeout;
             },
             error.Canceled => return error.Canceled,

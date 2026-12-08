@@ -79,9 +79,8 @@ const slab_pool = @import("slab_pool.zig");
 const Touched = @import("touched.zig").Touched;
 const frame = @import("../core/frame.zig");
 const boot_plan = @import("../core/boot_plan.zig");
-const observe = @import("build_options").observe;
 
-/// Test-only (`observe` builds): HEADERS dropped by `forgetStream` that
+/// Test-only (`test_hook.on` builds): HEADERS dropped by `forgetStream` that
 /// carried a ticket, so an integration test can prove that path ran.
 pub var test_dropped_ticketed_headers: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 
@@ -99,14 +98,6 @@ pub const ControlEntry = struct {
     ticket: u64 = 0,
     ticket_slot: u32 = 0,
     control_n: usize = 0,
-};
-
-pub const FramedDataEntry = struct {
-    payload: []u8,
-    stream_id: u31,
-    end_stream: bool,
-    ticket: u64 = 0,
-    ticket_slot: u32 = 0,
 };
 
 /// Fixed per-stream pending DATA — slab leased at FairScheduler.init.
@@ -361,10 +352,6 @@ pub const FairScheduler = struct {
     ordinary_head: usize = 0,
     ordinary_tail: usize = 0,
     ordinary_len: usize = 0,
-    framed_data_q: []FramedDataEntry,
-    framed_head: usize = 0,
-    framed_tail: usize = 0,
-    framed_len: usize = 0,
     /// One per max concurrent stream, written on first use. A connection
     /// touches only as many as it ever had streams with DATA pending at once.
     pending_slots: Touched(DataPending),
@@ -471,7 +458,6 @@ pub const FairScheduler = struct {
         if (max_streams >= none) return error.InvalidConfig;
         try plan.array(ControlEntry, @max(terminal_cap, 1));
         try plan.array(ControlEntry, @max(ordinary_cap, 1));
-        try plan.array(FramedDataEntry, @max(ordinary_cap, 1));
         try plan.array(DataPending, max_streams);
         const idx_cap = indexCapacity(max_streams);
         try plan.array(u31, idx_cap);
@@ -498,8 +484,6 @@ pub const FairScheduler = struct {
         errdefer gpa.free(tq);
         const oq = try gpa.alloc(ControlEntry, @max(ordinary_entries, 1));
         errdefer gpa.free(oq);
-        const fq = try gpa.alloc(FramedDataEntry, @max(ordinary_entries, 1));
-        errdefer gpa.free(fq);
         std.debug.assert(max_streams < none);
         const slots = try gpa.alloc(DataPending, max_streams);
         errdefer gpa.free(slots);
@@ -522,7 +506,6 @@ pub const FairScheduler = struct {
             .ctrl = control_pool.ControlPool.init(ordinary_bytes, ordinary_entries, terminal_bytes, terminal_entries),
             .terminal_q = tq,
             .ordinary_q = oq,
-            .framed_data_q = fq,
             .pending_slots = .init(slots),
             .pool = pool,
             .idx_keys = keys,
@@ -550,7 +533,6 @@ pub const FairScheduler = struct {
     pub fn releaseHeld(self: *FairScheduler) void {
         while (self.popTerminal()) |e| self.freePayload(e.payload);
         while (self.popOrdinary()) |e| self.freePayload(e.payload);
-        while (self.popFramed()) |e| self.freePayload(e.payload);
         // A slot still holding a slab here means some teardown path missed it.
         // Return them rather than leaking into the shared pool, where the loss
         // would starve every other connection instead of just this one.
@@ -561,7 +543,6 @@ pub const FairScheduler = struct {
         self.releaseHeld();
         self.gpa.free(self.terminal_q);
         self.gpa.free(self.ordinary_q);
-        self.gpa.free(self.framed_data_q);
         self.gpa.free(self.pending_slots.storage);
         self.gpa.free(self.idx_keys);
         self.gpa.free(self.idx_vals);
@@ -597,9 +578,6 @@ pub const FairScheduler = struct {
     pub fn popOrdinary(self: *FairScheduler) ?ControlEntry {
         return popRing(ControlEntry, self.ordinary_q, &self.ordinary_head, &self.ordinary_len);
     }
-    pub fn popFramed(self: *FairScheduler) ?FramedDataEntry {
-        return popRing(FramedDataEntry, self.framed_data_q, &self.framed_head, &self.framed_len);
-    }
 
     fn idxHome(self: *const FairScheduler, stream_id: u31) usize {
         return probeHome(self.idx_shift, stream_id);
@@ -633,12 +611,6 @@ pub const FairScheduler = struct {
         if (!self.startedContains(stream_id)) return;
         probeRemove(u32, self.started_keys, null, self.idx_shift, stream_id);
         self.started_len -= 1;
-    }
-
-    /// True once `stream_id`'s HEADERS has been handed to the sink.
-    fn headersOut(self: *FairScheduler, stream_id: u31) bool {
-        if (self.findPending(stream_id)) |pw| return pw.headers_out;
-        return self.startedContains(stream_id);
     }
 
     /// A HEADERS frame is about to go to the sink: its stream's DATA becomes
@@ -701,7 +673,7 @@ pub const FairScheduler = struct {
                 dropping_block = leavesBlockOpen(e.payload);
                 self.ctrl.release(e.control_n, 1);
                 if (e.ticket != 0) {
-                    if (comptime observe) _ = test_dropped_ticketed_headers.fetchAdd(1, .acq_rel);
+                    if (comptime test_hook.on) _ = test_dropped_ticketed_headers.fetchAdd(1, .acq_rel);
                     const fail = self.ticket_fail orelse
                         std.debug.panic("dropped HEADERS for stream {d} carries ticket {d} and no ticket_fail is set", .{ stream_id, e.ticket });
                     fail(self.ticket_fail_ctx.?, e.ticket, e.ticket_slot);
@@ -876,11 +848,10 @@ pub const FairScheduler = struct {
         return self.active_pending;
     }
 
-    /// True when no control frame, framed DATA or pending DATA waits to be
-    /// emitted.
+    /// True when no control frame or pending DATA waits to be emitted.
     pub fn idle(self: *const FairScheduler) bool {
         return self.terminal_len == 0 and self.ordinary_len == 0 and
-            self.framed_len == 0 and self.active_pending == 0;
+            self.active_pending == 0;
     }
 
     /// The earliest response-rate deadline of the streams and of the
@@ -907,7 +878,7 @@ pub const FairScheduler = struct {
         if (pw.slab.len == 0) return;
         const slab = pw.slab;
         pw.slab = &.{};
-        self.pool.release(self.io, slab);
+        self.pool.release(slab);
     }
 
     /// The one exit from every list and the index. A second unlink path is
@@ -1021,26 +992,6 @@ pub const FairScheduler = struct {
         }
     }
 
-    pub fn enqueueFramedData(
-        self: *FairScheduler,
-        payload: []u8,
-        stream_id: u31,
-        end_stream: bool,
-        ticket: u64,
-        ticket_slot: u32,
-    ) error{QueueFull}!void {
-        pushRing(FramedDataEntry, self.framed_data_q, &self.framed_head, &self.framed_tail, &self.framed_len, .{
-            .payload = payload,
-            .stream_id = stream_id,
-            .end_stream = end_stream,
-            .ticket = ticket,
-            .ticket_slot = ticket_slot,
-        }) catch {
-            self.freePayload(payload);
-            return error.QueueFull;
-        };
-    }
-
     /// Append into boot-reserved slab — never grows, never calls GPA.
     ///
     /// The per-stream cap is the SLAB LENGTH, fixed at `init` from
@@ -1077,7 +1028,7 @@ pub const FairScheduler = struct {
             // BACKPRESSURE and gets its own error, because the caller must park
             // and retry — mapping it onto OutOfMemory would fail the write for
             // a condition that clears on its own.
-            pw.slab = self.pool.tryRent(self.io) orelse {
+            pw.slab = self.pool.tryRent() orelse {
                 if (pw.len == 0 and !pw.end_stream and flush_ticket == 0) self.freePending(pw);
                 return error.SlabsExhausted;
             };
@@ -1106,7 +1057,6 @@ pub const FairScheduler = struct {
         self.gap_i += 1;
         self.data_quanta += 1;
         self.emitted_controls_since_data = 0;
-        self.ctrl.noteDataQuantum();
     }
 
     pub fn maxControlGap(self: *const FairScheduler) usize {
@@ -1140,7 +1090,7 @@ pub const FairScheduler = struct {
     /// instead: one wasted probe, never a spin.
     fn dataEligible(self: *FairScheduler, win_ctx: *anyopaque, conn_win: ConnWindowQuery) bool {
         if (conn_win(win_ctx) <= 0) return false;
-        return self.framed_len > 0 or self.ready_len > 0;
+        return self.ready_len > 0;
     }
 
     /// Move streams whose send credit grew back to the ready tail. `ids` are
@@ -1222,7 +1172,6 @@ pub const FairScheduler = struct {
                 self.sink_origin_emits += 1;
                 self.recordEmitKind(.ordinary_control);
                 self.emitted_controls_since_data += 1;
-                self.ctrl.noteControl();
                 self.noteHeadersOut(e.payload) catch |err| {
                     self.freePayload(e.payload);
                     return err;
@@ -1298,20 +1247,6 @@ pub const FairScheduler = struct {
             if (self.ready_len != 0) self.conn_stall.begin(nowNs(self.io));
             bare = self.firstBareEnd() orelse return false;
         } else if (self.conn_stall.since_ns != 0) self.conn_stall.end(nowNs(self.io));
-
-        if (bare == null and self.framed_len > 0) {
-            const head = self.framed_data_q[self.framed_head];
-            if (self.headersOut(head.stream_id) and (stream_win(win_ctx, head.stream_id) > 0 or self.active_pending == 0)) {
-                const e = self.popFramed() orelse return false;
-                if (e.end_stream) self.startedRemove(e.stream_id);
-                self.emits_total += 1;
-                self.sink_origin_emits += 1;
-                self.recordEmitKind(.data);
-                self.recordGap();
-                try sink(sink_ctx, e.payload, e.end_stream or e.ticket != 0, e.ticket, e.ticket_slot, 0, false);
-                return true;
-            }
-        }
 
         var took_bare = false;
         while (true) {
@@ -1457,12 +1392,10 @@ pub const FairScheduler = struct {
     }
 };
 
-fn nowNs(io: std.Io) u64 {
-    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-}
+const nowNs = @import("wire_pump.zig").nowNs;
 
 fn testPool(gpa: std.mem.Allocator, slab_bytes: usize, capacity: usize) !slab_pool.SlabPool {
-    return slab_pool.SlabPool.init(gpa, std.testing.io, slab_bytes, capacity);
+    return slab_pool.SlabPool.init(gpa, slab_bytes, capacity);
 }
 
 test "retireTerminalRst drops the stream's waiting RST with its share and payload, and keeps the order of the rest (t-3562)" {
@@ -2195,42 +2128,6 @@ test "a reset ends the HEADERS state; trailers do not gate and end it too" {
     try std.testing.expect(w.events.items[1].headers);
     try std.testing.expectEqual(@as(usize, 0), sched.started_len);
 }
-
-test "framed DATA waits for its stream's HEADERS too" {
-    const gpa = std.testing.allocator;
-    var pool = try testPool(gpa, 64 * 1024, 8);
-    defer pool.deinit(gpa);
-    var sched = try FairScheduler.init(gpa, std.testing.io, 64 * 1024, 256, 4 * 1024, 16, 8, &pool);
-    defer sched.deinit();
-    var w: OrderWire = .{ .gpa = gpa };
-    defer w.events.deinit(gpa);
-    sched.pause = OrderWire.neverPaused;
-    sched.pause_control = OrderWire.ctrlPausedOnce;
-    sched.pause_ctx = &w;
-
-    // Framed DATA is already a frame; the sink sees it as non-control.
-    var d = [_]u8{ 0, 0, 1, @backingInt(frame.FrameType.data), 0x1, 0, 0, 0, 7, 'x' };
-    try sched.enqueueControl(try orderHeaders(gpa, 7, false), .ordinary, 0, 0);
-    try sched.enqueueFramedData(try gpa.dupe(u8, &d), 7, true, 0, 0);
-
-    try sched.drain(&w, FramedWire.sink, &w, OrderWire.streamWin, OrderWire.connWin, OrderWire.build, &w);
-    try std.testing.expectEqual(@as(usize, 0), w.events.items.len);
-    try sched.drain(&w, FramedWire.sink, &w, OrderWire.streamWin, OrderWire.connWin, OrderWire.build, &w);
-    try std.testing.expectEqual(@as(usize, 2), w.events.items.len);
-    try expectHeadersBeforeData(w.events.items);
-    try std.testing.expectEqual(@as(usize, 0), sched.started_len);
-}
-
-/// `OrderWire` for framed DATA: a non-control payload is a whole frame, so
-/// its stream id is in the header rather than known to the builder.
-const FramedWire = struct {
-    fn sink(ctx: *anyopaque, payload: []u8, _: bool, _: u64, _: u32, _: usize, control_entry: bool) anyerror!void {
-        const t: *OrderWire = @ptrCast(@alignCast(ctx));
-        defer t.gpa.free(payload);
-        const sid: u31 = @intCast(std.mem.readInt(u32, payload[5..9], .big) & 0x7fff_ffff);
-        try t.events.append(t.gpa, .{ .headers = control_entry, .sid = sid });
-    }
-};
 
 test "a reset before its queued HEADERS reaches the sink leaves no started entry, past capacity" {
     const gpa = std.testing.allocator;

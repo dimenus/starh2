@@ -4,11 +4,9 @@
 //! # Why this exists
 //!
 //! `./zb build ci` compiles the examples, so an API rename inside the repo
-//! fails the build. It never compiles a line of README.md. The Datastar
-//! section proved what that costs: commit 23dd119 moved signal reads out of
-//! the core module, the README kept telling readers to call
-//! `starh2.datastar.readSignalsFromQuery(...)`, and the snippet stayed broken
-//! until 4be7eb9. Nothing reported it, because nothing compiled it.
+//! fails the build. It never compiles a line of README.md, so a README
+//! snippet that calls a moved or renamed API stays broken, and nothing
+//! reports it.
 //!
 //! # Why an external consumer, and not a test in this repo
 //!

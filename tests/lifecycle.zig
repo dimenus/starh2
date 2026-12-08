@@ -1499,7 +1499,6 @@ fn runWriteFailStress(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
     var round: usize = 0;
     while (round < 100) : (round += 1) {
-        starh2.edge.connection.test_write_fail_after = 0;
         starh2.edge.wire_pump.test_fail_next_write.store(false, .release);
         starh2.edge.connection.test_observed_writer_fail_handled.store(false, .release);
         starh2.edge.connection.test_queue_wire_bypass.store(0, .release);
@@ -1508,7 +1507,7 @@ fn runWriteFailStress(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
         defer stream.close();
-        const wire = try h2c.buildClientHelloWindow(gpa, "/wf", 1, 256, .defaults);
+        const wire = try h2c.buildClientHelloWindow(gpa, "/wf", 1, 256, &h2c.default_settings);
         defer gpa.free(wire);
         try writeAllStreamAt(stream, wire, @src());
         var waited: u64 = 0;
@@ -2200,7 +2199,7 @@ fn runLargeBodyWindowGate(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
         defer stream.close();
-        const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, 1024, .defaults);
+        const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, 1024, &h2c.default_settings);
         defer gpa.free(open);
         try writeAllStreamAt(stream, open, @src());
         // Handler should still be blocked (no full body yet).
@@ -2239,7 +2238,7 @@ fn runLargeBodyWindowGate(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u
         starh2.edge.connection.test_last_peer_reset_code.store(0, .release);
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
-        const open = try h2c.buildClientHelloWindow(gpa, "/rstblock", stream_id, 512, .defaults);
+        const open = try h2c.buildClientHelloWindow(gpa, "/rstblock", stream_id, 512, &h2c.default_settings);
         defer gpa.free(open);
         try writeAllStreamAt(stream, open, @src());
         var waited: u64 = 0;
@@ -2359,7 +2358,7 @@ fn capCrossingAttempt(gpa: std.mem.Allocator, server: *starh2.Server, port: u16)
     var stream = try peer.connect(.{});
     defer stream.close();
 
-    const open = try h2c.buildClientHelloWindow(gpa, "/big", 1, 65_535, .defaults);
+    const open = try h2c.buildClientHelloWindow(gpa, "/big", 1, 65_535, &h2c.default_settings);
     defer gpa.free(open);
     try writeAllStreamAt(stream, open, @src());
 

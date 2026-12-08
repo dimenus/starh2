@@ -255,11 +255,3 @@ test "match copies max_request_body_bytes onto Found" {
         else => return error.ExpectedFound,
     }
 }
-
-test "task handler stream_request defaults false" {
-    const dummy: u8 = 0;
-    const t: TaskHandler = .{ .ptr = @constCast(&dummy), .runFn = struct {
-        fn f(_: *anyopaque, _: *const request.Request, _: *response.Response) anyerror!void {}
-    }.f };
-    try std.testing.expect(!t.stream_request);
-}

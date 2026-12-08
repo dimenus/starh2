@@ -154,7 +154,7 @@ pub const required_dirs = [_][]const u8{ "src", "tests", "examples", "tools" };
 /// from this repository's files). A decl reached through one of them was
 /// already checked where it is defined, so `frame_log.Event` is starh2's own
 /// type, not an unresolved receiver.
-pub const own_modules = [_][]const u8{ "starh2", "starh2_h2_client", "starh2_datastar", "h2_client", "h2_oracle" };
+pub const own_modules = [_][]const u8{ "starh2", "starh2_h2_client", "h2_client", "h2_oracle" };
 
 pub const Rule = enum { io_decl, io_alias, unresolved, spawn_call, non_zio_call, field_access, blocking_sleep };
 

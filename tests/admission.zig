@@ -83,7 +83,7 @@ fn waitUntil(comptime what: []const u8, value: *const std.atomic.Value(usize), w
 
 /// The accept loop has parked at least `n` times since `before`.
 fn waitParked(before: usize, n: usize) !void {
-    if (!conn_mod.test_observe) {
+    if (!starh2.edge.test_hook.on) {
         zio.sleep(.fromMilliseconds(100)) catch {};
         return;
     }

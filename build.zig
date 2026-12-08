@@ -212,7 +212,8 @@ pub fn build(b: *std.Build) void {
     });
     // Lazy: the core `starh2` module does not use the Datastar SDK, so a
     // consumer of an HTTP/2 server must not be made to fetch and compile a
-    // hypermedia SDK. Only `starh2_datastar` and the examples ask for it.
+    // hypermedia SDK. Only the examples ask for it: `starh2.datastar` reads
+    // signals with form decoding and std.json, and needs no SDK.
     const datastar_dep = b.lazyDependency("datastar", .{
         .target = target,
         .optimize = optimize,
@@ -241,20 +242,6 @@ pub fn build(b: *std.Build) void {
     const brotli_enc = brotliEncLib(b, brotli_dep, target, optimize, "brotli_enc");
     const brotli_dec = brotliDecLib(b, brotli_dep, target, optimize, "brotli_dec");
     linkBrotliEnc(starh2_mod, brotli_dep, brotli_enc);
-    // The Datastar signal convention: which query parameter carries signals and
-    // how they are bounded. It needs NO Datastar SDK — reading signals is
-    // form-decoding plus std.json — so nothing starh2 ships depends on the SDK.
-    // A consumer that also wants the SDK's emitters declares the SDK itself,
-    // at whatever version it wants, rather than inheriting starh2's pin.
-    const datastar_mod = b.addModule("starh2_datastar", .{
-        .root_source_file = b.path("src/datastar.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "starh2", .module = starh2_mod },
-        },
-    });
-
     // Exported for dependents that need h2 client wire bytes (std.http.Client is h1-only).
     const h2_client_mod = b.addModule("starh2_h2_client", .{
         .root_source_file = b.path("src/h2_client.zig"),
@@ -331,31 +318,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_limits_tests = b.addRunArtifact(limits_tests);
-
-    const transport_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/transport.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_transport_tests = b.addRunArtifact(transport_tests);
-
-    const multiplex_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/multiplex.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-            },
-        }),
-    });
-    const run_multiplex_tests = b.addRunArtifact(multiplex_tests);
 
     const interop_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1372,8 +1334,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_protocol_tests.step);
     test_step.dependOn(&run_h1_battery.step);
     test_step.dependOn(&run_limits_tests.step);
-    test_step.dependOn(&run_transport_tests.step);
-    test_step.dependOn(&run_multiplex_tests.step);
     test_step.dependOn(&run_interop_tests.step);
     test_step.dependOn(&run_regression_tests.step);
     test_step.dependOn(lifecycle_step);
@@ -1455,7 +1415,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zio", .module = zio_dep.module("zio") },
             },
         });
-        exe_mod.addImport("starh2_datastar", datastar_mod);
         // Only the examples use the SDK itself, which is why it stays lazy.
         if (datastar_dep) |dep| exe_mod.addImport("datastar", dep.module("datastar"));
         const exe = b.addExecutable(.{
@@ -1499,14 +1458,6 @@ pub fn build(b: *std.Build) void {
         attachStarh2Options(b, starh2_rt, false, zio_scheduling, .none);
         const brotli_enc_rt = brotliEncLib(b, brotli_rt, rt, .safe, b.fmt("brotli_enc_{s}", .{rq.name}));
         linkBrotliEnc(starh2_rt, brotli_rt, brotli_enc_rt);
-        const datastar_mod_rt = b.createModule(.{
-            .root_source_file = b.path("src/datastar.zig"),
-            .target = rt,
-            .optimize = .safe,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_rt },
-            },
-        });
         inline for (examples) |ex| {
             const exe_mod = b.createModule(.{
                 .root_source_file = b.path(ex.path),
@@ -1517,7 +1468,6 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "zio", .module = zio_rt.module("zio") },
                 },
             });
-            exe_mod.addImport("starh2_datastar", datastar_mod_rt);
             if (datastar_rt) |dep| exe_mod.addImport("datastar", dep.module("datastar"));
             const exe = b.addExecutable(.{
                 .name = ex.name ++ "-" ++ rq.name,

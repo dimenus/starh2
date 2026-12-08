@@ -791,7 +791,7 @@ fn runSeed(gpa: std.mem.Allocator, seed: u64, verbose: bool) !Outcome {
     var rig: Rig = .{
         .gpa = gpa,
         .io = io,
-        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, io, limits.outbound_bytes_per_stream, 16),
+        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, limits.outbound_bytes_per_stream, 16),
         .requests = try starh2.edge.request_pool.RequestPool.init(limits.requestPoolConfig()),
         .accounting = .{
             .max_streams = limits.max_streams_per_server,
