@@ -37,6 +37,7 @@ opponent_arms() {
 arm_key() {
   case $1 in
     go-net/http) echo go ;;
+    starh2-slack) echo starh2_slack ;;
     *) echo "$1" ;;
   esac
 }

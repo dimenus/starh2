@@ -279,6 +279,9 @@ fi
 # from one ticker, the fan-out shape. Read the CPU columns of both: starh2
 # wakes for every per-stream deadline and sends at once, which buys latency
 # with CPU, and the broadcast row shows its cost when events arrive together.
+# On sse-200, run.sh also runs starh2-slack (1 ms deadline slack, the tokio
+# tick): the starh2 row against it is the price of exact deadlines, and it
+# against hyper and axum compares the stacks on the same timer policy.
 sse_row() {
   arm=$1
   root=$2

@@ -14,6 +14,23 @@
 # server.go, not the Datastar SDK. tools/sse_bench/arms.sh builds, starts and
 # names them.
 #
+# # starh2-slack: the same binary on the opponents' timer policy
+#
+# On /sse every stream ticks on its own timer. starh2 wakes each stream at its
+# exact deadline and writes at once, so it sends more than one TCP segment per
+# event; tokio rounds every deadline to its 1 ms tick, so hyper and axum wake
+# streams together and send about ten events per segment. That buys starh2 a
+# p50 of a few microseconds at a cost the starh2 row alone does not show: more
+# server CPU, more softirq time (charged to no process when the kernel has
+# CONFIG_IRQ_TIME_ACCOUNTING), and twice the client's CPU. The starh2-slack arm
+# runs starh2 with --deadline-slack-us STARH2_SLACK_ARM_US (default 1000 on
+# /sse, the tokio tick; 0 drops the arm), which rounds each handler deadline
+# up so streams share wakes. Compare starh2 with starh2-slack for the price of
+# exact deadlines, and starh2-slack with hyper and axum for the stacks on the
+# same timer policy. /sse-broadcast wakes every stream from one ticker, not
+# from a timed wait, so the setting changes nothing there and the arm is off
+# by default.
+#
 # # Why this is not h2load
 #
 # h2load measures request throughput. A long-lived stream is ONE request that
@@ -65,8 +82,15 @@ PORT_kestrel=19449
 PORT_hyper=19453
 PORT_axum=19455
 PORT_fourneau=19456
+PORT_starh2_slack=19459
+if [ "$SSE_PATH" = /sse ]; then STARH2_SLACK_ARM_US=${STARH2_SLACK_ARM_US:-1000}; else STARH2_SLACK_ARM_US=${STARH2_SLACK_ARM_US:-0}; fi
+case $STARH2_SLACK_ARM_US in
+  '' | *[!0-9]*) echo "STARH2_SLACK_ARM_US must be a whole number of microseconds, not '$STARH2_SLACK_ARM_US'" >&2; exit 2 ;;
+esac
+SLACK_ARM=
+[ "$STARH2_SLACK_ARM_US" -gt 0 ] && SLACK_ARM=starh2-slack
 OPPONENTS=$(opponent_arms)
-ALL_ARMS="starh2 $OPPONENTS"
+ALL_ARMS="starh2 $SLACK_ARM $OPPONENTS"
 set -- $ALL_ARMS
 ROUNDS=${ROUNDS:-$#}
 
@@ -109,10 +133,29 @@ else
 fi
 PID_starh2=$!
 STARH2_WIDTH=$(starh2_width "$(arm_log starh2)") || { kill $PID_starh2; bench_unlock; exit 1; }
+PID_starh2_slack=
+if [ -n "$SLACK_ARM" ]; then
+  # The same executor count as the starh2 arm, so only the timer policy differs.
+  # STARH2_EXTRA_ARGS goes first, so the slack below is the one that counts;
+  # the ready line must then report exactly that slack, or the arm is not the
+  # one this run says it measured.
+  "$STARH2" --mode tls --port "$PORT_starh2_slack" --sse-interval-ms "$INTERVAL" \
+    --executors "$STARH2_WIDTH" ${STARH2_EXTRA_ARGS:-} --deadline-slack-us "$STARH2_SLACK_ARM_US" \
+    > "$(arm_log starh2-slack)" 2>&1 &
+  PID_starh2_slack=$!
+  slack_ready=$(wait_ready "$(arm_log starh2-slack)") || { kill $PID_starh2 $PID_starh2_slack; bench_unlock; exit 1; }
+  slack_ns=$(json_int "$slack_ready" deadline_slack_ns)
+  if [ "$slack_ns" != "$((STARH2_SLACK_ARM_US * 1000))" ]; then
+    echo "starh2-slack asked for ${STARH2_SLACK_ARM_US} us, its ready line says deadline_slack_ns=${slack_ns:-missing}: $slack_ready" >&2
+    kill $PID_starh2 $PID_starh2_slack
+    bench_unlock
+    exit 1
+  fi
+fi
 WIDTH=$(opponent_width "$STARH2_WIDTH")
 PIN=$(width_env "$WIDTH")
 for arm in $OPPONENTS; do
-  start_opponent "$arm" || { kill $PID_starh2; bench_unlock; exit 1; }
+  start_opponent "$arm" || { kill $PID_starh2 $PID_starh2_slack; bench_unlock; exit 1; }
 done
 
 RSS_PIDS=
@@ -153,6 +196,7 @@ done
 target=$(( SECONDS_RUN * 1000 / INTERVAL * STREAMS ))
 echo "== $SSE_PATH: $STREAMS streams, $CONNS conns, ${SECONDS_RUN}s + ${WARMUP}s warmup, one event per ${INTERVAL}ms, $ROUNDS rounds"
 echo "== runtime: starh2 executors=$STARH2_EXECUTORS (=$STARH2_WIDTH)  opponents width=$WIDTH"
+[ -n "$SLACK_ARM" ] && echo "== starh2-slack: starh2 with --deadline-slack-us $STARH2_SLACK_ARM_US (ready line deadline_slack_ns=$slack_ns)"
 line="== arms:"
 for arm in $ALL_ARMS; do line="$line $arm :$(arm_port "$arm")"; done
 echo "$line"

@@ -128,6 +128,12 @@ only (elsewhere the harness prints that it is not an arm), and needs the
 `tls` kernel module. Each file's header has the details; `tools/sse_bench/arms.sh`
 builds and starts every opponent.
 
+On `/sse`, run.sh also runs `starh2-slack` (:19459): the same starh2 binary
+with `--deadline-slack-us 1000`, the 1 ms timer tick tokio gives hyper and
+axum. `STARH2_SLACK_ARM_US=N` sets the slack and `0` drops the arm; it is off
+on `/sse-broadcast`, where no stream waits on its own timer. run.sh's header
+says how to read it against the starh2 row.
+
 `tools/sse_bench/burst-probe.sh` opens `STREAMS` (200) SSE streams at once on
 one TLS connection, `ROUNDS` (10) times, and fails unless every stream opens
 and delivers and the bench server's `/trace` fail-close counters
