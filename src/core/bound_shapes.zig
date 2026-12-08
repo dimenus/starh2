@@ -1,7 +1,7 @@
 //! Concrete sizes for the server-wide terms of `Limits.resourceUpperBound` —
 //! no magic estimates.
 //!
-//! What a connection allocates at boot is no longer here: it is one term,
+//! What a connection allocates at boot is not here: it is one term,
 //! `Limits.slotBootBytes`, computed by replaying the allocations themselves
 //! (`boot_plan`). This file keeps the sizes of the server-wide structures that
 //! are not part of a slot.

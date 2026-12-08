@@ -1,12 +1,11 @@
 //! Server-wide pool of fixed-size outbound DATA slabs.
 //!
-//! # Why this replaces per-connection preallocation
+//! # Why a server-wide pool and not per-connection preallocation
 //!
-//! `FairScheduler` used to reserve `max_streams_per_connection` slabs at
-//! connection boot, so a connection cost `max_streams × outbound_bytes_per_stream`
-//! whether it served one request or two hundred. At the defaults that is 16 MiB
-//! per connection, and the memory bound scaled with CONNECTIONS rather than with
-//! concurrent work.
+//! Reserving `max_streams_per_connection` slabs at connection boot would cost
+//! `max_streams × outbound_bytes_per_stream` per connection whether it served
+//! one request or two hundred, and the memory bound would scale with
+//! CONNECTIONS rather than with concurrent work.
 //!
 //! Go and Kestrel both rent write buffers from a shared pool for this reason,
 //! and neither can tell an operator what its ceiling is. This pool keeps the
@@ -14,10 +13,10 @@
 //! `Limits.resourceUpperBound` counts the pool once for the whole server
 //! instead of multiplying it by every connection.
 //!
-//! # What a shared pool makes possible that preallocation did not
+//! # What a shared pool makes possible that preallocation does not
 //!
-//! Preallocation made three failure modes unrepresentable, and they are now
-//! real. They are the reason this file has the tests it has:
+//! Preallocation makes three failure modes unrepresentable; a shared pool
+//! makes them real. They are the reason this file has the tests it has:
 //!
 //! - A LEAK. A slab not returned on some teardown path is gone for the life of
 //!   the process, and starves every other connection rather than just its own.

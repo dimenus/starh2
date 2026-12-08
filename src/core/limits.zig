@@ -140,7 +140,7 @@ pub const INGEST_FRAME_ROOM: usize = INTENTS_PER_FRAME_MAX + RST_INTENT_ROOM;
 pub fn minBrotliContextBytes(window_bits: u8, quality: u8) usize {
     const window_bytes: usize = @as(usize, 1) << @intCast(window_bits);
     // 4× window covers ring + copy + headroom; quality adds hasher tables;
-    // 1 MiB fixed slack covers multi-flush SSE residency (q5/w19 ~2.2 MiB peak).
+    // 1 MiB fixed slack covers multi-flush SSE residency.
     const q: usize = quality;
     return window_bytes * 4 + q * 128 * 1024 + 1024 * 1024;
 }
@@ -325,9 +325,9 @@ pub const Limits = struct {
     /// Outbound DATA slabs for the WHOLE SERVER, each `outbound_bytes_per_stream`
     /// bytes. Slabs are rented when a stream first queues DATA and returned when
     /// it drains, so this bounds CONCURRENT WRITERS rather than connections.
-    /// The old per-connection reservation cost `max_streams_per_connection`
-    /// slabs on every connection — 16 MiB each at the defaults — whether the
-    /// connection wrote one byte or saturated every stream.
+    /// A per-connection reservation would cost `max_streams_per_connection`
+    /// slabs on every connection, whether it wrote one byte or saturated
+    /// every stream.
     outbound_slabs_per_server: usize = 4_096,
     /// Intent queue entries per connection (session). At least
     /// `intentEntriesMin`, which boot checks.
@@ -339,8 +339,8 @@ pub const Limits = struct {
     /// Per-encoder allocation budget routed through brotli's custom allocator
     /// hooks. Exhaustion before headers commit → identity; after commit → RST.
     ///
-    /// Default is 4 MiB (brief sketched 2 MiB). With chunked PROCESS steps,
-    /// peak is window-bounded (~2.2 MiB multi-flush at q5/w19), not body-sized.
+    /// Default is 4 MiB. With chunked PROCESS steps, peak is window-bounded,
+    /// not body-sized.
     /// Built with `-DBROTLI_ENCODER_CLEANUP_ON_OOM` so a null alloc returns
     /// BROTLI_FALSE instead of exit(1). Boot rejects a budget below
     /// `minBrotliContextBytes`.
@@ -830,7 +830,7 @@ pub const Limits = struct {
         if (self.control_entries_per_connection == 0) return error.InvalidConfig;
         _ = try self.controlPoolEntries();
         _ = try self.controlPoolBytes();
-        // Zero would close before the GOAWAY is written, the defect this limit exists to remove.
+        // Zero would close before the GOAWAY is written, which this limit exists to prevent.
         if (self.close_flush_timeout_ns == 0) return error.InvalidConfig;
         if (self.shutdown_report_interval_ns == 0) return error.InvalidConfig;
         if (self.executor_stall_report_ns != 0 and self.executor_stall_report_ns < std.time.ns_per_ms) return error.InvalidConfig;
@@ -978,7 +978,7 @@ test "mutation canary: the slot term moves with each limit that sizes a boot tab
     }
 }
 
-test "the intent queue holds a reset of every live stream, and boot refuses less (t-3562)" {
+test "the intent queue holds a reset of every live stream, and boot refuses less" {
     var lim = Limits.defaults;
     try lim.checkIntentQueue();
     // 2 per stream, the room the last RST checks for, and the terminal reserve.
@@ -1035,8 +1035,7 @@ test "rejects a slab pool smaller than the global stream cap" {
 }
 
 test "the slab pool is counted once for the server, not per connection" {
-    // The regression this whole change exists to prevent: if slabs are counted
-    // per connection, halving max_connections halves the slab cost, which means
+    // If slabs are counted per connection, halving max_connections halves the slab cost, which means
     // the term is in the wrong place.
     const wide = try Limits.defaults.resourceUpperBound();
     var half = Limits.defaults;
@@ -1148,7 +1147,7 @@ test "h1_body term moves allocator_bytes with request_body_bytes" {
     try std.testing.expect(bigger.allocator_bytes > base.allocator_bytes);
 }
 
-test "the idle limit under pressure: non-zero, the smaller of the two, at the shares' mark (t-3759 step 8)" {
+test "the idle limit under pressure: non-zero, the smaller of the two, at the shares' mark" {
     _ = try Limits.defaults.resourceUpperBound();
     var l = Limits.defaults;
     l.connection_idle_timeout_under_pressure_ns = 0;
@@ -1180,7 +1179,7 @@ test "the idle limit under pressure: non-zero, the smaller of the two, at the sh
     try std.testing.expect(Limits.defaults.field_block_timeout_ns <= Limits.defaults.connection_idle_timeout_under_pressure_ns);
 }
 
-test "the executor watchdog's limit is off (0) or at least 1 ms (t-3760)" {
+test "the executor watchdog's limit is off (0) or at least 1 ms" {
     var l = Limits.defaults;
     _ = try l.resourceUpperBound();
     l.executor_stall_report_ns = 0;
@@ -1218,7 +1217,7 @@ test "a TLS slot is larger than an h2c slot by the handshake Conn and the TLS bu
 
 test "extreme limits are InvalidConfig, never a panic or a small wrong size" {
     // Each limit is an operator's number. The plan adds and multiplies them,
-    // so a value at the top of `usize` used to overflow inside the plan, which
+    // so a value at the top of `usize` can overflow inside the plan, which
     // `resourceUpperBound` reaches before it can say InvalidConfig.
     const top = std.math.maxInt(usize);
     const past_u32: usize = std.math.maxInt(u32) + 1;

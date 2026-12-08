@@ -2,10 +2,9 @@
 //!
 //! Connection copies every batchable frame from one FairScheduler drain into
 //! one scratch buffer and hands it to queueWire as one input. On TLS that
-//! input is one encrypt; on h2c it is one socket write. The rules here are
-//! the ones that used to live only inside `drainEmit`'s nested sink, which is
-//! why a second HEADERS silently started a new write: nothing could name the
-//! invariant without standing up a cipher.
+//! input is one encrypt; on h2c it is one socket write. The rules live here,
+//! outside `drainEmit`, so a test can name the invariant (a second HEADERS
+//! must not start a new write) without standing up a cipher.
 //!
 //! Occupancy of the control pool stays held until that write completes. The
 //! batch therefore counts entries, not a bool. Releasing 1 after N HEADERS

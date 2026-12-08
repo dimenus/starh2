@@ -25,7 +25,7 @@
 //!
 //! - An intent is queued, not sent. A caller that needs bytes on the wire in a
 //!   given ORDER must materialize the intents at the right moment. See the
-//!   HEADERS-before-DATA note in `edge.connection.sendCb` (t-482).
+//!   HEADERS-before-DATA note in `edge.connection.sendCb`.
 //! - `edge_now_ns` is a value the edge stores before each call, and not a clock
 //!   this module reads. Every deadline below compares against that stored
 //!   value.
@@ -662,8 +662,8 @@ pub const Session = struct {
     /// RFC 9113 requires the server's SETTINGS to be the first frame it sends,
     /// and the only way to guarantee that is to make it the first intent that
     /// can possibly exist, so nothing may be queued between `initBare` and
-    /// `emitServerPreface` (see `edge.fair_scheduler.classifyControl` for the
-    /// ordering defect that appeared when a later ack could overtake it, t-538).
+    /// `emitServerPreface` (see `edge.fair_scheduler.classifyControl`: a
+    /// later ack must not overtake the preface).
     pub fn initBare(boot: std.mem.Allocator, gpa: std.mem.Allocator, limits: limits_mod.Limits) !Session {
         const intent_storage = try boot.alloc(Intent, intentCapacityFor(limits));
         var intent_storage_owned = true;
@@ -1615,10 +1615,10 @@ pub const Session = struct {
     /// The queued-credit cap: credit queued `cap_ns` or more before `now`
     /// counts as on the wire though the edge has not seen its writer drain.
     /// A peer that keeps a response moving keeps the writer from draining,
-    /// and with it every body clock paused on that credit (astra 2, Fable
-    /// F1); the cap bounds that pause. Each entry (the connection's, each
+    /// and with it every body clock paused on that credit; the cap bounds
+    /// that pause. Each entry (the connection's, each
     /// stream's) is timed by its own `since`, so credit queued later keeps
-    /// its own full cap (astra 4 / Fable F1, round 3).
+    /// its own full cap.
     pub fn creditOnWireBefore(self: *Session, now: u64, cap_ns: u64) void {
         var changed = false;
         if (self.owed.conn_unsent != 0 and self.owed.conn_unsent_since_ns +| cap_ns <= now) {
@@ -2049,13 +2049,13 @@ pub const Session = struct {
 
     /// The edge refused a queued WINDOW_UPDATE: its credit leaves the queued
     /// count (`noteCreditQueued` took it when the frame was made) and is owed
-    /// instead, so it is counted once (astra 3).
+    /// instead, so it is counted once.
     pub fn refuseWindowUpdate(self: *Session, stream_id: u31, inc: u31) void {
         // An entry left with none forgets its time: credit queued again later
         // (`requeueOwed`) starts a cap of its own. An entry left with some
         // takes now as its time: the entry has one time for all its credit,
         // and the refused frame may have been the one that set it, so the
-        // credit left may be younger (Fable F1, round 4). Now is never
+        // credit left may be younger. Now is never
         // earlier than any credit still queued, so the pause is at worst
         // longer than that credit's own cap, never shorter, and still ends
         // at the cap from now.
@@ -3087,7 +3087,7 @@ fn openTestStream(session: *Session, id: u31) !void {
     session.active_streams += 1;
 }
 
-test "a stream is reset on the wire once: a second reset runs its local half and queues no frame (t-3562)" {
+test "a stream is reset on the wire once: a second reset runs its local half and queues no frame" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3104,7 +3104,7 @@ test "a stream is reset on the wire once: a second reset runs its local half and
     try std.testing.expectEqual(@as(usize, 0), session.active_streams);
 }
 
-test "a reset of a stream closed in both directions queues no frame, and its local cleanup still runs (t-3562)" {
+test "a reset of a stream closed in both directions queues no frame, and its local cleanup still runs" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3124,7 +3124,7 @@ test "a reset of a stream closed in both directions queues no frame, and its loc
     try std.testing.expectEqual(@as(usize, 1), d.stream_reset);
 }
 
-test "a refused stream has no map entry, and is reset once because the RST tombstones it (t-3562)" {
+test "a refused stream has no map entry, and is reset once because the RST tombstones it" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3137,7 +3137,7 @@ test "a refused stream has no map entry, and is reset once because the RST tombs
     try std.testing.expect(session.isTombstoned(7));
 }
 
-test "a delayed reset of a stream whose tombstone was evicted queues no RST, and its local half still runs (t-3562)" {
+test "a delayed reset of a stream whose tombstone was evicted queues no RST, and its local half still runs" {
     const gpa = std.testing.allocator;
     var limits = limits_mod.Limits.defaults;
     limits.stream_tombstones = 2;
@@ -3159,7 +3159,7 @@ test "a delayed reset of a stream whose tombstone was evicted queues no RST, and
     try std.testing.expectEqual(@as(usize, 1), c.stream_reset);
 }
 
-test "each GOAWAY role is queued at most once (t-3562)" {
+test "each GOAWAY role is queued at most once" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3182,7 +3182,7 @@ test "each GOAWAY role is queued at most once (t-3562)" {
     try std.testing.expectEqual(frame.ErrorCode.protocol_error, session.terminal.goaway.code);
 }
 
-test "after the connection error an RST is not queued, and its local half still runs (t-3562)" {
+test "after the connection error an RST is not queued, and its local half still runs" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3663,7 +3663,7 @@ fn testAdmitAll(_: *anyopaque) bool {
 
 fn testNoRelease(_: *anyopaque) void {}
 
-test "a crossed peer RST drops this server's unwritten RST at once, from the intent queue and through the edge, with no tombstone (t-3562)" {
+test "a crossed peer RST drops this server's unwritten RST at once, from the intent queue and through the edge, with no tombstone" {
     const gpa = std.testing.allocator;
     var limits = limits_mod.Limits.defaults;
     limits.stream_tombstones = 0;
@@ -3706,7 +3706,7 @@ fn finalHeadersOwes(gpa: std.mem.Allocator, session: *Session, stream_id: u31) !
     return error.NoFinalHeaders;
 }
 
-test "a refused final HEADERS is reset from its own obligation, with no tombstones kept (t-3562)" {
+test "a refused final HEADERS is reset from its own obligation, with no tombstones kept" {
     const gpa = std.testing.allocator;
     var limits = limits_mod.Limits.defaults;
     limits.stream_tombstones = 0;
@@ -3731,7 +3731,7 @@ test "a refused final HEADERS is reset from its own obligation, with no tombston
     try std.testing.expect(session.terminal == .none);
 }
 
-test "a peer RST while the final HEADERS is still queued clears its obligation (t-3562)" {
+test "a peer RST while the final HEADERS is still queued clears its obligation" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3750,7 +3750,7 @@ test "a peer RST while the final HEADERS is still queued clears its obligation (
     try std.testing.expectEqual(@as(usize, 0), countTerminalIntents(gpa, &session).rst);
 }
 
-test "a peer RST for a stream still in the map clears its final HEADERS' obligation (t-3562)" {
+test "a peer RST for a stream still in the map clears its final HEADERS' obligation" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3829,15 +3829,15 @@ fn expectEarly413OwesAfterPeerEnd(last: enum { data, trailers }) !void {
     try std.testing.expectEqual(@as(usize, 1), countTerminalIntents(gpa, &session).rst);
 }
 
-test "an early 413 refused after the peer's DATA(END_STREAM) closed the stream still owes its RST (t-3562)" {
+test "an early 413 refused after the peer's DATA(END_STREAM) closed the stream still owes its RST" {
     try expectEarly413OwesAfterPeerEnd(.data);
 }
 
-test "an early 413 refused after the peer's trailers closed the stream still owes its RST (t-3562)" {
+test "an early 413 refused after the peer's trailers closed the stream still owes its RST" {
     try expectEarly413OwesAfterPeerEnd(.trailers);
 }
 
-test "a server RST queued after a final HEADERS clears its obligation: one RST, not two (t-3562)" {
+test "a server RST queued after a final HEADERS clears its obligation: one RST, not two" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3897,7 +3897,7 @@ fn pingFrame(buf: *[17]u8, payload: *const [8]u8) []const u8 {
     return buf;
 }
 
-test "owed acks and credit are queued again in order, coalesced, as room allows (t-3562)" {
+test "owed acks and credit are queued again in order, coalesced, as room allows" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3938,7 +3938,7 @@ test "owed acks and credit are queued again in order, coalesced, as room allows 
     try std.testing.expect(!session.owed.any());
 }
 
-test "owed PING acks past the burst end the connection with ENHANCE_YOUR_CALM (t-3562)" {
+test "owed PING acks past the burst end the connection with ENHANCE_YOUR_CALM" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3953,7 +3953,7 @@ test "owed PING acks past the burst end the connection with ENHANCE_YOUR_CALM (t
     try std.testing.expectEqual(@as(usize, 0), session.intentLen());
 }
 
-test "owed SETTINGS acks past the burst end the connection with ENHANCE_YOUR_CALM (t-3562)" {
+test "owed SETTINGS acks past the burst end the connection with ENHANCE_YOUR_CALM" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -3994,7 +3994,7 @@ fn ingestPingsOwingAcks(session: *Session, gpa: std.mem.Allocator, n: usize, now
     }
 }
 
-test "an owed PING ack keeps its rate-limit token, so the limit and the owed bound are one (t-3562)" {
+test "an owed PING ack keeps its rate-limit token, so the limit and the owed bound are one" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4020,7 +4020,7 @@ test "an owed PING ack keeps its rate-limit token, so the limit and the owed bou
     try std.testing.expect(rl.admit(.ping, later + 200 * std.time.ns_per_ms));
 }
 
-test "an owed SETTINGS ack keeps its rate-limit token, so the limit and the owed bound are one (t-3562)" {
+test "an owed SETTINGS ack keeps its rate-limit token, so the limit and the owed bound are one" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4056,7 +4056,7 @@ test "an owed SETTINGS ack keeps its rate-limit token, so the limit and the owed
     try std.testing.expect(rl.admit(.settings, now + 300 * std.time.ns_per_ms));
 }
 
-test "owed connection credit: DATA past what the peer was told ends the connection, though the window has the credit (t-3562)" {
+test "owed connection credit: DATA past what the peer was told ends the connection, though the window has the credit" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4091,7 +4091,7 @@ test "owed connection credit: DATA past what the peer was told ends the connecti
     try std.testing.expectEqual(frame.ErrorCode.flow_control_error, session.terminal.goaway.code);
 }
 
-test "owed stream credit: DATA up to what the peer was told is taken, one byte more resets the stream (t-3562)" {
+test "owed stream credit: DATA up to what the peer was told is taken, one byte more resets the stream" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4133,7 +4133,7 @@ test "owed stream credit: DATA up to what the peer was told is taken, one byte m
     try std.testing.expect(session.terminal == .none);
 }
 
-test "the queued-credit cap promotes only credit that waited the whole cap (astra 4 / Fable F1, round 3)" {
+test "the queued-credit cap promotes only credit that waited the whole cap" {
     // Two uploads whose WINDOW_UPDATEs wait behind a busy writer: stream 1's
     // credit queued at 1 s, stream 3's at 14.9 s. At the cap of stream 1's
     // credit (16 s) only stream 1 counts as told; stream 3 stays paused
@@ -4197,7 +4197,7 @@ test "the queued-credit cap promotes only credit that waited the whole cap (astr
     }
 }
 
-test "a refused older WINDOW_UPDATE does not shorten the cap of younger credit on the same entry (Fable F1, round 4)" {
+test "a refused older WINDOW_UPDATE does not shorten the cap of younger credit on the same entry" {
     // Stream 1 queues credit A at 1 s and B at 10 s (two frames: B is not
     // joined to A, which is queued, not owed). The edge refuses A at 10 s.
     // B's cap must run from no earlier than 10 s, not from A's 1 s.
@@ -4254,7 +4254,7 @@ test "a refused older WINDOW_UPDATE does not shorten the cap of younger credit o
     }
 }
 
-test "a refused WINDOW_UPDATE's credit is counted once: the body clock still runs while the peer holds credit (astra 3)" {
+test "a refused WINDOW_UPDATE's credit is counted once: the body clock still runs while the peer holds credit" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4297,7 +4297,7 @@ test "a refused WINDOW_UPDATE's credit is counted once: the body clock still run
     try std.testing.expectEqual(@as(usize, 1), countTerminalIntents(gpa, &session).rst);
 }
 
-test "an owed ack whose retry the edge refuses again keeps the limit: no token is refilled twice (t-3562)" {
+test "an owed ack whose retry the edge refuses again keeps the limit: no token is refilled twice" {
     const gpa = std.testing.allocator;
     inline for (.{ frame.FrameType.ping, frame.FrameType.settings }) |typ| {
         var session = try Session.init(gpa, gpa, .defaults);
@@ -4341,7 +4341,7 @@ test "an owed ack whose retry the edge refuses again keeps the limit: no token i
     }
 }
 
-test "owed window credit: DATA is held to what the peer was told, and a stream's owed credit goes with the stream (t-3562)" {
+test "owed window credit: DATA is held to what the peer was told, and a stream's owed credit goes with the stream" {
     const gpa = std.testing.allocator;
     var session = try Session.init(gpa, gpa, .defaults);
     defer session.deinit();
@@ -4655,7 +4655,7 @@ test "a body clock starts at HEADERS, and an empty or all-padding DATA frame is 
 }
 
 test "a body waiting on credit the server queued but has not written does not expire" {
-    // astra 5: the WINDOW_UPDATE that would let the peer go on is queued
+    // The WINDOW_UPDATE that would let the peer go on is queued
     // (an intent here, on the edge somewhere in the writer), so the peer has
     // not been told. Its body clock must wait like it does for owed credit,
     // and run again once the writer has written it (`creditOnWire`).

@@ -1,4 +1,4 @@
-//! PROXY protocol version 2, the receiving side (t-3759 step 3).
+//! PROXY protocol version 2, the receiving side.
 //!
 //! # When the server reads it
 //!

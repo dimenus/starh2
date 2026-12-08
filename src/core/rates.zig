@@ -93,11 +93,9 @@ pub const RateLimiter = struct {
     /// It is the credit for DATA already delivered, so its rate scales with
     /// useful traffic: a connection serving many small frames returns credit
     /// far faster than the 1,000/s the shared bucket allows. Charging it there
-    /// silently capped one connection at about 121k SSE events/s — silently,
-    /// because the peer kept every stream open and nothing was logged. Two
-    /// independent implementations of an unrelated change both plateaued on
-    /// exactly that number until this bucket was sized; see
-    /// `tools/sse_bench/run.sh`.
+    /// would cap one connection's SSE event rate silently: the peer keeps
+    /// every stream open and nothing is logged. `tools/sse_bench/run.sh`
+    /// measures that rate.
     ///
     /// It is NOT exempt like DATA. DATA is exempt because it is self-limiting:
     /// a peer cannot send more than the window allows. WINDOW_UPDATE has no
@@ -124,10 +122,9 @@ pub const RateLimiter = struct {
     /// HEADERS is exempt the same way. A completed request takes a stream slot
     /// and releases it; concurrency (`max_streams_per_connection`) bounds
     /// opens that never finish. Charging every HEADERS against a lifetime pot
-    /// GOAWAY'd a Datastar connection: live SSE cannot move sockets, oneshots
-    /// can, and mixed.sh then looked like a cadence miss. Rapid-reset
-    /// (HEADERS then RST) still hits `rst` + `non_data`. Do not put HEADERS
-    /// back on `non_data` either — that is t-761 `not-started`.
+    /// would GOAWAY a long-lived Datastar connection: live SSE cannot move to
+    /// a new socket. Rapid-reset (HEADERS then RST) still hits `rst` +
+    /// `non_data`. Do not charge HEADERS to `non_data` either.
     pub fn admit(self: *RateLimiter, typ: frame.FrameType, now_ns: u64) bool {
         switch (typ) {
             .data, .headers => return true,

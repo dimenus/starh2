@@ -180,8 +180,6 @@ pub const TlsConfig = struct {
 /// a peer that broke the handshake. Counted in Debug and `-Dobserve=true`.
 pub var test_handshake_timeouts: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 
-/// Test-only: times an accept loop parked because the connection or TLS
-/// handshake limit was full. Counted in Debug and `-Dobserve=true`.
 /// Test-only: the accept loop of this endpoint index fails to spawn once
 /// `test_accept_spawn_gate` opens. A spawn failure cannot be caused from
 /// outside (zio refuses a spawn only for no memory or a runtime going down),
@@ -196,6 +194,8 @@ fn testFailAcceptSpawn(i: usize) bool {
     return true;
 }
 
+/// Test-only: times an accept loop parked because the connection or TLS
+/// handshake limit was full. Counted in Debug and `-Dobserve=true`.
 pub var test_admission_waits: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 
 /// Test-only: accepted connections whose `admitAccepted` found a slot gone
@@ -274,11 +274,10 @@ pub const ServerConfig = struct {
 /// Observable progress of `serve` startup.
 ///
 /// `serve` binds INSIDE its own spawned task, so a caller holding only a join
-/// handle cannot tell "listening" from "about to fail". Before this state
-/// existed, every caller papered over the gap with a sleep, and
-/// `localAddress` read uninitialized storage until the bind landed. An
-/// embedder that switches routes on a successful start would then report
-/// success while the listener was gone.
+/// handle cannot tell "listening" from "about to fail". Without this state a
+/// caller can only sleep and hope, `localAddress` reads uninitialized storage
+/// until the bind lands, and an embedder that switches routes on a
+/// successful start can report success while the listener is gone.
 ///
 /// `.listening` is published only after EVERY endpoint is bound and its accept
 /// loop is spawned, so a released waiter may connect immediately. An errdefer
@@ -1283,7 +1282,7 @@ pub const Server = struct {
     /// `preface_timeout_ns` (the handshake timeout), so stalled TLS clients
     /// delay admission by at most that long. A connection slot is held for
     /// the connection's life; a server full of idle connections stops
-    /// accepting until one closes, where it used to accept and close at once.
+    /// accepting until one closes; it does not accept and close at once.
     /// The listen queue, and the client's own connect timeout, bound what
     /// waits behind it.
     ///
@@ -1324,10 +1323,10 @@ pub const Server = struct {
             // A PROXY connection's deadlines count from here.
             const accepted_ns = awakeNs();
             // HTTP/2 writes small frames. Linux leaves Nagle on, so a frame can
-            // sit until the peer's delayed ACK (~40 ms). That was nachos h2c at
-            // 21k req/s with p99 glued to 42.01 ms while TLS (larger records)
-            // was fine. Darwin's default is less punishing; the option is still
-            // correct on every accepted socket.
+            // sit until the peer's delayed ACK, and h2c latency then sits at the
+            // delayed-ACK timer (TLS, with larger records, suffers less).
+            // Darwin's default is less punishing; the option is still correct
+            // on every accepted socket.
             setTcpNoDelay(stream);
             // The socket peer, read once. It is the client for `.peer`, the
             // proxy on a PROXY endpoint (whose header then names the
@@ -1531,7 +1530,7 @@ pub const Server = struct {
         /// no path recorded a reason for.
         close_reasons: std.EnumArray(connection.CloseReason, u64),
 
-        // Orphans (t-3900). Per route: `routeStats`.
+        // Orphans. Per route: `routeStats`.
 
         /// How long the oldest orphan (a task handler still running after
         /// its connection ended) has run since its dispatch, in ns; 0 with
@@ -1860,7 +1859,7 @@ fn monoNs() u64 {
 
 /// The clock zio measures a `.deadline` against (`AutoCancel.set`,
 /// `timedWaitForIo`: `.awake`). An absolute deadline from a fresh clock, not
-/// a `.duration`, which zio arms from its loop's cached clock (t-3653).
+/// a `.duration`, which zio arms from its loop's cached clock.
 fn awakeNs() u64 {
     return zio.Timestamp.now(.awake).toNanoseconds();
 }

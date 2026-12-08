@@ -15,14 +15,14 @@
 //! staging buffer, which arms `ev.NetSend`. Acks apply locally in `post`.
 //! The actor's idle wait is one `select` that includes `.io = &cq` and
 //! loses `.reads` and `.acks`. There is no wake Event, no dirty flag, no
-//! reset-then-recheck list: the lost-wake class of the old protocol is
-//! unsayable here, because nothing is ever reset.
+//! reset-then-recheck list: the lost-wake class is unsayable here, because
+//! nothing is ever reset.
 //!
 //! A peer that stops reading must not stop the actor: `pending_n > 0`
 //! pauses FairScheduler DATA drain only, so WINDOW_UPDATE still emits into
 //! the stash. A full stash (`write_ch`) pauses controls too:
 //! that is the 200-HEADERS burst bound, and it is not the same as pausing
-//! every tier on `pending_n` (that blew stall p99 to 11 ms). The actor's
+//! every tier on `pending_n` (that would stall WINDOW_UPDATE). The actor's
 //! `waitForActivity` still serves handler completions, deadlines, the
 //! doorbell and the slow-consumer kill. It parks on the CQ, never the socket.
 //!
@@ -115,7 +115,7 @@ pub var test_eof_held_for_plaintext: test_hook.Hook(std.atomic.Value(usize)) = i
 /// Test-only: a received record failed to decrypt (`readOne`); of those, how
 /// many found a write chunk held in `pending_writes`, and how many found a
 /// send in flight. A test counts them to know its corrupt record reached the
-/// decrypt-error `failDrain`, and in which state (t-3807).
+/// decrypt-error `failDrain`, and in which state.
 pub var test_decrypt_failures: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 pub var test_decrypt_failures_holding: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
 pub var test_decrypt_failures_sending: test_hook.Hook(std.atomic.Value(usize)) = if (test_hook.on) .init(0) else {};
@@ -241,8 +241,8 @@ const alert_level_fatal: u8 = 2;
 /// The fatal alert for an error `tls.nonblock.Server.run` returned, or null
 /// when the peer should get none.
 ///
-/// tls.zig's blocking server writes these itself (`Handshake.writeAlert`,
-/// handshake_server.zig at bd22bcb); its non-blocking server only returns
+/// tls.zig's blocking server writes these itself (`Handshake.writeAlert` in
+/// handshake_server.zig); its non-blocking server only returns
 /// the error, so this wrapper sends the record. The table mirrors tls.zig's
 /// `Alert.forLocalError` (protocol.zig) so the two servers agree, with one
 /// deliberate difference: `TlsNoSupportedCiphers` is `handshake_failure`,
@@ -793,8 +793,8 @@ pub const Conn = struct {
 /// behind an in-flight send, the unfinished write batch stays in
 /// `pending_writes` (with the plaintext offset of the partial chunk) and the
 /// driver waits on the CQ only; the send completion compacts, re-arms, and
-/// the batch resumes. That is the backpressure path (t-2655), exactly where
-/// the old `writeAll` used to block. A chunk is acked once its records are
+/// the batch resumes. That is the backpressure path: the driver never blocks
+/// in a write. A chunk is acked once its records are
 /// in the staging buffer.
 ///
 /// Ownership: the recv completion lives in this struct and is submitted
@@ -1204,7 +1204,7 @@ pub const Pump = struct {
     /// time, straight into `send_buf`. `.full`: `send_buf` cannot take the
     /// next record behind an in-flight send and `partial_off` holds the
     /// progress; the caller keeps the chunk pending and parks on the CQ
-    /// (t-2655). A record is only encrypted when all of it fits, so record
+    /// A record is only encrypted when all of it fits, so record
     /// sizes follow the write chunks (the packing in `emit_batch`), never
     /// the space left in the buffer.
     fn encryptSome(self: *Pump, bytes: []const u8) WriteSome {
@@ -1410,8 +1410,7 @@ pub const Pump = struct {
         // fails in `encryptSome` and takes the full failure path, and its
         // chunk is failed without `popPending`. The actors leave on the
         // `.eof` anyway. The transport witness's `Rx` and `Ra` (a write after
-        // them must be refused) and `tests/tls_decrypt_error.zig` pin it
-        // (t-3807).
+        // them must be refused) and `tests/tls_decrypt_error.zig` pin it.
         const n = self.conn.decryptInto(buf) catch {
             if (comptime test_hook.on) {
                 _ = test_decrypt_failures.fetchAdd(1, .acq_rel);
@@ -1517,7 +1516,7 @@ pub const Pump = struct {
     pub const RecvOutcome = enum { ok, exit };
 
     /// The recv completion fired: ingest the bytes and re-arm, or report
-    /// EOF / error to the actor exactly like the old read task did.
+    /// EOF / error to the actor.
     fn onRecvComplete(self: *Pump) RecvOutcome {
         self.recv_armed = false;
         pump_trace.bump(&pump_trace.work_get);
@@ -1671,7 +1670,7 @@ pub fn memHandshake(acceptor: *Acceptor, client_alpn: []const []const u8, now: s
     return .{ .server = .init(srv.cipher().?), .client = .init(cli.cipher().?), .alpn = srv.alpnProtocol() };
 }
 
-// The t-866 regression test, on tls.zig: two application records arrive in
+// Two application records arrive in
 // ONE chunk. After the first decrypt the second is still in `in_buf`, and the
 // pump's park predicate (pendingInbound) must report work, or the pump parks
 // on top of a buried request and the connection wedges for good. The other
@@ -1722,7 +1721,7 @@ test "a second record in one chunk is work; a partial record is not" {
     try std.testing.expect(server.pendingInbound());
 }
 
-test "a stopped pump submits nothing (DST stage 1 review round 1)" {
+test "a stopped pump submits nothing" {
     // `writeChunks` refuses a stopped pump before it stages anything (the
     // transport witness drives that). This is the guard under it:
     // `submitOp` must refuse the send and the receive too. Only the fields
@@ -1760,7 +1759,7 @@ test "a stopped pump submits nothing (DST stage 1 review round 1)" {
     try std.testing.expectEqual(@as(u32, 2), count.n);
 }
 
-test "writesDrained is false while anything pushed is not yet on the socket (t-3520)" {
+test "writesDrained is false while anything pushed is not yet on the socket" {
     var buf: [2]wire_pump.WireChunk = undefined;
     var ch = zio.Channel(wire_pump.WireChunk).init(&buf);
     var pump: Pump = undefined;
@@ -1798,11 +1797,11 @@ test "writesDrained is false while anything pushed is not yet on the socket (t-3
     try std.testing.expect(pump.writesDrained());
 }
 
-test "a push that finds the stash full does not use up a position: the pops come out in order (t-3567)" {
+test "a push that finds the stash full does not use up a position: the pops come out in order" {
     // The writer checks that chunks come out of the stash with no gap in their
-    // positions. A failed push used to leave its number taken, so after one
-    // failure the next good chunk looked like it had skipped one, and a safe
-    // build panicked at the write.
+    // positions. A failed push must not leave its number taken, or after one
+    // failure the next good chunk looks like it skipped one, and a safe build
+    // panics at the write.
     var buf: [2]wire_pump.WireChunk = undefined;
     var ch = zio.Channel(wire_pump.WireChunk).init(&buf);
     var pump: Pump = undefined;

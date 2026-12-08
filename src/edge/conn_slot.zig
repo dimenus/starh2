@@ -290,7 +290,7 @@ pub const SlotPool = struct {
                 // In a test binary (`builtin.is_test`) with the test hooks
                 // on, a dirty slot whose reason no test planted is a logged
                 // error, so a leak fails the run wherever it is, instead of
-                // passing with a warning in the log (t-3931). Zig's test
+                // passing with a warning in the log. Zig's test
                 // runner does not mark the test itself failed: under
                 // `zig build` the Run step fails and names the test; a
                 // binary run directly exits 1. Everything else, a Debug

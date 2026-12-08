@@ -2,9 +2,9 @@
 //!
 //! # Task topology — read this before you change anything here
 //!
-//! One accepted socket runs FOUR kinds of concurrent task. Almost every defect
-//! this file has carried came from a wrong assumption about which task owns a
-//! thing, so the ownership table is the contract:
+//! One accepted socket runs FOUR kinds of concurrent task. A wrong assumption
+//! about which task owns a thing is the usual defect here, so the ownership
+//! table is the contract:
 //!
 //! | task           | count | owns                                          |
 //! |----------------|-------|-----------------------------------------------|
@@ -24,11 +24,10 @@
 //!
 //! The edge takes a DIRECT zio dependency, openly: the actor parks in one
 //! `zio.select`, its inbound/ack/completion channels are zio channels, and
-//! TLS adds the CompletionQueue driver. Nothing in the edge is std.Io-pure
-//! any more; a connection requires the zio runtime behind `std.Io`.
+//! TLS adds the CompletionQueue driver. Nothing in the edge is std.Io-pure;
+//! a connection requires the zio runtime behind `std.Io`.
 //!
-//! Rules that follow from the table, all of which have been violated at least
-//! once:
+//! Rules that follow from the table:
 //!
 //! - A pump NEVER touches `Connection` state. A pump exchanges `WireChunk` and
 //!   `WriteCompletion` messages that carry integers only. That is why the pumps
@@ -162,7 +161,7 @@ pub const conn_placement: zio.Placement = if (zio_scheduling == .work_stealing) 
 /// refills the writer, would otherwise hold the connection for ever, since
 /// each byte resets the write-byte clock. The wait itself never restarts.
 /// With the write-byte limit off there is no clock (`writer_waits` false),
-/// and the idle limit alone closes it, as it did before t-3890.
+/// and the idle limit alone closes it.
 pub fn idleCloseAtNs(since: u64, idle_limit: u64, writer_waits: bool, write_byte_timeout: u64) u64 {
     const at = since +| idle_limit;
     return if (writer_waits) at +| write_byte_timeout else at;
@@ -546,53 +545,9 @@ fn tlsNetHandle(h: std.Io.net.Socket.Handle) zio.ev.Backend.NetHandle {
     return if (@typeInfo(zio.ev.Backend.NetHandle) == .pointer) @ptrCast(h) else h;
 }
 
-/// Phase trace for one flushed write, off unless a benchmark turns it on.
-///
-/// # Why this exists
-///
-/// A saturated connection delivers ~45k SSE events/s while the process uses
-/// 1.7 of 12 cores, and a CPU profile cannot say why: contention on
-/// `session_mu`, work done under it, transport handoff, and wake-to-run latency
-/// all produce the same futex and scheduler frames. On-CPU sampling cannot see
-/// time a task spends blocked or runnable-but-not-scheduled, which is where a
-/// serialized pipeline actually spends its time.
-///
-/// So each sampled event is timestamped at four boundaries and reported as
-/// three intervals plus the receipt:
-///
-/// - `block`   before `lockSession` -> after acquire. Dominant means a convoy on
-///             the mutex: tasks queue for the lock itself.
-/// - `hold`    after acquire -> after unlock. Dominant means the serial section
-///             is genuinely expensive: framing or flow-control debit.
-/// - `ack`     unlock -> `tickets.complete` when the actor applies the write
-///             ack. Dominant means the transport handoff, not the connection's
-///             own work.
-/// - `resume`  `tickets.complete` -> `waitTicket` returns. Dominant means
-///             wake-to-run scheduler latency, not any of the above.
-///
-/// One-shot requests add three more intervals, sampled at dispatch so a CPU
-/// profile cannot hide blocked spawn or job-lifecycle time:
-///
-/// - `spawn`   `dispatch` decides to sample -> `runHandlerJob` starts. Dominant
-///             means the zio task is slow to become runnable.
-/// - `to_send` handler start -> `sendCb` entry. Dominant means the application
-///             handler, not the stack.
-/// - `hpack`   inside `hold`, `applyCommand(.respond_headers)`. Dominant means
-///             response header encode + HEADERS frame allocation.
-///
-/// Those intervals are wall latency on one sampled request. Concurrent streams
-/// overlap them, so a large mean is not by itself a throughput cost. Batch
-/// counters below are the throughput-shaped instrument: they fire only when
-/// `enabled` is set at boot, and they count tickets per `queueWire` handoff
-/// and WritePump records. A harness cross-checks ticket deltas against h2load
-/// succeeded, not against a second self-reported request counter.
-///
-/// One event in `trace_sample_every` is measured for the latency intervals, so
-/// that instrument cannot become the load. Batch counters are per-handoff, not
-/// per-request, and stay off on the official bench path.
 /// Outbound frame and write-chunk memory, server-wide. Every counter is one
-/// relaxed atomic add. The refusals are the events that were a general-allocator
-/// call before stage 3 (the frame and chunk fallbacks), so they must stay 0 in
+/// relaxed atomic add. The refusals are the events that would otherwise be a
+/// general-allocator call (the frame and chunk fallbacks), so they must stay 0 in
 /// a steady state; the work counters beside them must be positive in the same
 /// run, or a zero proves nothing. `/mem` on the bench server prints them.
 pub const outbound_memory = struct {
@@ -634,7 +589,7 @@ pub const outbound_memory = struct {
     pub var slab_pool_refusals: std.atomic.Value(u64) = .init(0);
 };
 
-/// Work counters for the rest of the HTTP/2 path (stage 3 part 4), beside
+/// Work counters for the rest of the HTTP/2 path, beside
 /// `outbound_memory`: a zero count of general-allocator calls means nothing in
 /// a run that did none of this work. Server-wide, relaxed; the bench server's
 /// `/mem` prints them.
@@ -648,6 +603,50 @@ pub const h2_work = struct {
     pub var response_header_lists: std.atomic.Value(u64) = .init(0);
 };
 
+/// Phase trace for one flushed write, off unless a benchmark turns it on.
+///
+/// # Why this exists
+///
+/// A saturated connection can be bound by something other than CPU, and a CPU
+/// profile cannot say what: contention on
+/// `session_mu`, work done under it, transport handoff, and wake-to-run latency
+/// all produce the same futex and scheduler frames. On-CPU sampling cannot see
+/// time a task spends blocked or runnable-but-not-scheduled, which is where a
+/// serialized pipeline actually spends its time.
+///
+/// So each sampled event is timestamped at four boundaries and reported as
+/// three intervals plus the receipt:
+///
+/// - `block`   before `lockSession` -> after acquire. Dominant means a convoy on
+///             the mutex: tasks queue for the lock itself.
+/// - `hold`    after acquire -> after unlock. Dominant means the serial section
+///             is genuinely expensive: framing or flow-control debit.
+/// - `ack`     unlock -> `tickets.complete` when the actor applies the write
+///             ack. Dominant means the transport handoff, not the connection's
+///             own work.
+/// - `resume`  `tickets.complete` -> `waitTicket` returns. Dominant means
+///             wake-to-run scheduler latency, not any of the above.
+///
+/// One-shot requests add three more intervals, sampled at dispatch so a CPU
+/// profile cannot hide blocked spawn or job-lifecycle time:
+///
+/// - `spawn`   `dispatch` decides to sample -> `runHandlerJob` starts. Dominant
+///             means the zio task is slow to become runnable.
+/// - `to_send` handler start -> `sendCb` entry. Dominant means the application
+///             handler, not the stack.
+/// - `hpack`   inside `hold`, `applyCommand(.respond_headers)`. Dominant means
+///             response header encode + HEADERS frame allocation.
+///
+/// Those intervals are wall latency on one sampled request. Concurrent streams
+/// overlap them, so a large mean is not by itself a throughput cost. Batch
+/// counters below are the throughput-shaped instrument: they fire only when
+/// `enabled` is set at boot, and they count tickets per `queueWire` handoff
+/// and WritePump records. A harness cross-checks ticket deltas against h2load
+/// succeeded, not against a second self-reported request counter.
+///
+/// One event in `sample_every` is measured for the latency intervals, so
+/// that instrument cannot become the load. Batch counters are per-handoff, not
+/// per-request, and stay off on the official bench path.
 pub const trace = struct {
     /// Set once at boot by a benchmark binary. A plain bool: it is written
     /// before any connection exists and only read afterwards.
@@ -1006,7 +1005,7 @@ pub const EndReason = struct {
 pub const CloseMutant = enum(u8) {
     none,
     /// The peer's end of stream is not recorded: the session's GOAWAY
-    /// NO_ERROR becomes its reason, as before t-3900 round 2.
+    /// NO_ERROR becomes its reason.
     peer_closed_as_goaway,
     /// An HTTP/1.1 head timeout is not recorded.
     h1_idle_unrecorded,
@@ -1608,7 +1607,7 @@ fn joinAcceptEncodingLines(a: std.mem.Allocator, headers: []const request.Header
     return out;
 }
 
-/// What every handler's link holds, whatever its protocol (t-3737, t-3759).
+/// What every handler's link holds, whatever its protocol.
 ///
 /// A task handler can outlive its connection: zio cancellation is only a
 /// request (`AnyTask.cancel`), and a handler that is shielded, swallows
@@ -1889,7 +1888,7 @@ const flush_occupancy_cap: usize = 8 * 1024;
 /// HEADERS were HPACK-encoded by Session and the body was copied into the
 /// scheduler slab. Holding the slots until this ack refused streams inside
 /// the advertised limit: the peer reads END_STREAM, opens its next stream
-/// legally (RFC 9113 5.1.2), and found every slot still busy (t-3491).
+/// legally (RFC 9113 5.1.2), and found every slot still busy.
 ///
 /// What the receipt still does: it bounds how many drain turns run ahead of
 /// WritePump (`complete_receipt_capacity`), reclaims the ticket slot, and
@@ -2119,9 +2118,9 @@ pub const Connection = struct {
     /// would be wrong: zio migrates tasks, and a holder can resume on another
     /// thread inside the critical section (a push that must wait releases the
     /// lock first: `waitForStreamSpace`, `waitForAckRoom`).
-    /// That is still enough to catch the class it exists for — a call made with
-    /// the mutex not held at all — which is exactly how the two sites in t-731
-    /// read Session and scheduler state unsynchronized.
+    /// That is still enough to catch the class it exists for: a call made with
+    /// the mutex not held at all, which reads Session and scheduler state
+    /// unsynchronized.
     session_held: bool = false,
     /// Phase-trace handoff for ONE sampled write at a time. The handler stores
     /// the ticket it is about to wait on; the actor stamps the completion
@@ -2324,7 +2323,7 @@ pub const Connection = struct {
     /// Set after `tickets.failAll`; actor may then consume every pending
     /// receipt, waiting via `waitTicketDraining` for any still-unsignaled
     /// slot. Ordinary reclaim does not use a ready-count: the front receipt's
-    /// ticket event is the proof (t-900).
+    /// ticket event is the proof.
     complete_receipts_fail_all: std.atomic.Value(bool) = .init(false),
     /// Actor-only: when depth last reached capacity. Used for `receipt_full_ns`.
     receipt_depth_entered_ns: u64 = 0,
@@ -2681,7 +2680,7 @@ pub const Connection = struct {
     /// read chunks return their pool index; queued write chunks return a
     /// write-pool index or free a GPA fallback, then release wire bytes.
     /// Write-ack leftovers are NOT drained here: `drainWriteAcksForced` is
-    /// the sole owner (t-894). A second drain absorbed skipping that one.
+    /// the sole owner. A second drain would absorb skipping that one.
     ///
     /// The completion drain uses `releaseSlot` and never discards. Nothing
     /// should post after `shutdownHandlers` returned (every handler either
@@ -2775,9 +2774,8 @@ pub const Connection = struct {
         var rel: RelCtx = .{ .c = self };
         self.sched.forEachPending(@ptrCast(&rel), RelCtx.cb);
         // Snapshot the slot ledger BEFORE `sched.deinit` frees `pending_slots`.
-        // The leak detector below used to walk that array after the free, so its
-        // numbers were read out of freed memory: that is where the "integer
-        // overflow" in the leak panic came from, not from a real slot length.
+        // The leak detector below must not walk that array after the free, or
+        // it reads its numbers out of freed memory.
         var leak_slot_bytes: usize = 0;
         var leak_slot_n: usize = 0;
         var leak_slot_max: usize = 0;
@@ -3133,8 +3131,8 @@ pub const Connection = struct {
     /// 4. Completing a complete-batch ticket sets its event. That event IS
     ///    the ready signal: `drainPendingCompleteReceipts` probes
     ///    `tickets.isSignaled` on the front pending receipt. There is no
-    ///    side-channel count (t-900: a count can exceed truly-applied acks
-    ///    and then steer which receipts get popped).
+    ///    side-channel count: a count can exceed truly-applied acks and
+    ///    then steer which receipts get popped.
     fn completeAckTickets(self: *Connection, ack: wire_pump.WriteCompletion) bool {
         var remaining = ack.ticket_count;
         if (remaining == 0 and ack.ticket != 0) remaining = 1;
@@ -3300,7 +3298,7 @@ pub const Connection = struct {
     }
 
     /// Occupancy Forced has not yet applied. `deinit` panics when this is
-    /// nonzero: a second drain here used to absorb skipping Forced (t-894).
+    /// nonzero: a second drain here would absorb skipping Forced.
     fn leftoverWriteAckCount(self: *Connection) usize {
         return self.held_ack_n + io_queue.chanLen(wire_pump.WriteCompletion, &self.write_ack_ch);
     }
@@ -3317,8 +3315,8 @@ pub const Connection = struct {
     /// Sole owner of leftover write-ack apply on teardown. `run`'s defer
     /// calls this after `JoinHandle.cancel`, which waits until the pump has
     /// exited, so every completion the pump posted is already in the channel.
-    /// `deinit` asserts the channel is then empty (t-894); a second drain
-    /// there absorbed skipping this one.
+    /// `deinit` asserts the channel is then empty; a second drain there
+    /// would absorb skipping this one.
     fn drainWriteAcksForced(self: *Connection) void {
         var i: usize = 0;
         while (i < self.held_ack_n) : (i += 1) {
@@ -3483,7 +3481,7 @@ pub const Connection = struct {
         };
     }
 
-    /// ACTOR-side ticket wait (t-899). The actor is the sole consumer of
+    /// ACTOR-side ticket wait. The actor is the sole consumer of
     /// `write_ack_ch`, so it must never park on a bare ticket event: the
     /// completion that would set the event can only be applied BY the actor.
     /// The 2026-08-20 live wedge read exactly that state off the process —
@@ -3557,7 +3555,7 @@ pub const Connection = struct {
     /// The wait is shielded from cancellation. The write that carries the
     /// ticket is already handed off, and the wait always ends without a
     /// cancel: the write's ack completes or fails the ticket, and teardown's
-    /// `failAll` and `dead` end it too. A cancel (a reset stream, t-3737) must
+    /// `failAll` and `dead` end it too. A cancel (a reset stream) must
     /// not end it early: `TicketTable.wait` would release the ticket slot
     /// while the chunk that names it is still queued, and that chunk's ack
     /// would find no ticket and fail the whole connection (`ack_fail_all2`,
@@ -3723,8 +3721,7 @@ pub const Connection = struct {
         const taken = self.wireTakenTotal();
         if (taken == self.wire_seen_taken.load(.acquire)) return;
         self.wire_seen_taken.store(taken, .release);
-        // Dated when the socket took the bytes, not when this looked (astra
-        // 4): a look that comes late must not stretch the timeout.
+        // Dated when the socket took the bytes, not when this looked: a look that comes late must not stretch the timeout.
         const at = self.wireTakenNs();
         self.wire_progress_ns.store(if (at == 0) now else @min(at, now), .release);
     }
@@ -3866,7 +3863,7 @@ pub const Connection = struct {
     /// The connection-window wait ends when credit comes, not when the
     /// drain next pops: a drain held by the transport (the writer full) would
     /// keep the 5 s flow-control clock running on credit the peer already
-    /// gave, and its expiry resets every pending stream (astra 3, round 3).
+    /// gave, and its expiry resets every pending stream.
     /// A writer that cannot move is the write-byte timeout's. Caller holds
     /// `session_mu`.
     fn noteConnCredit(self: *Connection) void {
@@ -3970,7 +3967,7 @@ pub const Connection = struct {
     /// True when the front pending receipt's ticket event is set. That event
     /// is the only ready proof: `complete` / `failAll` set it, and only after
     /// the matching ack is applied. A side-channel count can exceed
-    /// truly-applied acks and then pop the wrong receipt (t-900).
+    /// truly-applied acks and then pop the wrong receipt.
     fn frontCompleteReceiptReady(self: *Connection) bool {
         if (self.pending_complete_receipt_n == 0) return false;
         return self.tickets.isSignaled(self.pending_complete_receipts[0].ticket_slot);
@@ -4213,7 +4210,7 @@ pub const Connection = struct {
             return false;
         }
 
-        // t-866: never wait while pendingInbound(). Also don't park on a
+        // Never wait while pendingInbound(). Also don't park on a
         // stashed cipher suffix (recv is unarmed until it is fed), or while
         // outbound is only stashed (carried / write_ch) and not yet encrypted.
         if (pump.conn.pendingInbound() or pump.pending_read != null or pump.pending_cipher != null) {
@@ -4224,11 +4221,10 @@ pub const Connection = struct {
         // behind an in-flight send, the loop above did not touch the stash,
         // and only the send completion frees space. That completion arrives
         // through the CQ, which only the select in `waitForActivity` reaps.
-        // Returning here instead spun the actor without ever yielding. Under
-        // pinned scheduling its executor then never polled again, so the
-        // completion was never delivered and every task on that executor
-        // stopped for good (t-2655: 10M turns with no park, pending_n=6,
-        // carried set).
+        // Returning here instead would spin the actor without ever yielding.
+        // Under pinned scheduling its executor then never polls again, so the
+        // completion is never delivered and every task on that executor stops
+        // for good.
         if (pump.pending_n == 0 and (pump.carried != null or !pump.write_ch.isEmpty())) {
             return false;
         }
@@ -4275,7 +4271,7 @@ pub const Connection = struct {
         // The server's shutdown event stays set once fired. After this actor
         // has seen it (`going_away`), selecting on it again wins at once on
         // every turn, so the actor never parks and holds its executor for the
-        // whole drain (t-2652). The drain still wakes on its own deadlines
+        // whole drain. The drain still wakes on its own deadlines
         // (`grace_deadline` is in nextDeadlineNs) and on peer activity.
         const shutdown_ev = if (self.going_away or self.closing_deadline_ns != null)
             &no_shutdown_event
@@ -4293,7 +4289,7 @@ pub const Connection = struct {
             &no_ack_hold_event;
         if (self.config.mode == .tls) {
             const pump = self.tls_driver.?;
-            // t-866: never park while inbound plaintext, unread records, or a
+            // Never park while inbound plaintext, unread records, or a
             // stashed cipher suffix sit. The recv is unarmed in the last case.
             if (pump.pending_read != null or pump.pending_cipher != null or pump.conn.pendingInbound()) return null;
             // An EOF the pump saw and the actor has not taken yet: the main
@@ -4331,9 +4327,9 @@ pub const Connection = struct {
                         // drained state: a stale futex signal from an arm a
                         // concurrent winner canceled can outlive the select's
                         // signal accounting and win a later select with the
-                        // queue empty and open (zio, #709 protocol lineage).
-                        // Tearing the connection down on it killed all live
-                        // streams silently (t-1022). `isDrained()` is the
+                        // queue empty and open. Tearing the connection down
+                        // on it would kill all live streams silently.
+                        // `isDrained()` is the
                         // CQ's own classifier: false means keep driving (one
                         // wasted turn); true is the terminal state the error
                         // names, and only that falls through to failDrain.
@@ -4599,7 +4595,7 @@ pub const Connection = struct {
                     return p.pending_n > 0 or p.stashFull() or c.outboundMemoryPaused();
                 }
             }.f;
-            // Stash-full only. pending_n must not pause WINDOW_UPDATE (stall p99).
+            // Stash-full only. pending_n must not pause WINDOW_UPDATE.
             self.sched.pause_control = struct {
                 fn f(ctx: *anyopaque) bool {
                     const c: *Connection = @ptrCast(@alignCast(ctx));
@@ -4791,8 +4787,7 @@ pub const Connection = struct {
                     }
                 }
             }
-            // The donate-yield that followed fire-due is gone with the heap:
-            // a handler deadline parks on its own timed wait, so zio makes
+            // No yield to donate here: a handler deadline parks on its own timed wait, so zio makes
             // the waiter runnable without the actor's help.
             try self.runPendingInline();
 
@@ -4896,7 +4891,7 @@ pub const Connection = struct {
     /// including errdefer: a complete job can sit in `inline_sids` with
     /// `teardown_inline_n == 0` if an intent error skipped the loop freeze.
     /// Close write queues before the lock, so a push made under it fails at
-    /// once (t-3696 asks whether this order is still needed).
+    /// once.
     fn teardownExhaustive(self: *Connection) void {
         std.debug.assert(shutdown_sweep.get() == null);
         if (comptime test_hook.on) _ = test_actor_teardowns.fetchAdd(1, .release);
@@ -4959,8 +4954,8 @@ pub const Connection = struct {
     /// preface (SETTINGS) is already out, so this is an HTTP/2 connection and
     /// it gets the graceful GOAWAYs like any other. The main loop sends them
     /// (`maybeBeginGraceful`) and still parses a preface that arrives during
-    /// the drain. Closing here, before any GOAWAY, was the defect DST found
-    /// (`dst-conn` seed 2).
+    /// the drain. It must not close here, before any GOAWAY (`dst-conn`
+    /// seed 2 covers it).
     fn waitH2cPreface(self: *Connection) !void {
         while (self.session.parser.expecting_preface) {
             const chunk = (try self.receiveUntilDeadline()) orelse break;
@@ -5177,7 +5172,7 @@ pub const Connection = struct {
     }
 
     /// Free the slot of a handler that is still running when its connection
-    /// ends (t-3737). Actor-only, in `shutdownHandlers`, after the link's gate
+    /// ends. Actor-only, in `shutdownHandlers`, after the link's gate
     /// was closed and drained: the handler is in no starh2 call and cannot
     /// enter one, so nothing of this connection is reachable from it any more.
     ///
@@ -5238,7 +5233,7 @@ pub const Connection = struct {
     /// Publish the terminal cause, wake every wait this stream owns, and ask
     /// the handler's task to cancel (`AnyTask.cancel` through the join
     /// handle's awaitable: it sets the flag and wakes, and never waits, unlike
-    /// `JoinHandle.cancel`, which waits and hung teardown in t-1802). The
+    /// `JoinHandle.cancel`, which waits and can hang teardown). The
     /// handler returns on its next Response call or cancelable wait, then
     /// reports. One that ignores the cancel keeps its slot until it ends or
     /// the connection ends (`orphanSlot`).
@@ -5322,7 +5317,7 @@ pub const Connection = struct {
 
     /// Set terminal causes and release scheduler pending bytes. The actor
     /// already holds `session_mu` on this turn. `shutdownHandlers` takes no
-    /// mutex (t-3696 asks whether it still must not).
+    /// mutex.
     fn sweepHandlerWaitersLocked(self: *Connection) void {
         self.assertSessionHeld("sweepHandlerWaitersLocked");
         std.debug.assert(self.handlers.capacity() != 0);
@@ -5482,8 +5477,8 @@ pub const Connection = struct {
     /// included. Closing the socket then is not enough. If the peer writes
     /// anything after the close (a WINDOW_UPDATE, a PING), the kernel answers
     /// with a TCP RST (`TCPAbortOnData`), and the peer drops everything it has
-    /// not read yet, the GOAWAY with it: on nachos the flood test's client got
-    /// ECONNRESET with nothing read in about half the runs. So once flushed
+    /// not read yet, the GOAWAY with it: the client gets ECONNRESET with
+    /// nothing read. So once flushed
     /// the send side is shut (a FIN after the queued bytes), the actor keeps
     /// reading and dropping, and the socket is closed when the peer closes its
     /// side or the closing deadline passes (a lingering close).
@@ -5555,12 +5550,12 @@ pub const Connection = struct {
     ///   (`waitForActivity` selects on the channel), and every actor turn
     ///   drains again, so a held pop is never stranded.
     /// - the write queue has no room for the pop's pushes and the tail
-    ///   (`h2cQueueRoom`), so a push finds a free slot. This was only the
-    ///   ending connection's rule; it is every connection's now, because a
-    ///   bare flush barrier takes a queue slot and no pool chunk, so the
-    ///   pool alone no longer bounds the queue.
+    ///   (`h2cQueueRoom`), so a push finds a free slot. This is every
+    ///   connection's rule, not only an ending one's, because a bare flush
+    ///   barrier takes a queue slot and no pool chunk, so the pool alone does
+    ///   not bound the queue.
     ///
-    /// Stage 3 adds the first condition below to this one rule: the write
+    /// A third condition belongs to the same rule: the write
     /// pool has fewer than `POP_PUSHES` free chunks (`outboundMemoryPaused`).
     /// The three conditions are tested in the order pool, ack channel, write
     /// queue, and a pop is held if ANY holds. None can starve another: each
@@ -5695,7 +5690,7 @@ pub const Connection = struct {
     /// is the last thing the actor does, and it must be exhaustive: `deinit`
     /// asserts that no slot is still in use, and the slot's memory is reused.
     ///
-    /// It does not wait for handler code (t-3737). In order:
+    /// It does not wait for handler code. In order:
     /// 1. Publish the end: causes, failed tickets, every space and deadline
     ///    event, and `dead`. Every starh2 wait a handler can be in wakes.
     /// 2. Free the slots of handlers that already reported.
@@ -6468,8 +6463,8 @@ pub const Connection = struct {
     /// On TLS that input encrypts as one record batch; on h2c it is one write
     /// chunk. WireChunk.control_entries carries how many control-pool slots
     /// the batch holds, so the actor can release occupancy exactly. A second
-    /// HEADERS used to flush the first instead, which is why one-shot TLS
-    /// emitted one record per response while SSE (DATA only) packed a turn.
+    /// HEADERS must not flush the first, or one-shot TLS emits one record per
+    /// response.
     /// Non-ticketed DATA still takes the immediate per-frame handoff. All emits
     /// still go through queueWire via the scheduler sink only.
     ///
@@ -7055,8 +7050,7 @@ pub const Connection = struct {
         self.assertSessionHeld("materializeIntents");
         // A refusal and a requeue below stamp queued credit's time (and move
         // body pauses) with `edge_now_ns`, and any lock section, a handler's
-        // too, runs this: the actor's last value can be stale (Fable F2,
-        // round 4).
+        // too, runs this: the actor's last value can be stale.
         self.session.edge_now_ns = nowNs(self.config.io);
         var first_err: ?anyerror = null;
         self.intents_materialized = true;
@@ -7325,8 +7319,8 @@ pub const Connection = struct {
                 _ = tls_edge.tls_stage_failed.fetchAdd(1, .monotonic);
                 return error.WriteFailed;
             };
-            // Stash only. Encrypting on this stack under session_mu overflowed
-            // the coroutine (the old BoringSSL frame plus drainEmit). driveTlsTurn
+            // Stash only. Encrypting on this stack under session_mu can
+            // overflow the coroutine stack. driveTlsTurn
             // writes after the lock drops.
             pump.push(chunk) catch {
                 _ = tls_edge.tls_write_overflow.fetchAdd(1, .monotonic);
@@ -7685,7 +7679,7 @@ pub const Connection = struct {
     /// frame, and it must be the first frame the server sends. `plain` is the
     /// first handoff of the connection, so its first frame is the one that
     /// goes first on the wire (h2c and TLS alike). A SETTINGS ACK is not the
-    /// preface: the t-538 defect put one first.
+    /// preface, and it must not go first.
     const PrefaceCheck = enum { ok, short, not_settings, ack, on_stream };
 
     fn checkPrefaceFirst(plain: []const u8) PrefaceCheck {
@@ -7814,7 +7808,7 @@ pub const Connection = struct {
     fn park(self: *Connection, d: session_mod.DispatchRequest) void {
         if (self.parked_len == self.parked.len) {
             // More parked than open streams can exist: an accounting fault,
-            // answered like the old no-slot path rather than dropped.
+            // answered with REFUSED_STREAM rather than dropped.
             self.session.applyCommand(.{ .reset_stream = .{ .stream_id = d.stream_id, .code = .refused_stream } }) catch {};
             self.releaseDispatchRequest(d);
             return;
@@ -8387,7 +8381,7 @@ pub const Connection = struct {
     /// receipt, finish every job of the batch, return to the actor loop. The
     /// actor consumes that receipt only after `drainWriteAcks` reports it
     /// ready — it does not `waitTicket` here. The jobs do not wait for it:
-    /// see `PendingCompleteReceipt` for why their slots free now (t-3491).
+    /// see `PendingCompleteReceipt` for why their slots free now.
     /// SSE and any handler that can wait are still spawned (`connPlacement`).
     ///
     /// `error.Canceled` from the drain leaves as itself, after the batch below is
@@ -8421,8 +8415,7 @@ pub const Connection = struct {
         // write. Stop the batch when no entry is left, or the next HEADERS
         // fails its stream with WriteFailed. The rest stay queued — their
         // streams are still open for the peer — and run once acks free
-        // entries. Slots used to bound this by accident: they were held until
-        // the same ack (t-3491).
+        // entries.
         var i: usize = 0;
         while (i < queued_n) : (i += 1) {
             const sid = self.inline_sids[i];
@@ -8773,7 +8766,7 @@ pub const Connection = struct {
 
     /// The check, as a value. The hook runs after it and before the select: a
     /// release there is the schedule that a snapshot taken at the park would have
-    /// absorbed (round 2 loaded `releases_at_park` here), so the wake audit
+    /// absorbed, so the wake audit
     /// compares against the turn-top snapshot instead.
     fn parkCheckFailed(self: *Connection) bool {
         if (comptime !test_hook.on) return false;
@@ -9008,8 +9001,8 @@ pub const Connection = struct {
 
     /// Recheck after taking `session_mu`. The pre-lock `getCause()` is stale:
     /// the actor can RST and `cancelHandler` between that load and this
-    /// acquisition, and `cmdHeaders` used to encode HEADERS for a missing
-    /// stream anyway. Enqueueing DATA after a RST tombstone is the TLS stall.
+    /// acquisition, and `cmdHeaders` must not encode HEADERS for a missing
+    /// stream. Enqueueing DATA after a RST tombstone is the TLS stall.
     fn refuseIfStreamDead(
         self: *Connection,
         stream_id: u31,
@@ -9142,8 +9135,7 @@ pub const Connection = struct {
                     body_out.len <= self.config.limits.outbound_bytes_per_stream - pending_len;
                 if (hctx.runs_inline or fits_without_wait) {
                     // Place HEADERS in the ordinary control queue, then stage
-                    // DATA (the scheduler holds DATA until its HEADERS left,
-                    // t-482). Drain is left to the actor (task) or to
+                    // DATA (the scheduler holds DATA until its HEADERS left). Drain is left to the actor (task) or to
                     // `runPendingInline` after the whole complete batch
                     // encodes. Complete handlers carry no per-response ticket:
                     // the drain-turn receipt is reserved after this encode
@@ -9159,7 +9151,7 @@ pub const Connection = struct {
                 } else {
                     // A body that can fill the stream slab may release this
                     // lock while waiting for capacity. Materialize HEADERS
-                    // first so the actor cannot emit DATA ahead of them (t-482).
+                    // first so the actor cannot emit DATA ahead of them.
                     self.processIntents() catch {
                         self.failClosedOnIntentError();
                         return error.WriteFailed;
@@ -9200,7 +9192,7 @@ pub const Connection = struct {
         }
         // A cancel that lands in this wait does not lose a delivered
         // response: `TicketTable.wait` reports a completed write before it
-        // looks at the cancel (t-537).
+        // looks at the cancel.
         try self.waitTicket(stream_id, slot_i, hctx.terminal);
         if (traced) {
             self.stampSendWait(.{
@@ -9289,8 +9281,7 @@ pub const Connection = struct {
     /// executor with migration off.
     ///
     /// Do NOT move timers to a thread of their own to make a non-yielding
-    /// actor work. That was tried, upstream refused it twice, and it adds
-    /// latency on hundreds of concurrent SSE streams at the same delivered
+    /// actor work. It adds latency on hundreds of concurrent SSE streams at the same delivered
     /// count and the same CPU per event. The mechanism:
     /// such a patch does not only ARM the timer elsewhere, it runs the woken
     /// waiter there too (`wakeFromTimer` marks the wake, and `scheduleTask`
@@ -9457,17 +9448,15 @@ pub const Connection = struct {
             // the bytes still reach the wire — one actor turn later instead of
             // inside this critical section.
             //
-            // Draining here made every handler the emitter for its own event:
-            // 200 streams took 200 separate acquisitions, each framing,
-            // debiting, encrypting and pushing one frame. Measured, that
-            // critical section is 20.3us wide and 95% of an event's life was
-            // spent queueing for it, which capped one connection at 1/20.3us,
-            // about 49k events/s. The actor drains every stream that arrived
-            // while it was busy in ONE acquisition, so the width stops being
-            // paid per event.
+            // Draining here would make every handler the emitter for its own
+            // event: N streams take N separate acquisitions, each framing,
+            // debiting, encrypting and pushing one frame, and one connection's
+            // event rate is then capped by the width of that critical section.
+            // The actor drains every stream that arrived while it was busy in
+            // ONE acquisition, so the width is not paid per event.
             //
-            // It also restores the ownership rule this module states at the
-            // top: only the actor emits.
+            // It also keeps the ownership rule this module states at the top:
+            // only the actor emits.
             if (wait and !end) {
                 try self.waitForStreamSpace(hctx, stream_id, flush_occupancy_cap);
             }
@@ -9742,7 +9731,7 @@ pub const BenchHop = struct {
     }
 };
 
-test "the first-frame check accepts only a SETTINGS frame without ACK on stream 0 (t-3511)" {
+test "the first-frame check accepts only a SETTINGS frame without ACK on stream 0" {
     var hdr: [frame.FRAME_HEADER_LEN]u8 = undefined;
     const encode = struct {
         fn f(out: *[frame.FRAME_HEADER_LEN]u8, t: frame.FrameType, ack: bool, sid: u31) void {
@@ -9762,9 +9751,9 @@ test "the first-frame check accepts only a SETTINGS frame without ACK on stream 
     try std.testing.expectEqual(Connection.PrefaceCheck.short, Connection.checkPrefaceFirst(hdr[0..8]));
 }
 
-test "t-894 leftover write acks: skip Forced is visible, Forced then deinit is quiet" {
-    // Mutation-c (t-882) skipped only drainWriteAcksForced and deinit's
-    // second drain absorbed it. This test is that mutation: leftovers in
+test "leftover write acks: skip Forced is visible, Forced then deinit is quiet" {
+    // A mutation that skips only drainWriteAcksForced must not be absorbed
+    // by a second drain in deinit. This test is that mutation: leftovers in
     // BOTH the held stash and the channel make leftoverWriteAckCount != 0
     // (the deinit panic arm). Forced applies them; deinit then stays quiet.
     const gpa = std.testing.allocator;
@@ -9810,7 +9799,7 @@ test "t-894 leftover write acks: skip Forced is visible, Forced then deinit is q
     hop.conn.assertWriteAcksDrained();
 }
 
-test "a connection-window wait ends when the peer's credit arrives, not at the next pop (astra 3, round 3)" {
+test "a connection-window wait ends when the peer's credit arrives, not at the next pop" {
     // The drain can be held by the transport (the writer full) when the
     // peer's connection WINDOW_UPDATE comes; the wait on the peer must end
     // then, or the 5 s flow-control clock runs on and its expiry resets
@@ -9933,9 +9922,9 @@ test "teardown's sentinel fills the h2c write queue while a handler flushes: the
     try std.testing.expect(!conn.writer_failed.load(.acquire));
 }
 
-test "a push into a full h2c write queue fails the connection closed and never waits (t-3564)" {
-    // The push used to wait in `putOne` holding `session_mu` (and a cancel
-    // there had its own test, t-3520). The gates leave it room, so a full
+test "a push into a full h2c write queue fails the connection closed and never waits" {
+    // The push must not wait in `putOne` holding `session_mu`. The gates
+    // leave it room, so a full
     // queue is a gate that failed, and it must not park the task that holds
     // the lock: in a safe build it traps; here the trap is off to see the
     // behavior of every other build.
@@ -9962,7 +9951,7 @@ test "a push into a full h2c write queue fails the connection closed and never w
     conn.writer_failed.store(false, .release);
 }
 
-test "an h2c connection refuses a write queue smaller than one pop's reservation (t-3520)" {
+test "an h2c connection refuses a write queue smaller than one pop's reservation" {
     // `Server.init` rejects it at boot; a connection built any other way gets
     // the same answer from `Connection.init`.
     var trap: TrapHop = undefined;
@@ -10206,8 +10195,7 @@ test "budget: a DATA frame is counted once, pending until the pump has it, wire 
 test "budget: a packed batch of small DATA frames and controls releases exactly its payload" {
     // Three responses share one drain turn, so HEADERS and DATA frames of
     // three streams leave in the same chunk. The ack must return the 300
-    // payload bytes: returning the chunk's length (what the old rule did)
-    // over-releases, and the safe build traps on it.
+    // payload bytes: returning the chunk's length over-releases, and the safe build traps on it.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const routes = [_]router_mod.Route{.{
@@ -10245,7 +10233,7 @@ test "budget: a packed batch of small DATA frames and controls releases exactly 
 test "budget: an inline job waits for room and runs when it comes back, with no reset" {
     // The actor never waits, so `runPendingInline` holds a complete job back
     // until one stream's cap is free, and the job then runs. A full budget
-    // used to refuse its write and reset the stream.
+    // must not refuse its write and reset the stream.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const routes = [_]router_mod.Route{.{
@@ -10998,7 +10986,7 @@ test "rentFrame: a terminal frame never needs a frame slab or a write chunk, and
     try std.testing.expectEqual(@as(usize, 0), conn.terminal_store.freeCount());
 }
 
-test "the terminal ring, the pool's terminal share and the frame store all hold T = M + 3 (t-3562)" {
+test "the terminal ring, the pool's terminal share and the frame store all hold T = M + 3" {
     for ([_]usize{ 1, 256, 1024 }) |m| {
         var lim = limits_mod.Limits.defaults;
         lim.max_streams_per_connection = m;
@@ -11145,15 +11133,15 @@ fn refusedBurstCase(m: usize) !void {
     try std.testing.expectEqual(@as(usize, 0), seen.goaways);
 }
 
-test "M streams refused by tryAdmit in one read chunk keep the connection: one RST each, no GOAWAY (t-3562)" {
+test "M streams refused by tryAdmit in one read chunk keep the connection: one RST each, no GOAWAY" {
     try refusedBurstCase(limits_mod.Limits.defaults.max_streams_per_connection);
 }
 
-test "the same at M = 1024, with the intent queue boot asks for (t-3562)" {
+test "the same at M = 1024, with the intent queue boot asks for" {
     try refusedBurstCase(1024);
 }
 
-test "a rapid reset under the rate limit in one read chunk keeps the connection: ingest stops and drains (t-3562)" {
+test "a rapid reset under the rate limit in one read chunk keeps the connection: ingest stops and drains" {
     // Every pair is a request and the peer's RST_STREAM for it: two intents
     // (the dispatch and the local reset) for 25 bytes, so one 16 KiB chunk
     // holds far more intents than the queue. The rate limit allows 1,000
@@ -11237,12 +11225,12 @@ fn gracefulFinishCase(m: usize) !void {
     for (seen.goaway_codes[0..2]) |code| try std.testing.expectEqual(@as(u32, @backingInt(frame.ErrorCode.no_error)), code);
 }
 
-test "a graceful shutdown with M live streams sends M RSTs and no ENHANCE_YOUR_CALM (t-3562)" {
+test "a graceful shutdown with M live streams sends M RSTs and no ENHANCE_YOUR_CALM" {
     try gracefulFinishCase(limits_mod.Limits.defaults.max_streams_per_connection);
     try gracefulFinishCase(1024);
 }
 
-test "a ticket travels with its own frame: a leftover HEADERS does not take the next handler's ticket (t-3562)" {
+test "a ticket travels with its own frame: a leftover HEADERS does not take the next handler's ticket" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11259,8 +11247,8 @@ test "a ticket travels with its own frame: a leftover HEADERS does not take the 
             conn.session.active_streams += 1;
             conn.session.highest_peer_stream = sid;
         }
-        // Handler A's HEADERS, left queued (what a park in the middle of a
-        // command used to do), then handler B's empty response.
+        // Handler A's HEADERS, left queued (as by a park in the middle of a
+        // command), then handler B's empty response.
         try conn.session.applyCommand(.{ .respond_headers = .{ .stream_id = 1, .status = 200, .headers = &.{}, .end_stream = false, .ticket = .{ .id = a[0], .slot = a[1] } } });
         try conn.session.applyCommand(.{ .respond_headers = .{ .stream_id = 3, .status = 204, .headers = &.{}, .end_stream = true, .ticket = .{ .id = b[0], .slot = b[1] } } });
         try conn.materializeIntents();
@@ -11290,7 +11278,7 @@ test "a ticket travels with its own frame: a leftover HEADERS does not take the 
     try conn.drainPendingCompleteReceipts(false);
 }
 
-test "a header block is admitted whole: one ordinary entry left and a two-fragment response refuse the block, reset its stream once, and keep the connection (t-3562)" {
+test "a header block is admitted whole: one ordinary entry left and a two-fragment response refuse the block, reset its stream once, and keep the connection" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11331,7 +11319,7 @@ test "a header block is admitted whole: one ordinary entry left and a two-fragme
     try std.testing.expectEqual(@as(usize, 0), seen.goaways);
 }
 
-test "acks the edge refuses are owed and sent once the share has room (t-3562)" {
+test "acks the edge refuses are owed and sent once the share has room" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11407,7 +11395,7 @@ fn trapSettle(trap: *TrapHop, out: *TrapWire) !void {
     }
 }
 
-test "nine PINGs in one read with two frame slabs: the acks that find no frame are owed, not an error, and all nine arrive in order (t-3562)" {
+test "nine PINGs in one read with two frame slabs: the acks that find no frame are owed, not an error, and all nine arrive in order" {
     const gpa = std.testing.allocator;
     var lim = limits_mod.Limits.defaults;
     lim.frame_slabs_per_connection = 2;
@@ -11439,7 +11427,7 @@ test "nine PINGs in one read with two frame slabs: the acks that find no frame a
     try std.testing.expectEqual(@as(usize, 0), seen.goaways);
 }
 
-test "graceful phase 1 with no ordinary frame left: the GOAWAY goes, the PING is dropped, and nothing is left queued (t-3562)" {
+test "graceful phase 1 with no ordinary frame left: the GOAWAY goes, the PING is dropped, and nothing is left queued" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11462,7 +11450,7 @@ test "graceful phase 1 with no ordinary frame left: the GOAWAY goes, the PING is
     try std.testing.expectEqual(@as(u32, @backingInt(frame.ErrorCode.no_error)), seen.goaway_codes[0]);
 }
 
-test "an early 413 with no frame for its response resets the stream instead of failing the read (t-3562)" {
+test "an early 413 with no frame for its response resets the stream instead of failing the read" {
     const gpa = std.testing.allocator;
     var lim = limits_mod.Limits.defaults;
     lim.request_body_bytes = 1024;
@@ -11640,15 +11628,15 @@ test "a route refused at its lease's bytes, whose 503 the full ordinary share re
     try expectRouteRefusalReset(.bytes, .share_full);
 }
 
-test "a request refused for want of job memory, with no frame for its response, is reset instead of left open: a 503 (server's memory) with REFUSED_STREAM (t-3562)" {
+test "a request refused for want of job memory, with no frame for its response, is reset instead of left open: a 503 (server's memory) with REFUSED_STREAM" {
     try expectDispatchRefusalReset(false, .no_frame, .refused_stream);
 }
 
-test "a request refused for want of job memory, with no frame for its response, is reset instead of left open: a 500 (its own cap) with INTERNAL_ERROR (t-3562)" {
+test "a request refused for want of job memory, with no frame for its response, is reset instead of left open: a 500 (its own cap) with INTERNAL_ERROR" {
     try expectDispatchRefusalReset(true, .no_frame, .internal_error);
 }
 
-test "a handler's own 503, refused by the ordinary share (its bytes spent), is reset with INTERNAL_ERROR: its retry safety is not the server's to claim (t-3562)" {
+test "a handler's own 503, refused by the ordinary share (its bytes spent), is reset with INTERNAL_ERROR: its retry safety is not the server's to claim" {
     const gpa = std.testing.allocator;
     const routes = [_]router_mod.Route{.{
         .method = .GET,
@@ -11703,15 +11691,15 @@ test "a handler's own 503, refused by the ordinary share (its bytes spent), is r
     try std.testing.expectEqual(@as(usize, 0), seen.goaways);
 }
 
-test "a request refused for want of job memory, its response refused by a full ordinary share, is reset: a 503 with REFUSED_STREAM (t-3562)" {
+test "a request refused for want of job memory, its response refused by a full ordinary share, is reset: a 503 with REFUSED_STREAM" {
     try expectDispatchRefusalReset(false, .share_full, .refused_stream);
 }
 
-test "a request refused for want of job memory, its response refused by a full ordinary share, is reset: a 500 with INTERNAL_ERROR (t-3562)" {
+test "a request refused for want of job memory, its response refused by a full ordinary share, is reset: a 500 with INTERNAL_ERROR" {
     try expectDispatchRefusalReset(true, .share_full, .internal_error);
 }
 
-test "an error exit from ingest materializes what the read queued before the unlock (t-3562)" {
+test "an error exit from ingest materializes what the read queued before the unlock" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11733,7 +11721,7 @@ test "an error exit from ingest materializes what the read queued before the unl
     try std.testing.expectEqual(ordinary_0 + 1, conn.sched.ordinary_len);
 }
 
-test "a failed round does not stop the next: intents a refusal queued are materialized before the unlock (t-3562)" {
+test "a failed round does not stop the next: intents a refusal queued are materialized before the unlock" {
     const gpa = std.testing.allocator;
     var trap: TrapHop = undefined;
     try openTrapHop(&trap, gpa, std.testing.io, &.{}, limits_mod.Limits.defaults, null);
@@ -11827,15 +11815,15 @@ fn crossedInOneChunkCase(tombstones: usize) !void {
     }
 }
 
-test "crossed RSTs free their terminal slots during the ingest of the same read chunk (t-3562)" {
+test "crossed RSTs free their terminal slots during the ingest of the same read chunk" {
     try crossedInOneChunkCase(limits_mod.Limits.defaults.stream_tombstones);
 }
 
-test "the same when the streams' tombstones were evicted (t-3562)" {
+test "the same when the streams' tombstones were evicted" {
     try crossedInOneChunkCase(2);
 }
 
-test "a limit that breaks the terminal bound is InvalidConfig, not a small wrong store (t-3562)" {
+test "a limit that breaks the terminal bound is InvalidConfig, not a small wrong store" {
     const top = std.math.maxInt(usize);
     for ([_]usize{ top, top - 1, top - 2 }) |m| {
         var lim = limits_mod.Limits.defaults;
@@ -12118,7 +12106,7 @@ fn trapR158ParkedHolder(link: *StreamLink) void {
     conn.waitTicket(link.stream_id, pair[1], &link.core.terminal) catch {};
 }
 
-/// A2 gate, after t-3737: a handler parked in `tickets.wait` inside its gate
+/// A2 gate: a handler parked in `tickets.wait` inside its gate
 /// returns at `shutdownHandlers` with no `JoinHandle.cancel`, so the gate
 /// drains, and the slot is freed. Ready signal is `TicketTable.isWaiting`.
 pub fn testTrapR158Parked(io: std.Io) void {
@@ -12306,7 +12294,7 @@ test "slot boot buffer: slotBootBytes is an exact fit for every mode and limits"
 }
 
 // ---------------------------------------------------------------------------
-// t-3594: a task that is not the actor wakes it by releasing `session_mu`.
+// A task that is not the actor wakes it by releasing `session_mu`.
 //
 // These tests are about the boundary, not about any named path. The task below
 // changes a value that no ring site writes and calls no `ring`, and the parked
@@ -12535,7 +12523,7 @@ test "release wake: the actor's own dispatch of a complete job rings its bell (t
     try h.join();
 }
 
-// The park audit and the ring/count race (t-3594, round 2). One thread, and the
+// The park audit and the ring/count race. One thread, and the
 // two interleavings that matter are made by the hook `unlockSession` calls on
 // each side of its ring.
 
@@ -12643,8 +12631,8 @@ fn interleaveScenario(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // 4. The schedule a snapshot taken at the park absorbs. The pre-park check
     //    passes; THEN a release starts and never rings; then the actor wakes by
     //    something that is not the doorbell. The wake audit must see it. (With
-    //    the park snapshot loaded after the check, as in round 2, it is inside
-    //    the snapshot and this fails.)
+    //    the park snapshot loaded after the check, it is inside the snapshot
+    //    and this fails.)
     hook_entries = @splat(0);
     drainDoorbell(conn);
     conn.releases_at_turn_top = conn.releases_started.load(.seq_cst);
@@ -12683,7 +12671,7 @@ test "park audit: the ring and the count race both ways without a false alarm, a
     try h.join();
 }
 
-test "a call after the link's gate closed fails without touching the connection (t-3737)" {
+test "a call after the link's gate closed fails without touching the connection" {
     // The connection and slot pointers are poison: a call that enters the
     // connection anyway faults here. No cause is set, which is the window the
     // gate exists for: `Response` checks the cause first, so only the gate

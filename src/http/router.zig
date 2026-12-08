@@ -55,8 +55,8 @@ pub const Route = struct {
     /// and H2 413s on Content-Length and on DATA past this cap without
     /// retaining the overflow. Null uses `Limits.request_body_bytes`.
     max_request_body_bytes: ?usize = null,
-    /// This route's share of the server, task routes only (t-3759 step 5,
-    /// `accounts.RouteTable` has the rule). Null for a resource takes the
+    /// This route's share of the server, task routes only
+    /// (`accounts.RouteTable` has the rule). Null for a resource takes the
     /// default, the server's limit over the number of task routes.
     share: RouteShare = .{},
 };

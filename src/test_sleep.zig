@@ -1,13 +1,13 @@
-//! The only blocking sleeps test code may use (t-3885). `tools/std-io-gate`
+//! The only blocking sleeps test code may use. `tools/std-io-gate`
 //! fails the build on any other `nanosleep` or `clock_nanosleep` under `src/`
 //! and `tests/`, also when the name is spelled as a string (`@field`,
 //! `@extern`); its `blocking_sleep` doc has the full rule.
 //!
 //! A blocking sleep on a zio executor thread stops that executor's event loop
 //! for its whole length: every task placed there waits, and so does any I/O
-//! completion only that loop drives. t-3878 was exactly that: a test's
-//! `nanosleep` on a task held a send's timer-cancel completion for 10 s and
-//! looked like a server stall. So:
+//! completion only that loop drives. A test's `nanosleep` on a task can hold
+//! a send's timer-cancel completion for its whole length, and that looks
+//! like a server stall. So:
 //!
 //! - `threadSleepMs` / `threadSleepNs`: a wait on an OS thread (a client in a
 //!   `std.Thread`, `zio.spawnBlocking` code, a test with no runtime). They
@@ -59,7 +59,7 @@ pub fn holdExecutorMs(ms: u64) void {
 /// it, so the executor keeps running its other tasks meanwhile: the joined
 /// thread may need one of them to finish (a client waiting for a response
 /// whose handler or connection is placed on this executor), and a plain join
-/// would then hold the executor until the client gives up (t-3899). Off an
+/// would then hold the executor until the client gives up. Off an
 /// executor thread, a plain join. `t` is a `std.Thread` or a pointer to one.
 pub fn joinThread(t: anytype) void {
     const thread: std.Thread = switch (@TypeOf(t)) {

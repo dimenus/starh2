@@ -1,5 +1,5 @@
 //! Client accounts: what each client identity holds of every server-wide
-//! resource (t-3759 step 3).
+//! resource.
 //!
 //! # The rule
 //!
@@ -563,7 +563,7 @@ pub const RouteRef = struct {
     }
 };
 
-/// The task routes' accounts (t-3759 step 5), part of the server's
+/// The task routes' accounts, part of the server's
 /// `GlobalAccounting`.
 ///
 /// # The rule
@@ -2211,7 +2211,7 @@ test "RouteTable: ref takes only the list the table was built from, not another 
     // `shutdown_child route-table-mismatch`.)
 }
 
-test "Orphans.add: a full registry is one pass and a counted miss, and the missed orphan is left out of the age (t-3900)" {
+test "Orphans.add: a full registry is one pass and a counted miss, and the missed orphan is left out of the age" {
     const gpa = std.testing.allocator;
     var o = try Orphans.init(gpa, 3);
     defer o.deinit(gpa);

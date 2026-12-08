@@ -2,12 +2,11 @@
 //!
 //! zio's `ExecutorCount.auto` uses `std.Thread.getCpuCount`, which is the
 //! affinity mask (logical/SMT siblings). SMT halves share execution units;
-//! HTTP/2 connection actors scheduled onto both halves of one core fight.
-//! The 50-conn nachos run made that visible: 24 logical executors burned
-//! ~3× the CPU of 2 and lost rps.
+//! HTTP/2 connection actors scheduled onto both halves of one core fight:
+//! more logical executors burn more CPU and serve fewer requests.
 //!
-//! The detector follows challenge01 `src/calibrate.zig` `detectPhysicalCores`
-//! (unique `/sys/.../topology/core_id`), with `physical_package_id` paired
+//! On Linux the detector counts unique `/sys/.../topology/core_id` values,
+//! with `physical_package_id` paired
 //! so two sockets do not collapse to one package's core ids. Darwin uses
 //! `hw.physicalcpu`. The result is clamped to the process affinity count.
 const std = @import("std");

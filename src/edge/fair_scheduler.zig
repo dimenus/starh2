@@ -38,7 +38,7 @@
 //!
 //! A response starts with HEADERS (RFC 9113 section 8.1). DATA on a stream
 //! whose HEADERS the peer has not seen is a connection error at the peer, so
-//! one misordered frame kills every stream on the connection (t-3514).
+//! one misordered frame kills every stream on the connection.
 //!
 //! Tier order alone does not give this. The anti-starvation yield emits DATA
 //! while controls are still queued, and a drain on a handler task can see the
@@ -1240,7 +1240,7 @@ pub const FairScheduler = struct {
     ) anyerror!bool {
         if (self.block_open) return false;
         // With no connection credit only a bare END_STREAM may go: it needs
-        // no window of either kind (RFC 9113 6.9.1; astra 2, round 3).
+        // no window of either kind (RFC 9113 6.9.1).
         var bare: ?u32 = null;
         if (conn_win(win_ctx) <= 0) {
             // DATA ready to go and no connection credit: the client holds it.
@@ -1266,8 +1266,7 @@ pub const FairScheduler = struct {
             const avail = stream_win(win_ctx, sid);
             // An empty DATA (a bare END_STREAM) needs no window and may go
             // out when none is left (RFC 9113 6.9.1). Held, it has no clock:
-            // its slot carries no bytes for the stream's stall to time
-            // (Fable F2).
+            // its slot carries no bytes for the stream's stall to time.
             if (avail <= 0 and pw.len != 0) {
                 self.blockedPush(i);
                 continue;
@@ -1338,14 +1337,14 @@ pub const FairScheduler = struct {
         // SETTINGS into the TLS handshake flight: both intents were queued
         // before the first drain, the ack won by class, and the peer saw a
         // SETTINGS ACK as the connection's first frame — a protocol violation
-        // (t-538; nghttp2 reports it as "expected SETTINGS"). Acks in source
+        // (nghttp2 reports it as "expected SETTINGS"). Acks in source
         // order still precede all DATA, because ordinary-class drains first.
         const terminal = typ == .goaway or typ == .rst_stream;
         if (terminal) return .terminal;
         return .ordinary;
     }
 
-    test "acks never outrank the server preface SETTINGS (t-538)" {
+    test "acks never outrank the server preface SETTINGS" {
         // The classifier IS the fix: ack frames must be ordinary-class so the
         // FIFO ordinary queue preserves source order (preface SETTINGS first).
         const ack_flags: frame.FrameFlags = .{ .end_stream = true };
@@ -1398,7 +1397,7 @@ fn testPool(gpa: std.mem.Allocator, slab_bytes: usize, capacity: usize) !slab_po
     return slab_pool.SlabPool.init(gpa, slab_bytes, capacity);
 }
 
-test "retireTerminalRst drops the stream's waiting RST with its share and payload, and keeps the order of the rest (t-3562)" {
+test "retireTerminalRst drops the stream's waiting RST with its share and payload, and keeps the order of the rest" {
     const gpa = std.testing.allocator;
     var pool = try testPool(gpa, 64 * 1024, 8);
     defer pool.deinit(gpa);
@@ -1423,7 +1422,7 @@ test "retireTerminalRst drops the stream's waiting RST with its share and payloa
     }
 }
 
-test "terminal frames fit their whole share with the ordinary share pinned, and not one more (t-3562)" {
+test "terminal frames fit their whole share with the ordinary share pinned, and not one more" {
     // The pool half of the bound, with no timing: frames already in flight pin
     // the ordinary share (a `forgetStream` cannot give them back), and the
     // terminal share must still take T frames. The terminal ring and the pool
@@ -1825,7 +1824,7 @@ const OrderWire = struct {
     }
 };
 
-test "DATA never leaves before its stream's HEADERS when the stash frees between the pause checks (t-3514)" {
+test "DATA never leaves before its stream's HEADERS when the stash frees between the pause checks" {
     const gpa = std.testing.allocator;
     var pool = try testPool(gpa, 64 * 1024, 8);
     defer pool.deinit(gpa);

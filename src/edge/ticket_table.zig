@@ -41,8 +41,8 @@ const response = @import("../http/response.zig");
 const dst_mutant = @import("build_options").dst_mutant;
 
 /// Coverage marks for the DST connection harness (`tools/dst-conn`), counted
-/// in observe builds only. They prove a run reached the window the t-537 rule
-/// guards, rather than inferring it from a seed count.
+/// in observe builds only. They prove a run reached the window the
+/// completed-ok-first rule in `wait` guards, rather than inferring it from a seed count.
 pub const Marks = struct {
     /// A wait found its ticket completed ok while a cancel or a terminal
     /// cause had also arrived: the case `ok` must win.
@@ -185,11 +185,11 @@ pub const TicketTable = struct {
     /// Nonblocking probe: has this slot's event been signaled (completion,
     /// wake, or failAll)? Two actor sites depend on this:
     ///
-    /// - `waitTicketDraining` (t-899): the actor is the only task that applies
+    /// - `waitTicketDraining`: the actor is the only task that applies
     ///   write acks, so an actor parked on a bare ticket event while
     ///   completions sit queued is a self-deadlock. Probe, drain, then park
     ///   only on a select that includes the ack channel.
-    /// - `drainPendingCompleteReceipts` (t-900): the front receipt's event is
+    /// - `drainPendingCompleteReceipts`: the front receipt's event is
     ///   the sole ready proof. A side-channel count can exceed truly-applied
     ///   acks and then pop the wrong receipt.
     pub fn isSignaled(self: *TicketTable, slot_i: u32) bool {
@@ -265,10 +265,9 @@ pub const TicketTable = struct {
 
     /// A completed-ok ticket is a fact about the past: the wire accepted these
     /// bytes before any teardown could matter to THIS write, so a terminal
-    /// cause that lands after the ack must not rewrite the result. (t-537:
-    /// resp.send returned ConnectionClosed for a fully delivered response
-    /// whenever the peer closed in the wake-to-run gap — the ack had already
-    /// posted ok, and the old order checked the cause first.) `ok` is set true
+    /// cause that lands after the ack must not rewrite the result: a peer that
+    /// closes in the wake-to-run gap must not turn a fully delivered response
+    /// into ConnectionClosed. `ok` is set true
     /// only by complete(ok=true); failAll and teardown wakes set false, so on
     /// a failed wake the cause mapping below still names the reason.
     pub fn wait(self: *TicketTable, slot_i: u32, terminal: ?*response.SlotTerminal) response.ResponseError!void {
@@ -313,11 +312,11 @@ pub const TicketTable = struct {
             if (parked and canceled) _ = test_marks.task_cancel_while_waiting.fetchAdd(1, .monotonic);
         }
         if (comptime dst_mutant == .ticket_cause_first) {
-            // DST validity mutant: the pre-t-537 order, cause before ok.
+            // DST validity mutant: the wrong order, cause before ok.
             if (terminal) |t| if (t.getCause()) |c| return response.causeToError(c);
             if (slot.ok.load(.acquire) == ok_pass) return;
         } else {
-            // Completed-ok is a fact about the past (t-537). Check it before
+            // Completed-ok is a fact about the past. Check it before
             // cause or cancel, including when `dead` won the select.
             if (slot.ok.load(.acquire) == ok_pass) return;
             if (terminal) |t| if (t.getCause()) |c| return response.causeToError(c);
@@ -350,7 +349,7 @@ test "ticket reserve wait complete reuse" {
     try std.testing.expectError(error.WriteFailed, table.wait(b[1], null));
 }
 
-test "isSignaled is per-slot: completing B does not make A look ready (t-900)" {
+test "isSignaled is per-slot: completing B does not make A look ready" {
     var storage: [2]TicketWait = undefined;
     var table = TicketTable.init(&storage);
     const a = try table.reserve();
@@ -482,7 +481,7 @@ test "reserve after failAll returns WriteFailed" {
     try std.testing.expectError(error.WriteFailed, table.reserve());
 }
 
-test "a completed-ok ticket survives a terminal cause that lands after the ack (t-537)" {
+test "a completed-ok ticket survives a terminal cause that lands after the ack" {
     var storage: [1]TicketWait = undefined;
     var table = TicketTable.init(&storage);
     var term: response.SlotTerminal = .{};
@@ -533,7 +532,7 @@ test "wait returns through dead without a ticket signal" {
     try std.testing.expectError(error.ConnectionClosed, table.wait(a[1], &term));
 }
 
-test "a completed-ok ticket survives dead (t-537)" {
+test "a completed-ok ticket survives dead" {
     var storage: [1]TicketWait = undefined;
     var table = TicketTable.init(&storage);
     var dead: zio.Event = .init;

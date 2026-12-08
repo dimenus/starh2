@@ -8,7 +8,7 @@
 //! The response uses one framing (Content-Length, chunked, or
 //! close-delimited). Keep-alive loops until a close reason.
 //!
-//! # A handler reaches only its link (t-3759)
+//! # A handler reaches only its link
 //!
 //! At dispatch the request (method, authority, path, query, headers, body)
 //! is copied into a request arena from the server's `RequestPool`, and the
@@ -144,11 +144,11 @@ pub const H1Conn = struct {
     reader_bound: bool = false,
 
     // Cleartext inbound. One `ev.NetRecv` the actor submits and re-submits,
-    // never cancels. A canceled WAIT is free; a canceled READ is what lost a
-    // pipelined request twice in t-1760, because every std.Io path that fails
-    // a read discards what it already took off the socket. Nothing is reset
-    // here and nothing is rolled back, so that class is unsayable. Mirrors
-    // `tls_edge.Pump`, which is why the TLS path never carried t-1760.
+    // never cancels. A canceled WAIT is free; a canceled READ can lose a
+    // pipelined request, because every std.Io path that fails a read
+    // discards what it already took off the socket. Nothing is reset here
+    // and nothing is rolled back, so that class is unsayable. Mirrors
+    // `tls_edge.Pump`.
     cq: zio.CompletionQueue = undefined,
     recv_op: zio.ev.NetRecv = undefined,
     recv_iov: [1]zio.os.iovec = undefined,
@@ -403,8 +403,8 @@ fn h1AckSink(ctx: *anyopaque, c: wire_pump.WriteCompletion) void {
 
 /// The transport witness's mutant (`./zb build dst-transport`): the shared
 /// constructor leaves the ack sink out, so `Pump.post` falls back to the
-/// four-slot `acks` channel that nothing reads, which is the first version
-/// of t-3759 step 7. Only the witness's own mutant build sets the option,
+/// four-slot `acks` channel that nothing reads, so acks are lost. Only the
+/// witness's own mutant build sets the option,
 /// and `test_hook.on` keeps it out of every release build.
 pub const mutant_no_ack_sink = test_hook.on and @import("build_options").dst_mutant == .no_h1_ack_sink;
 
@@ -511,8 +511,7 @@ pub const H1Tls = struct {
     /// pump's handlers), then give back the write chunk the pump still
     /// holds (queued behind a full staging buffer): `deinit` checks that it
     /// came home. A connection that ends under a handler's TLS write can
-    /// leave one there (round 1 of the step-7 review found it with the
-    /// multi-chunk test). The `fail_all` this posts goes to the sink. Call
+    /// leave one there (the multi-chunk test covers it). The `fail_all` this posts goes to the sink. Call
     /// it before the socket closes: the cancel names the socket.
     pub fn close(self: *H1Tls) void {
         if (!self.armed) return;
@@ -586,8 +585,8 @@ fn runLoop(self: *H1Conn) !void {
 
 /// Lingering close (RFC 9112 section 9.6). A close with unread input in the
 /// socket makes the kernel send a RST, and a RST can destroy the response the
-/// client has not read yet (Linux: the close above with input left resets the
-/// connection; measured, t-3883). So when the client has, or may have, sent
+/// client has not read yet (on Linux the close above with input left resets
+/// the connection). So when the client has, or may have, sent
 /// more than was read, the connection first half-closes (the response then
 /// ends with a FIN), reads and discards, and closes on the client's EOF, an
 /// error, `linger_idle_ns` with no data, or `linger_total_ns` in all. It keeps
@@ -1616,7 +1615,7 @@ fn waitDispatchTls(self: *H1Conn) !void {
                 break;
             }
             if (self.tls_write_clock.deadline()) |d| {
-                // Absolute: a `.duration` arms from a cached clock (zio t-3653).
+                // Absolute: a `.duration` arms from zio's cached clock.
                 write_timer = .{ .deadline = .fromNanoseconds(d) };
             }
         }
@@ -2180,7 +2179,7 @@ fn flushSink(self: *H1Conn) response.ResponseError!void {
     self.writer.interface.flush() catch return noteWriteFailed(self);
 }
 
-test "an HTTP/1.1 call after its link's gate closed fails without touching the connection (t-3759)" {
+test "an HTTP/1.1 call after its link's gate closed fails without touching the connection" {
     // The connection pointer is poison: a call that enters the connection
     // anyway faults here. No cause is set, which is the window the gate
     // exists for: `Response` checks the cause first, so only the gate stands
@@ -2206,7 +2205,7 @@ test "an HTTP/1.1 call after its link's gate closed fails without touching the c
     try std.testing.expectEqual(@as(u32, 0), link.core.gate.inside());
 }
 
-test "a TLS handler write that meets the closed request channel fails with the cause (t-3759 round 1)" {
+test "a TLS handler write that meets the closed request channel fails with the cause" {
     // Teardown (`endHandler`) closes `tls_req_ch` and `tls_ok_ch`. A handler
     // that got the ack for one chunk of a write meets the request channel
     // closed at the next one, and must be told why, like one that was
@@ -2233,13 +2232,13 @@ test "a TLS handler write that meets the closed request channel fails with the c
     try std.testing.expectError(error.ConnectionClosed, writeRawTlsFromHandler(&conn, "a chunk"));
 }
 
-test "a write from a task that is not the actor never takes the actor's TLS path (t-3759 round 2)" {
+test "a write from a task that is not the actor never takes the actor's TLS path" {
     // On TLS only the actor drives the pump (`writeRawTlsOwner`,
     // `driveTlsUntilIdle`); a task handler hands its chunks to the actor.
-    // The first version chose by a flag the actor cleared when its wait for
-    // the handler was cancelled, before teardown had closed and drained the
-    // gate, so a handler still inside could take the actor's path from its
-    // own task. Here the flag (where it exists) is in that state, the caller
+    // Choosing by a flag the actor clears when its wait for the handler is
+    // cancelled, before teardown has closed and drained the gate, would let
+    // a handler still inside take the actor's path from its own task. Here
+    // the flag (where it exists) is in that state, the caller
     // is not the actor (a unit test runs on no zio task), and teardown has
     // closed the channels: the write must go the handler's way and fail with
     // the cause, never touch the pump (there is none: a dangling `tls`, no
@@ -2268,7 +2267,7 @@ test "a write from a task that is not the actor never takes the actor's TLS path
     try std.testing.expectError(error.ConnectionClosed, writeRaw(&conn, "a chunk"));
 }
 
-test "FIONREAD counts the bytes a TCP socket holds unread (the lingering close's backstop, t-3883)" {
+test "FIONREAD counts the bytes a TCP socket holds unread (the lingering close's backstop)" {
     // A loopback pair through a listener, raw libc: what `queuedInput` reads
     // is the kernel's count for a real TCP socket on this OS.
     const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);

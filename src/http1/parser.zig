@@ -4,8 +4,35 @@
 //! bound). One pass over the complete head. A `u64` counter then consumes a
 //! Content-Length body. No byte-callback machine and no generated parser.
 //!
-//! Status codes on the reject paths are the cut table in `tools/h1-channel-brief.md`.
-//! Do not weaken a rejection into an accept.
+//! Status codes on the reject paths. "close" means the server sends
+//! `Connection: close` when a response exists and closes after it. After a
+//! framing-ambiguous request the byte stream cannot be re-synchronized, so
+//! keep-alive after a 4xx framing rejection would be a smuggling primitive.
+//! The last column names the check for its row: a `testdata/h1` fixture or
+//! a `tests/h1_battery.zig` test. Do not weaken a rejection into an accept.
+//!
+//! | Input                                        | Response              | Connection | Check                        |
+//! |----------------------------------------------|-----------------------|------------|------------------------------|
+//! | `Transfer-Encoding: chunked` request         | 411                   | close      | `h1.reject.chunked_request`  |
+//! | `Transfer-Encoding` other than chunked       | 501                   | close      | `h1.reject.te_gzip`          |
+//! | `Transfer-Encoding` + `Content-Length`       | 400                   | close      | `h1.reject.te_cl_conflict`   |
+//! | Duplicate `Content-Length`, unequal          | 400                   | close      | `h1.reject.dup_cl`           |
+//! | Non-numeric / signed / hex `Content-Length`  | 400                   | close      | `h1.reject.cl_nonnumeric`    |
+//! | obs-fold (leading SP/HTAB on a header line)  | 400                   | close      | `h1.reject.obs_fold`         |
+//! | Bare LF as a line terminator                 | 400                   | close      | `h1.reject.bare_lf`          |
+//! | Whitespace between header name and colon     | 400                   | close      | `h1.reject.ws_before_colon`  |
+//! | Control byte in a header value               | 400                   | close      | `h1.reject.ctl_in_value`     |
+//! | SP inside the request-target                 | 400                   | close      | `h1.reject.space_in_target`  |
+//! | HTTP/1.1 request without `Host`              | 400                   | close      | `h1.reject.no_host_11`       |
+//! | Two `Host` headers                           | 400                   | close      | `h1.reject.dup_host`         |
+//! | `CONNECT`                                    | 501                   | close      | `h1.reject.connect`          |
+//! | HTTP/0.9 (no version token)                  | none                  | close      | `h1.reject.http09`           |
+//! | Version major != 1 (e.g. `HTTP/2.0`)         | 505                   | close      | `h1.reject.bad_version`      |
+//! | `Expect` other than `100-continue`           | 417                   | close      | `h1.reject.expect_other`     |
+//! | Head exceeds `h1_head_bytes`                 | 431                   | close      | `h1.limits.head_over_bound`  |
+//! | Body exceeds request accounting              | 413                   | close      | `h1.limits.body_over_bound`  |
+//! | `Upgrade: h2c` / `Upgrade: websocket`        | ignored, answer as h1 | keep       | `h1.accept.upgrade_ignored`  |
+//! | `Range`                                      | ignored, 200          | keep       | `h1.accept.range_ignored`    |
 const std = @import("std");
 const test_hook = @import("../edge/test_hook.zig");
 const request = @import("../http/request.zig");

@@ -254,7 +254,7 @@ pub const Response = struct {
 
     fn writeBody(self: *Response, body: *Body, bytes: []const u8) ResponseError!void {
         try self.checkBody(body);
-        // Two things that used to be one flag, now separate:
+        // Two separate things:
         //
         // - EMIT. An SSE write still emits immediately: the compressor is told
         //   to flush, so the bytes leave the encoder and the actor puts them on
@@ -434,7 +434,7 @@ test "every terminal cause maps to exact Body error" {
     }
 }
 
-test "mapFailedTicketWait prefers SlotTerminal, then RST tombstone (t-718)" {
+test "mapFailedTicketWait prefers SlotTerminal, then RST tombstone" {
     var term: SlotTerminal = .{};
     try std.testing.expectEqual(error.WriteFailed, mapFailedTicketWait(&term, null, error.WriteFailed));
     try std.testing.expectEqual(error.WriteFailed, mapFailedTicketWait(&term, .no_error, error.WriteFailed));

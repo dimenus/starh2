@@ -289,11 +289,8 @@ pub const RequestPool = struct {
             };
             // Linux transparent huge pages: with THP `always`, a touched page of
             // a mapping this large is backed by a 2 MiB huge page, and the
-            // pool then holds far more than the bytes it counts. Measured on
-            // nachos (stage 2, smp, 10 cycles): idle RSS about 2.4 GB against
-            // about 0.4 GB for stage 1, and 12 to 14 MB of growth in every idle
-            // phase while the pool's counters did not move; with this advice
-            // on the pool mapping alone, idle RSS fell by about 1 GB. Advisory:
+            // pool then holds far more than the bytes it counts, and RSS grows
+            // at idle while the pool's counters do not move. Advisory:
             // a kernel without THP answers EINVAL, which is fine. Darwin has no
             // THP.
             if (comptime builtin.os.tag == .linux) {
@@ -398,8 +395,8 @@ pub const RequestPool = struct {
     /// find room are exactly as many as fit.
     ///
     /// What a request pays above the limit: one madvise on return and fresh
-    /// page faults on the next use of the block. That is what `munmap` cost
-    /// stage 1 for every buffer above 32 KiB (`SmpAllocator` sends those to
+    /// page faults on the next use of the block. That is what `munmap` costs
+    /// for every buffer above 32 KiB under `SmpAllocator` (it sends those to
     /// mmap and munmap); the limit decides how many bytes of reuse are free.
     pub fn give(self: *RequestPool, blk: Block) void {
         const c = &self.classes[blk.class];
@@ -1461,8 +1458,7 @@ test "an alignment above a page takes a block sized for the padding, and a block
     // arena whose first block (64 KiB) is nearly full, so no address in it
     // can hold 100 KiB: otherwise, when the mapping happens to put a 256 KiB
     // boundary inside a held block with room after it, the arena rightly
-    // bumps there, and the result depends on where the OS placed the mapping
-    // (t-3568).
+    // bumps there, and the result depends on where the OS placed the mapping.
     var c = Arena.init(&pool, &budget, .none);
     defer c.release();
     const cl = c.allocator();

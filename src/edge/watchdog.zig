@@ -1,4 +1,4 @@
-//! The executor watchdog (t-3760): one OS thread per runtime that reports an
+//! The executor watchdog: one OS thread per runtime that reports an
 //! executor making no scheduler progress, and never preempts it.
 //!
 //! zio publishes, per executor, a word that changes at every task switch and
@@ -49,7 +49,7 @@ pub var test_second_refused: test_hook.Hook(std.atomic.Value(usize)) = if (test_
 /// In a test binary (`builtin.is_test`) with the test hooks on (every Debug
 /// test), a report is logged as an error, and the test runner fails the test
 /// it happens in: a test that holds an executor for the watchdog's limit (a
-/// join, a blocking read or sleep on an executor thread, t-3899) fails,
+/// join, a blocking read or sleep on an executor thread) fails,
 /// wherever it is, with no grep to keep up to date. A test that stalls an
 /// executor on purpose (`tests/watchdog.zig`) sets this false. Everything
 /// else, a Debug application included, logs a warning.
@@ -278,7 +278,7 @@ fn say(comptime fmt: []const u8, args: anytype) void {
     log.warn(fmt, args);
 }
 
-test "a slow pass cannot backdate a stall: each executor's time is read after its own read (t-3760)" {
+test "a slow pass cannot backdate a stall: each executor's time is read after its own read" {
     // Two executors. The first one's read takes 900 ms (the watchdog thread
     // descheduled); the second shows the same word, not parked, in both
     // passes, which are 200 ms of real observation apart.
@@ -325,7 +325,7 @@ test "a slow pass cannot backdate a stall: each executor's time is read after it
     try std.testing.expectEqual(@as(usize, 1), reports);
 }
 
-test "labels carry the server tag and the route; 0 is no label (t-3760)" {
+test "labels carry the server tag and the route; 0 is no label" {
     const l = label(5, 0);
     try std.testing.expectEqual(@as(usize, 5), labelTag(l));
     try std.testing.expectEqual(@as(?usize, 0), labelRoute(l));

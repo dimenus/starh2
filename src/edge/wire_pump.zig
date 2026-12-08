@@ -316,7 +316,7 @@ pub const SocketWriter = struct {
         const w: *SocketWriter = @alignCast(@fieldParentPtr("interface", io_w));
         // An absolute deadline from a fresh clock: a `.duration` is armed
         // from the loop's scan-cached clock and fires early after a long run
-        // on this executor (zio t-3653).
+        // on this executor.
         const timeout: zio.Timeout = if (w.timeout_ns == 0) .none else .{ .deadline = .fromNanoseconds(nowNs(w.io) +| w.timeout_ns) };
         const n = zio.net.writeSplatHeader(w.handle, io_w.buffered(), data, splat, timeout) catch |err| {
             if (err == error.Timeout) w.timed_out = true;
@@ -439,9 +439,9 @@ pub const WritePump = struct {
     /// exactly as on success. The chunk the failure cut through and every
     /// later one settle failed, and so does a chunk whose bytes were copied
     /// into the writer's buffer but never accepted. Acks go out in chunk
-    /// order, as on success. (t-3794: failing the whole batch made `send`
-    /// return an error for a response the peer had received in full; TLS
-    /// already acks a chunk once its records are staged.)
+    /// order, as on success. Failing the whole batch would make `send` return
+    /// an error for a response the peer received in full; TLS also acks a
+    /// chunk once its records are staged.
     fn settleCut(self: *WritePump, chunks: []const WireChunk, taken: u64) void {
         var end: u64 = 0;
         for (chunks) |chunk| {
