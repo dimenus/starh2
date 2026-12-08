@@ -472,6 +472,39 @@ else
   emit_row "peak-rss-200" "all" "GAP" "no sse-client" "$log" "absent"
 fi
 
+# h2load_check FILE N: every h2load run that hyperfine timed (and its warmup)
+# must have answered all N requests with none failed, errored or timed out.
+# h2load exits 0 with failed requests, so hyperfine's exit says nothing, and a
+# server that fails requests fast would read as a faster server. hyperfine runs
+# with --show-output so each run's summary is in FILE; --output=FILE would keep
+# only the last run, because each run truncates the file. The number of
+# summaries must be the run count hyperfine reports plus the one warmup, or
+# some run printed nothing and was not checked. hyperfine 2 runs the command
+# without a shell, so the h2load command line must stay free of shell syntax. Prints one line saying what it
+# found; returns non-zero on any bad or missing run.
+h2load_check() {
+  awk -v want="$2" '
+    # hyperfine 2: "Benchmark 1: <command> (50 runs)", printed after the runs.
+    /^Benchmark [0-9]+: .*\([0-9]+ runs\)$/ { runs = $(NF - 1); sub(/^\(/, "", runs) }
+    /^requests:/ {
+      seen++
+      line = $0
+      gsub(/,/, "", line)
+      n = split(line, f, " ")
+      for (k = 2; k < n; k++) v[f[k + 1]] = f[k]
+      if (v["succeeded"] != want || v["failed"] != 0 || v["errored"] != 0 || v["timeout"] != 0) {
+        bad++
+        if (example == "") example = $0
+      }
+    }
+    END {
+      if (runs == "") { print "h2load check: no hyperfine run count"; exit 1 }
+      if (seen != runs + 1) { printf "h2load check: %d request summaries for %d runs + 1 warmup\n", seen, runs; exit 1 }
+      if (bad > 0) { printf "h2load check: %d of %d runs did not answer all %d requests cleanly, e.g. %s\n", bad, seen, want, example; exit 1 }
+      printf "h2load check: %d runs + 1 warmup, each %d of %d succeeded, 0 failed, 0 errored, 0 timeout\n", runs, want, want
+    }' "$1"
+}
+
 h2load_hf() {
   arm=$1
   bin=$2
@@ -487,7 +520,7 @@ h2load_hf() {
     url="http://127.0.0.1:${port}/"
     start_args="--mode h2c --port $port"
   fi
-  cmd="hyperfine --warmup 1 h2load -n $N -c $H2LOAD_C -m $H2LOAD_M -t $H2LOAD_T $url  (server $bin $start_args)"
+  cmd="hyperfine --warmup 1 --show-output h2load -n $N -c $H2LOAD_C -m $H2LOAD_M -t $H2LOAD_T $url  (server $bin $start_args)"
   if skip_or_run "$name" "$arm" "$sum" "$cmd" "$log"; then
     set +e
     "$bin" $start_args > "$OUT/logs/${name}-${arm}.server" 2>&1 &
@@ -502,16 +535,23 @@ h2load_hf() {
       sleep 0.1
     done
     set +e
-    hyperfine --warmup 1 "h2load -n $N -c $H2LOAD_C -m $H2LOAD_M -t $H2LOAD_T $url" >> "$log" 2>&1
+    hf_out="$OUT/logs/${name}-${arm}.hyperfine"
+    hyperfine --warmup 1 --show-output "h2load -n $N -c $H2LOAD_C -m $H2LOAD_M -t $H2LOAD_T $url" > "$hf_out" 2>&1
     hf=$?
     kill -TERM "$spid" 2>/dev/null
     wait "$spid" 2>/dev/null
+    check=$(h2load_check "$hf_out" "$N")
+    checked=$?
     set -e
+    cat "$hf_out" >> "$log"
     echo "exit: $hf" >> "$log"
-    if [ "$hf" -eq 0 ]; then
-      emit_row "$name" "$arm" "ok" "h2load hyperfine" "$log" "$sum"
-    else
+    echo "$check" >> "$log"
+    if [ "$hf" -ne 0 ]; then
       emit_row "$name" "$arm" "FAIL" "hyperfine exit $hf" "$log" "$sum"
+    elif [ "$checked" -ne 0 ]; then
+      emit_row "$name" "$arm" "FAIL" "$check" "$log" "$sum"
+    else
+      emit_row "$name" "$arm" "ok" "h2load hyperfine, every run clean" "$log" "$sum"
     fi
   fi
 }
