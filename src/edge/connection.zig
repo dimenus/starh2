@@ -7013,10 +7013,11 @@ pub const Connection = struct {
     }
 
     fn failClosedOnIntentError(self: *Connection) void {
-        // Ordinary control/framed enqueue failure is per-stream WriteFailed.
-        // Only a terminal frame that could not be queued fail-closes: that is
-        // the RST-without-wire stall. Killing the connection on HEADERS
-        // PoolFull dropped one of 50 clients and showed up as not-started.
+        // An ordinary control-frame enqueue failure, HEADERS included, is
+        // per-stream WriteFailed: failing the connection on a HEADERS
+        // PoolFull would end every other stream on it. Only a terminal frame
+        // that could not be queued fail-closes: that is the RST-without-wire
+        // stall.
         if (!self.writer_failed.load(.acquire)) return;
         self.handleWriterFailed();
     }

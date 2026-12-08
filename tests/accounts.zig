@@ -801,7 +801,7 @@ test "identity: the boot errors (PROXY with no trusted source, a PROXY source wi
     // `.peer` behind PROXY: every client would be the proxy.
     try std.testing.expectError(error.PeerIdentityBehindProxyProtocol, boot.init(.{ .h2c_prior_knowledge = .{ .address = addr, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }));
     // PROXY on a Unix socket takes no list, with either identity.
-    for ([_]starh2.internal.edge.server.UnixClientIdentity{ .proxy_source, .none }) |id| {
+    for ([_]starh2.UnixClientIdentity{ .proxy_source, .none }) |id| {
         var ok = try boot.init(.{ .h2c_unix = .{ .path = "/tmp/starh2-never-bound.sock", .client_identity = id, .proxy_protocol = .v2 } });
         ok.deinit(gpa);
     }

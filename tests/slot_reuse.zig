@@ -922,7 +922,7 @@ test "slots: tls with every slot quarantined, the next connection is refused and
 fn runExhaustedProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = starh2.Limits.defaults;
     limits.max_connections = 2;
-    const trusted = [_]starh2.internal.edge.proxy_protocol.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
+    const trusted = [_]starh2.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
     var server = try starh2.Server.init(gpa, rt.io(), .{
         .endpoints = &.{
             .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },

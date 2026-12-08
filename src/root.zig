@@ -110,6 +110,13 @@ pub const ServeError = edge.server.ServeError;
 pub const EndpointConfig = edge.server.EndpointConfig;
 pub const EndpointAddress = edge.server.EndpointAddress;
 pub const TlsConfig = edge.server.TlsConfig;
+/// The types an `EndpointConfig` field names: who a connection is charged to,
+/// whether a PROXY protocol v2 header is expected, and the trusted proxy ranges.
+pub const ClientIdentity = edge.server.ClientIdentity;
+pub const ProxyProtocol = edge.server.ProxyProtocol;
+pub const UnixClientIdentity = edge.server.UnixClientIdentity;
+pub const UnixProxyProtocol = edge.server.UnixProxyProtocol;
+pub const Cidr = edge.proxy_protocol.Cidr;
 pub const Limits = core.limits.Limits;
 pub const Route = http.router.Route;
 pub const RouteShare = http.router.RouteShare;

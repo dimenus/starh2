@@ -380,7 +380,7 @@ fn runAccountsQuarantine(_: *zio.Runtime) anyerror!void {
 
 fn runProxyTrustedRange(rt: *zio.Runtime) anyerror!void {
     const gpa = std.heap.page_allocator;
-    const wide = [_]starh2.internal.edge.proxy_protocol.Cidr{try starh2.internal.edge.proxy_protocol.Cidr.parse("::/0")};
+    const wide = [_]starh2.Cidr{try starh2.Cidr.parse("::/0")};
     const ep: starh2.EndpointConfig = .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &wide } } } };
     if (starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{ep}, .routes = &.{}, .tls = null })) |srv| {
         var s = srv;

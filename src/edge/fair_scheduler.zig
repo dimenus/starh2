@@ -359,7 +359,7 @@ pub const FairScheduler = struct {
     /// DATA and returned the moment it has none, so an idle stream — and an
     /// idle connection — holds none at all.
     pool: *slab_pool.SlabPool,
-    /// When set, control/framed payloads may be frame-pool slabs. Null (tests)
+    /// When set, control-frame payloads may be frame-pool slabs. Null (tests)
     /// means every payload is a GPA allocation of the on-wire size.
     payload_free_ctx: ?*anyopaque = null,
     payload_free: ?*const fn (*anyopaque, []u8) void = null,
@@ -1192,10 +1192,7 @@ pub const FairScheduler = struct {
     /// Order of decisions:
     /// 1. The connection window gates everything. No credit, no DATA, and the
     ///    ready list is left exactly as it is.
-    /// 2. Already-framed DATA goes first. Those bytes are past `Session`, so
-    ///    holding them would reorder frames that the protocol layer has already
-    ///    committed to.
-    /// 3. Otherwise pop the ready head. A head whose own window is empty moves
+    /// 2. Pop the ready head. A head whose own window is empty moves
     ///    to the blocked list and the next head is tried.
     ///
     /// Tier-3 fairness is round robin: a served stream with bytes left goes to
