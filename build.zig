@@ -201,19 +201,14 @@ const TestBinary = struct {
 };
 
 const test_binaries = [_]TestBinary{
-    .{ .file = "protocol" },
     .{ .file = "h1_battery", .step = "test-h1-battery", .always_run = true },
     .{ .file = "limits" },
-    .{ .file = "interop" },
-    .{ .file = "regressions" },
     .{ .file = "compression", .step = "test-compression", .brotli_dec = true },
     .{ .file = "lifecycle", .step = "test-lifecycle" },
     .{ .file = "backend_parity", .step = "test-backend-parity" },
     // `test` runs it, and `ci` runs it again through test-exact: one run
     // step, so the build runs it once.
     .{ .file = "live_exact", .step = "test-exact" },
-    .{ .file = "writer" },
-    .{ .file = "scheduler" },
     .{ .file = "deadlines", .step = "test-deadlines" },
     .{ .file = "placement", .step = "test-placement" },
     // Only test-placement runs these three, and `ci` runs test-placement.
@@ -228,7 +223,6 @@ const test_binaries = [_]TestBinary{
     .{ .file = "outbound_memory", .step = "test-outbound-memory" },
     .{ .file = "outbound_budget", .step = "test-outbound-budget" },
     .{ .file = "t3567_tls_barriers", .step = "test-t3567" },
-    .{ .file = "h2c_settle", .step = "test-h2c-settle" },
     .{ .file = "tls_decrypt_error", .step = "test-tls-decrypt-error" },
     .{ .file = "t3562_terminal_bound", .step = "test-t3562" },
     // Not in `test`: it measures whether a Unix stream socket holds a server
@@ -267,7 +261,6 @@ const test_steps = [_]struct { []const u8, []const u8 }{
     .{ "test-outbound-memory", "Run the outbound memory gates (write-pool backpressure, header blocks cut into CONTINUATION frames)" },
     .{ "test-outbound-budget", "Run the connection outbound budget gates (a full budget parks a writer in arrival order; the server cap refuses; an inline job waits)" },
     .{ "test-t3567", "Run the t-3567 gate: bare flush barriers against a held writer wait for room on h2c and TLS" },
-    .{ "test-h2c-settle", "Run the t-3794 gate: a failed h2c batch acks ok the chunks the socket accepted in full" },
     .{ "test-tls-decrypt-error", "Run the t-3807 gate: a record that fails to decrypt while the TLS pump holds a chunk, on h2 and HTTP/1.1" },
     .{ "test-t3562", "Run the t-3562 gate: terminal frames have one derived bound, and a flood past it ends with GOAWAY(ENHANCE_YOUR_CALM)" },
     .{ "test-unix-stall", "Measure whether a Unix stream socket holds a server stall (h2c and TLS, quiet and with client writes)" },

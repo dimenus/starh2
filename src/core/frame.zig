@@ -651,3 +651,25 @@ test "gpa parser borrows a complete in-chunk frame and allocates only when split
     try std.testing.expectEqual(frame_buf[FRAME_HEADER_LEN..].ptr, whole.event.payload.bytes().ptr);
     whole.event.deinit(std.testing.allocator);
 }
+
+test "frame corpus reaches types" {
+    var parser = Parser.init(std.testing.allocator, DEFAULT_MAX_FRAME_SIZE);
+    defer parser.deinit();
+    parser.skipPreface();
+
+    var buf: [32]u8 = undefined;
+    const opaque_data: [8]u8 = @splat(0);
+    const n = try Serializer.ping(&buf, false, &opaque_data);
+    const r = try parser.ingestOne(buf[0..n]);
+    try std.testing.expect(r != null);
+    defer r.?.event.deinit(std.testing.allocator);
+    try std.testing.expectEqual(FrameType.ping, r.?.event.header.type);
+}
+
+test "frame parser rejects oversized length" {
+    var parser = Parser.init(std.testing.allocator, 16_384);
+    defer parser.deinit();
+    parser.skipPreface();
+    const bad = [_]u8{ 0x00, 0x40, 0x01, 0x0, 0, 0, 0, 0, 1 };
+    try std.testing.expectError(error.FrameSizeError, parser.ingestOne(&bad));
+}

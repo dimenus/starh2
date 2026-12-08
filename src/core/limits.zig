@@ -1412,3 +1412,98 @@ test "clientTableRecords counts every party that can hold records, accept loops 
     // the rate-only reserve; each up to max_refs records.
     try std.testing.expectEqual(@as(usize, (3 + 1 + 1 + 4 + 5) * accounts.max_refs), try l.clientTableRecords());
 }
+
+test "resource upper bound positive" {
+    const b = try Limits.defaults.resourceUpperBound();
+    try std.testing.expect(b.allocator_bytes > 1024 * 1024);
+    try std.testing.expect(b.virtual_stack_bytes >= b.committed_stack_bytes);
+}
+
+test "invalid zero connections" {
+    var lim = Limits.defaults;
+    lim.max_connections = 0;
+    try std.testing.expectError(error.InvalidConfig, lim.resourceUpperBound());
+}
+
+test "control capacity must be above zero, and the terminal room is added on top" {
+    var lim = Limits.defaults;
+    lim.control_bytes_per_connection = 0;
+    try std.testing.expectError(error.InvalidConfig, lim.resourceUpperBound());
+
+    lim = Limits.defaults;
+    lim.control_entries_per_connection = 0;
+    try std.testing.expectError(error.InvalidConfig, lim.resourceUpperBound());
+
+    // One ordinary entry is a legal config: the terminal frames do not live in it.
+    lim = Limits.defaults;
+    lim.control_entries_per_connection = 1;
+    lim.control_bytes_per_connection = 1;
+    _ = try lim.resourceUpperBound();
+    try std.testing.expectEqual(lim.max_streams_per_connection + 3, try lim.terminalFrames());
+    try std.testing.expectEqual(lim.control_entries_per_connection + lim.max_streams_per_connection + 3, try lim.controlPoolEntries());
+}
+
+test "the connection budget must hold the whole write pool and one stream's cap" {
+    // A full budget parks the writer; that is safe only if the wire side alone
+    // can never be the whole budget, because the wire side is what an ack
+    // frees. The wire side is the write pool, so the budget holds the pool and
+    // a stream's cap. One byte short is refused, exactly enough is accepted.
+    var lim = Limits.defaults;
+    lim.inbound_wire_chunks_per_connection = H2C_MIN_WRITE_QUEUE_CHUNKS;
+    lim.outbound_bytes_per_stream = 64 * 1024;
+    const pool_bytes = lim.inbound_wire_chunks_per_connection * WIRE_CHUNK_SIZE;
+    const enough = pool_bytes + lim.outbound_bytes_per_stream;
+    lim.outbound_bytes_per_connection = enough;
+    // A connection holds at most a client's share, an eighth of the server.
+    lim.outbound_bytes_per_server = enough * 8;
+    _ = try lim.resourceUpperBound();
+    lim.outbound_bytes_per_connection = enough - 1;
+    try std.testing.expectError(error.InvalidConfig, lim.resourceUpperBound());
+    // The default write pool at the default budget is far inside it.
+    _ = try Limits.defaults.resourceUpperBound();
+    // A bigger pool needs a bigger budget.
+    lim.outbound_bytes_per_connection = enough;
+    lim.inbound_wire_chunks_per_connection += 1;
+    try std.testing.expectError(error.InvalidConfig, lim.resourceUpperBound());
+}
+
+test "bound terms use concrete sizes and capacities" {
+    const lim = Limits.defaults;
+    const b = try lim.resourceUpperBound();
+    try std.testing.expect(b.terms.slot_boot > 0);
+    try std.testing.expect(b.terms.on_demand_conn > 0);
+    try std.testing.expect(b.terms.on_demand_server > 0);
+    // Every slot object and the pool's two lists are in the bound, not only
+    // the boot buffer each slot owns.
+    try std.testing.expect(b.terms.conn_slots >= lim.max_connections * @sizeOf(conn_slot.ConnSlot));
+    var fewer = lim;
+    fewer.max_connections = lim.max_connections / 2;
+    const bf = try fewer.resourceUpperBound();
+    try std.testing.expect(bf.terms.conn_slots < b.terms.conn_slots);
+    try std.testing.expect(b.terms.routes > 0);
+    try std.testing.expect(b.terms.certs > 0);
+    try std.testing.expect(b.terms.tls_scratch > 0);
+    try std.testing.expect(b.terms.endpoints_listeners > 0);
+    try std.testing.expect(b.terms.tasks > 0);
+    try std.testing.expect(b.terms.h1_head > 0);
+    try std.testing.expect(b.terms.h1_body > 0);
+
+    var no_chunks = lim;
+    no_chunks.inbound_wire_chunks_per_connection = MIN_WRITE_POOL_CHUNKS;
+    const b2 = try no_chunks.resourceUpperBound();
+    try std.testing.expect(b.terms.slot_boot > b2.terms.slot_boot);
+    try std.testing.expect(b.allocator_bytes > b2.allocator_bytes);
+
+    var tiny_streams = lim;
+    tiny_streams.max_streams_per_connection = 1;
+    tiny_streams.max_streams_per_server = 64;
+    tiny_streams.max_task_handlers = 64;
+    const b3 = try tiny_streams.resourceUpperBound();
+    try std.testing.expect(b.terms.slot_boot > b3.terms.slot_boot);
+
+    var no_tls = lim;
+    no_tls.concurrent_tls_handshakes = 1;
+    no_tls.tls_handshake_scratch_bytes = 1024;
+    const b4 = try no_tls.resourceUpperBound();
+    try std.testing.expect(b.terms.tls_scratch > b4.terms.tls_scratch);
+}

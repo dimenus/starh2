@@ -228,19 +228,6 @@ pub fn decodeHuffman(allocator: std.mem.Allocator, encoded: []const u8) (Compres
     return huffDecode(allocator, encoded);
 }
 
-/// Exposed for mechanical table checks against Go x/net / RFC 7541 Appendix B.
-pub fn huffmanTableLen() usize {
-    return huff_pairs.len;
-}
-
-pub fn huffmanEos() struct { code: u32, bits: u8 } {
-    return .{ .code = huff_pairs[256].code, .bits = huff_pairs[256].bits };
-}
-
-pub fn huffmanPair(sym: u8) struct { code: u32, bits: u8 } {
-    return .{ .code = huff_pairs[sym].code, .bits = huff_pairs[sym].bits };
-}
-
 /// Walk a Huffman string. Returns its decoded length; writes the bytes to
 /// `out` when given one. `out` must hold `huffUpper(encoded.len)` bytes.
 fn huffWalk(encoded: []const u8, out: ?[]u8) CompressionError!usize {
@@ -1366,7 +1353,7 @@ fn testHuffmanEncode(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var acc: u64 = 0;
     var bits: u8 = 0;
     for (s) |c| {
-        const pair = huffmanPair(c);
+        const pair = huff_pairs[c];
         acc = (acc << @intCast(pair.bits)) | pair.code;
         bits += pair.bits;
         while (bits >= 8) {
@@ -1825,4 +1812,52 @@ test "a random block never makes decode fail on a bounded request allocator" {
     try std.testing.expect(decoded_ok > 100);
     // The sample reached the budget, or it proved nothing about it.
     try std.testing.expect(max_used > 32 * 1024 / 2);
+}
+
+test "hpack: a request allocation that fails while decoding is OutOfMemory, not CompressionError" {
+    // The table takes no memory from anyone after `init`, so the only
+    // allocations a decode can lose are the request's: its field array
+    // (index 0) and then each string (index 1 and on).
+    var dec = try Decoder.init(std.testing.allocator);
+    defer dec.deinit();
+    // 0x40 = literal with incremental indexing, new name.
+    const block = [_]u8{ 0x40, 0x01, 'a', 0x01, 'b' };
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const result = dec.decodeInto(failing.allocator(), std.testing.allocator, &block, 10, 1000, 100, 100);
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+}
+
+test "huffman table is 257 entries with RFC EOS" {
+    try std.testing.expectEqual(@as(usize, 257), huff_pairs.len);
+    const eos = huff_pairs[256];
+    try std.testing.expectEqual(@as(u32, 0x3fffffff), eos.code);
+    try std.testing.expectEqual(@as(u8, 30), eos.bits);
+    // RFC 7541 Appendix B fixed points
+    const zero = huff_pairs['0'];
+    try std.testing.expectEqual(@as(u32, 0x0), zero.code);
+    try std.testing.expectEqual(@as(u8, 5), zero.bits);
+    const sp = huff_pairs[' '];
+    try std.testing.expectEqual(@as(u32, 0x14), sp.code);
+    try std.testing.expectEqual(@as(u8, 6), sp.bits);
+}
+
+test "decode every Go x/net Huffman single-byte encoding" {
+    const blob = @embedFile("go_huffman_bytes.txt");
+    var it = std.mem.splitScalar(u8, blob, '\n');
+    const count_line = it.next() orelse return error.BadOracle;
+    try std.testing.expectEqualStrings("257", count_line);
+    var sym: usize = 0;
+    while (sym < 256) : (sym += 1) {
+        const hex = it.next() orelse return error.BadOracle;
+        const nbytes = hex.len / 2;
+        const buf = try std.testing.allocator.alloc(u8, nbytes);
+        defer std.testing.allocator.free(buf);
+        _ = try std.fmt.hexToBytes(buf, hex);
+        const out = try decodeHuffman(std.testing.allocator, buf);
+        defer std.testing.allocator.free(out);
+        try std.testing.expectEqual(@as(usize, 1), out.len);
+        try std.testing.expectEqual(@as(u8, @intCast(sym)), out[0]);
+    }
 }

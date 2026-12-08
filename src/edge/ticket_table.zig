@@ -85,7 +85,7 @@ fn publishOk(slot: *TicketWait, passed: bool) void {
 }
 
 /// Test-only two-task barrier around reserve preclaim/postclaim.
-pub const TestReserveBarrier = struct {
+const TestReserveBarrier = struct {
     /// Posted by reserve after first write_failed check (before claim).
     after_precheck: zio.Event = .init,
     /// Waited by reserve before claiming — test posts after failAll.
@@ -96,7 +96,7 @@ pub const TestReserveBarrier = struct {
     go_finish: zio.Event = .init,
 };
 
-pub var test_reserve_barrier: test_hook.Hook(?*TestReserveBarrier) = if (test_hook.on) null else {};
+var test_reserve_barrier: test_hook.Hook(?*TestReserveBarrier) = if (test_hook.on) null else {};
 
 pub const TicketTable = struct {
     slots: []TicketWait,
@@ -543,4 +543,160 @@ test "a completed-ok ticket survives dead" {
     term.setCause(.server_shutdown);
     dead.set();
     try table.wait(a[1], &term);
+}
+
+test "ticket table: 100 reserve/fail/release reuse cycles" {
+    var storage: [8]TicketWait = undefined;
+    var table = TicketTable.init(&storage);
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        const a = try table.reserve();
+        const b = try table.reserve();
+        table.complete(a[1], a[0], i % 2 == 0);
+        if (i % 2 == 0) {
+            try table.wait(a[1], null);
+        } else {
+            try std.testing.expectError(error.WriteFailed, table.wait(a[1], null));
+        }
+        table.releaseReserved(b[1]);
+    }
+    var n: usize = 0;
+    while (n < storage.len) : (n += 1) {
+        _ = try table.reserve();
+    }
+    try std.testing.expectError(error.OutOfMemory, table.reserve());
+}
+
+test "ticket table: failAll wakes every waiter" {
+    var storage: [4]TicketWait = undefined;
+    var table = TicketTable.init(&storage);
+    const a = try table.reserve();
+    const b = try table.reserve();
+    table.failAll();
+    try std.testing.expectError(error.WriteFailed, table.wait(a[1], null));
+    try std.testing.expectError(error.WriteFailed, table.wait(b[1], null));
+    try std.testing.expectError(error.WriteFailed, table.reserve());
+}
+
+test "100x failAll vs reserve never hangs" {
+    var storage: [8]TicketWait = undefined;
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        // Fresh table each round — never reset live atomics with .{} concurrently.
+        var table = TicketTable.init(&storage);
+        const a = table.reserve() catch continue;
+        table.failAll();
+        _ = table.reserve() catch {};
+        table.wait(a[1], null) catch {};
+    }
+}
+
+const BarrierCtx = struct {
+    table: *TicketTable,
+    barrier: *TestReserveBarrier,
+    result: std.atomic.Value(u8) = .init(0), // 1=WriteFailed, 2=ok, 3=other
+};
+
+fn reserveTask(ctx: *BarrierCtx) void {
+    if (ctx.table.reserve()) |_| {
+        ctx.result.store(2, .release);
+    } else |err| switch (err) {
+        error.WriteFailed => ctx.result.store(1, .release),
+        error.OutOfMemory => ctx.result.store(3, .release),
+    }
+}
+
+fn adversaryTask(ctx: *BarrierCtx) void {
+    // Wait until reserve passed precheck, then failAll at adversarial point, release gates.
+    ctx.barrier.after_precheck.wait() catch {};
+    ctx.table.failAll();
+    ctx.barrier.go_claim.set();
+    // Always release finish — reserve may return WriteFailed before claim (no after_claim).
+    ctx.barrier.go_finish.set();
+}
+
+fn runTwoTaskBarrier(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
+    _ = gpa;
+    var storage: [2]TicketWait = undefined;
+    var table = TicketTable.init(&storage);
+    var barrier: TestReserveBarrier = .{};
+    test_reserve_barrier = &barrier;
+    defer test_reserve_barrier = null;
+
+    var ctx: BarrierCtx = .{ .table = &table, .barrier = &barrier };
+    var h1 = try rt.spawn(reserveTask, .{&ctx});
+    var h2 = try rt.spawn(adversaryTask, .{&ctx});
+    h1.join();
+    h2.join();
+
+    try std.testing.expectEqual(@as(u8, 1), ctx.result.load(.acquire));
+    // Bounded completion: late reserve also WriteFailed.
+    try std.testing.expectError(error.WriteFailed, table.reserve());
+}
+
+test "two-task barrier: failAll at preclaim/postclaim returns WriteFailed" {
+    var dbg = std.heap.DebugAllocator(.{}).init;
+    defer {
+        const status = dbg.deinit();
+        if (status != .ok) @panic("DebugAllocator leak in ticket barrier test");
+    }
+    const gpa = dbg.allocator();
+    const rt = try zio.Runtime.init(gpa, .{
+        .stack_pool = .{ .maximum_size = 1024 * 1024, .committed_size = 64 * 1024, .shrink_interval = .fromSeconds(5), .slab_slots = 8, .prewarm = 8 },
+        .executors = .exact(2),
+    });
+    defer rt.deinit();
+    var handle = try rt.spawn(runTwoTaskBarrier, .{ rt, gpa });
+    try handle.join();
+}
+
+test "ticket wait maps peer RST tombstone before SlotTerminal cause" {
+    const session_mod = @import("../core/session.zig");
+    const flow = @import("../core/flow.zig");
+    const gpa = std.testing.allocator;
+
+    var session = try session_mod.Session.init(gpa, gpa, .{ .stream_tombstones = 8 });
+    defer session.deinit();
+    {
+        const preface = session.drainIntents();
+        for (preface) |*it| switch (it.*) {
+            .outbound_frame => |f| gpa.free(f.payload),
+            else => {},
+        };
+    }
+    try session.streams.put(1, .{
+        .id = 1,
+        .state = .half_closed_remote,
+        .window = .{ .send = flow.INITIAL_WINDOW },
+    });
+    session.active_streams = 1;
+    // emitRst tombstones synchronously; the stream_reset intent waits for cancelHandler.
+    try session.applyCommand(.{ .reset_stream = .{ .stream_id = 1, .code = .cancel } });
+    const intents = session.drainIntents();
+    for (intents) |*it| switch (it.*) {
+        .outbound_frame => |f| gpa.free(f.payload),
+        .stream_reset => {},
+        else => {},
+    };
+    try std.testing.expect(session.streams.get(1) == null);
+    try std.testing.expectEqual(@import("../core/frame.zig").ErrorCode.cancel, session.tombstoneCode(1).?);
+
+    var term: response.SlotTerminal = .{};
+    try std.testing.expect(term.getCause() == null);
+
+    var storage: [1]TicketWait = undefined;
+    var table = TicketTable.init(&storage);
+    const reserved = try table.reserve();
+    table.complete(reserved[1], reserved[0], false);
+
+    if (table.wait(reserved[1], &term)) |_| {
+        return error.TestUnexpectedResult;
+    } else |e| {
+        try std.testing.expectEqual(error.WriteFailed, e);
+        try std.testing.expect(term.getCause() == null);
+        try std.testing.expectEqual(
+            error.PeerReset,
+            response.mapFailedTicketWait(&term, session.tombstoneCode(1), e),
+        );
+    }
 }

@@ -4904,3 +4904,1212 @@ test "DATA on a half-closed (remote) stream is RST STREAM_CLOSED before any body
     try std.testing.expect(session.terminal == .none);
     try std.testing.expectEqual(@as(usize, 300), resets);
 }
+
+/// Appends the client preface and an empty SETTINGS frame to `wire`.
+fn prefaceSettings(wire: *std.ArrayList(u8)) !void {
+    try wire.appendSlice(std.testing.allocator, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(std.testing.allocator, sbuf[0..sn]);
+}
+
+test "session fragmentation invariance" {
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try wire.appendSlice(std.testing.allocator, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(std.testing.allocator, sbuf[0..sn]);
+
+    var s1 = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer s1.deinit();
+    freeTestIntents(std.testing.allocator, s1.drainIntents());
+    try s1.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, s1.drainIntents());
+
+    var s2 = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer s2.deinit();
+    freeTestIntents(std.testing.allocator, s2.drainIntents());
+    for (wire.items) |b| {
+        try s2.ingest(&[_]u8{b});
+    }
+    freeTestIntents(std.testing.allocator, s2.drainIntents());
+    try std.testing.expectEqual(s1.terminal, s2.terminal);
+    try std.testing.expectEqual(s1.last_processed_stream, s2.last_processed_stream);
+}
+
+test "error corpus: push_promise is connection PROTOCOL_ERROR" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try wire.appendSlice(std.testing.allocator, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(std.testing.allocator, sbuf[0..sn]);
+    // PUSH_PROMISE on stream 1
+    const pp = [_]u8{ 0, 0, 4, 0x5, 0x4, 0, 0, 0, 1, 0, 0, 0, 3 };
+    try wire.appendSlice(std.testing.allocator, &pp);
+    try session.ingest(wire.items);
+    try std.testing.expect(session.terminal == .goaway);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+}
+
+test "graceful two-phase GOAWAY" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+    try session.applyCommand(.graceful_phase1);
+    const phase1 = session.drainIntents();
+    var saw_goaway = false;
+    var saw_ping = false;
+    for (phase1) |it| switch (it) {
+        .outbound_frame => |f| {
+            if (f.typ == .goaway) saw_goaway = true;
+            if (f.typ == .ping) saw_ping = true;
+        },
+        else => {},
+    };
+    freeTestIntents(std.testing.allocator, phase1);
+    try std.testing.expect(saw_goaway and saw_ping);
+    try std.testing.expect(session.grace_phase == .phase1);
+    try session.applyCommand(.graceful_phase2);
+    const phase2 = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, phase2);
+    try std.testing.expect(session.grace_phase == .phase2);
+    try std.testing.expect(session.goaway_ceiling != null);
+}
+
+test "session handles GET /hello headers end_stream" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try wire.appendSlice(std.testing.allocator, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(std.testing.allocator, sbuf[0..sn]);
+
+    // HEADERS for GET /hello https
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true, .end_stream = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_dispatch = false;
+    var saw_settings_ack = false;
+    for (intents) |it| {
+        switch (it) {
+            .dispatch_request => |d| {
+                saw_dispatch = true;
+                try std.testing.expectEqualStrings("/hello", d.path);
+            },
+            .outbound_frame => |f| {
+                if (f.typ == .settings and f.payload.len >= 5 and f.payload[4] == 1) saw_settings_ack = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_dispatch);
+    try std.testing.expect(saw_settings_ack);
+}
+
+test "RST_STREAM on a stream the server already closed is tolerated (RFC 9113 5.1)" {
+    // A peer may send RST_STREAM before it has learned the stream closed: the
+    // reset and the server's END_STREAM cross on the wire. RFC 9113 section 5.1
+    // requires an endpoint to tolerate that on a CLOSED stream — only an IDLE
+    // stream, one never opened, is a connection error.
+    //
+    // Treating the crossing case as a connection error kills every other stream
+    // on the connection, and it happens whenever a browser cancels a fetch just
+    // as the response completes.
+    const gpa = std.testing.allocator;
+
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(gpa, sbuf[0..sn]);
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(gpa, &req_fields);
+    defer gpa.free(block);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    (frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true, .end_stream = true },
+        .stream_id = 1,
+    }).encode(&hdr_buf);
+    try wire.appendSlice(gpa, &hdr_buf);
+    try wire.appendSlice(gpa, block);
+
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    // The server completes the response, which closes stream 1 and drops it
+    // from the live map.
+    try session.applyCommand(.{ .respond_headers = .{
+        .ticket = .none,
+        .stream_id = 1,
+        .status = 200,
+        .headers = &.{},
+        .end_stream = true,
+    } });
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+    try std.testing.expect(session.streams.get(1) == null);
+    try std.testing.expect(session.terminal == .none);
+
+    // Now the peer's in-flight RST arrives for that closed stream.
+    var rst: [13]u8 = undefined;
+    const rn = try frame.Serializer.rstStream(&rst, 1, .cancel);
+    try session.ingest(rst[0..rn]);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    // It must be ignored. The connection carries other streams.
+    try std.testing.expect(session.terminal == .none);
+}
+
+test "RST_STREAM on a never-opened stream is still a connection error" {
+    // The other half of RFC 9113 section 5.1: an IDLE stream has no state to
+    // reset, so a reset for one is a protocol violation. Without this check,
+    // tolerating the closed-stream case would also accept a malformed peer.
+    const gpa = std.testing.allocator;
+
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(gpa, sbuf[0..sn]);
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var rst: [13]u8 = undefined;
+    const rn = try frame.Serializer.rstStream(&rst, 99, .cancel);
+    try session.ingest(rst[0..rn]);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    try std.testing.expect(session.terminal == .goaway);
+}
+
+test "WINDOW_UPDATE on a stream the server already closed is tolerated (RFC 9113 6.9)" {
+    // The exact companion of the RST_STREAM case, and RFC 9113 section 6.9 is
+    // explicit about it: "A receiver MUST NOT treat this as an error" when a
+    // WINDOW_UPDATE arrives for a stream that has already ended, because the
+    // peer sent the credit before it processed the frame closing the stream.
+    //
+    // This is the ordinary flow-control conversation, not an edge case: a
+    // client grants credit for the DATA it just received while the server is
+    // finishing the body. Failing the connection here kills every other stream
+    // on it.
+    const gpa = std.testing.allocator;
+
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(gpa, sbuf[0..sn]);
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(gpa, &req_fields);
+    defer gpa.free(block);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    (frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true, .end_stream = true },
+        .stream_id = 1,
+    }).encode(&hdr_buf);
+    try wire.appendSlice(gpa, &hdr_buf);
+    try wire.appendSlice(gpa, block);
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    try session.applyCommand(.{ .respond_headers = .{
+        .ticket = .none,
+        .stream_id = 1,
+        .status = 200,
+        .headers = &.{},
+        .end_stream = true,
+    } });
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+    try std.testing.expect(session.streams.get(1) == null);
+
+    // The peer's in-flight credit for the stream that just ended.
+    var wu: [13]u8 = undefined;
+    const wn = try frame.Serializer.windowUpdate(&wu, 1, 4096);
+    try session.ingest(wu[0..wn]);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    try std.testing.expect(session.terminal == .none);
+}
+
+test "WINDOW_UPDATE on a never-opened stream is still a connection error" {
+    const gpa = std.testing.allocator;
+
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(gpa, sbuf[0..sn]);
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wu: [13]u8 = undefined;
+    const wn = try frame.Serializer.windowUpdate(&wu, 77, 4096);
+    try session.ingest(wu[0..wn]);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    try std.testing.expect(session.terminal == .goaway);
+}
+
+test "DATA on a closed stream is a STREAM error, not a connection error (RFC 9113 6.1)" {
+    // Reachable whenever the server ends a stream while the client is still
+    // uploading: an abort, a slow-consumer reset, or a handler that responds
+    // early. RFC 9113 section 6.1 makes DATA for a non-open stream a STREAM
+    // error of type STREAM_CLOSED. Killing the connection instead takes every
+    // other stream with it.
+    //
+    // The connection flow-control window must still be debited either way
+    // (section 6.9.1), or the two sides disagree about credit for the rest of
+    // the connection.
+    const gpa = std.testing.allocator;
+
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try wire.appendSlice(gpa, sbuf[0..sn]);
+
+    // Open stream 1 WITHOUT end_stream: the client intends to send a body.
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/upload" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(gpa, &req_fields);
+    defer gpa.free(block);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    (frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true },
+        .stream_id = 1,
+    }).encode(&hdr_buf);
+    try wire.appendSlice(gpa, &hdr_buf);
+    try wire.appendSlice(gpa, block);
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    // The server resets the stream — an abort, or a slow-consumer kill.
+    try session.applyCommand(.{ .reset_stream = .{ .stream_id = 1, .code = .cancel } });
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+    try std.testing.expect(session.streams.get(1) == null);
+    try std.testing.expect(session.terminal == .none);
+
+    // The client's in-flight body arrives for the stream that just died.
+    const conn_before = session.windows.conn_recv;
+    var data_hdr: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const body = "hello body";
+    (frame.FrameHeader{
+        .length = body.len,
+        .type = .data,
+        .flags = .{},
+        .stream_id = 1,
+    }).encode(&data_hdr);
+    var data_wire: std.ArrayList(u8) = .empty;
+    defer data_wire.deinit(gpa);
+    try data_wire.appendSlice(gpa, &data_hdr);
+    try data_wire.appendSlice(gpa, body);
+    try session.ingest(data_wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    // The connection survives, and the credit was accounted for.
+    try std.testing.expect(session.terminal == .none);
+    try std.testing.expect(session.windows.conn_recv < conn_before);
+}
+
+test "regression: idle DATA is connection PROTOCOL_ERROR" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    // DATA on stream 1 while idle
+    var dbuf: [frame.FRAME_HEADER_LEN + 1]u8 = undefined;
+    const fh = frame.FrameHeader{ .length = 1, .type = .data, .flags = .{}, .stream_id = 1 };
+    fh.encode(dbuf[0..frame.FRAME_HEADER_LEN]);
+    dbuf[frame.FRAME_HEADER_LEN] = 'x';
+    try wire.appendSlice(std.testing.allocator, &dbuf);
+    try session.ingest(wire.items);
+    try std.testing.expect(session.terminal == .goaway);
+    if (session.terminal == .goaway) {
+        try std.testing.expectEqual(frame.ErrorCode.protocol_error, session.terminal.goaway.code);
+    }
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+}
+
+test "regression: path query limit+1 yields early 414" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var long_q: [16 * 1024 + 1]u8 = undefined;
+    @memset(&long_q, 'a');
+    var path_buf: [16 * 1024 + 20]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/x?{s}", .{long_q[0..]});
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = path },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+
+    // Split oversized block across HEADERS + CONTINUATION (max frame 16KiB).
+    const first_len = @min(block.len, 16 * 1024);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(first_len),
+        .type = .headers,
+        .flags = .{ .end_headers = first_len == block.len, .end_stream = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block[0..first_len]);
+    var off = first_len;
+    while (off < block.len) {
+        const take = @min(block.len - off, 16 * 1024);
+        const ch = frame.FrameHeader{
+            .length = @intCast(take),
+            .type = .continuation,
+            .flags = .{ .end_headers = off + take == block.len },
+            .stream_id = 1,
+        };
+        ch.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block[off .. off + take]);
+        off += take;
+    }
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_414 = false;
+    for (intents) |it| switch (it) {
+        .early_reject => |e| {
+            if (e.status == 414) saw_414 = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_414);
+    try std.testing.expect(session.terminal == .none);
+}
+
+test "regression: body limit+1 yields early 413 not dispatch" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/x" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+
+    // Multiple DATA frames totaling 256KiB+1 with final END_STREAM
+    var remaining: usize = 256 * 1024 + 1;
+    while (remaining > 0) {
+        const take = @min(remaining, 16 * 1024);
+        remaining -= take;
+        var data = try std.testing.allocator.alloc(u8, frame.FRAME_HEADER_LEN + take);
+        defer std.testing.allocator.free(data);
+        const dh = frame.FrameHeader{
+            .length = @intCast(take),
+            .type = .data,
+            .flags = .{ .end_stream = remaining == 0 },
+            .stream_id = 1,
+        };
+        dh.encode(data[0..frame.FRAME_HEADER_LEN]);
+        @memset(data[frame.FRAME_HEADER_LEN..], 'b');
+        try wire.appendSlice(std.testing.allocator, data);
+    }
+
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_413 = false;
+    var saw_dispatch = false;
+    for (intents) |it| switch (it) {
+        .early_reject => |e| {
+            if (e.status == 413) saw_413 = true;
+        },
+        .dispatch_request => saw_dispatch = true,
+        else => {},
+    };
+    try std.testing.expect(saw_413);
+    try std.testing.expect(!saw_dispatch);
+}
+
+test "regression: route body cap 413s H2 DATA without retaining overflow" {
+    const cap: usize = 16 * 1024;
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    const Hooks = struct {
+        fn admit(_: *anyopaque) bool {
+            return true;
+        }
+        fn release(_: *anyopaque) void {}
+        fn bodyCap(_: *anyopaque, _: []const u8, _: []const u8) usize {
+            return cap;
+        }
+    };
+    var dummy: u8 = 0;
+    session.stream_hooks = .{
+        .ctx = &dummy,
+        .tryAdmit = Hooks.admit,
+        .onRelease = Hooks.release,
+        .requestBodyCap = Hooks.bodyCap,
+    };
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/v1/auth/apple/native" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+
+    {
+        var data = try std.testing.allocator.alloc(u8, frame.FRAME_HEADER_LEN + cap);
+        defer std.testing.allocator.free(data);
+        const dh = frame.FrameHeader{
+            .length = @intCast(cap),
+            .type = .data,
+            .flags = .{},
+            .stream_id = 1,
+        };
+        dh.encode(data[0..frame.FRAME_HEADER_LEN]);
+        @memset(data[frame.FRAME_HEADER_LEN..], 'x');
+        try wire.appendSlice(std.testing.allocator, data);
+    }
+    {
+        var data: [frame.FRAME_HEADER_LEN + 1]u8 = undefined;
+        const dh = frame.FrameHeader{
+            .length = 1,
+            .type = .data,
+            .flags = .{ .end_stream = true },
+            .stream_id = 1,
+        };
+        dh.encode(data[0..frame.FRAME_HEADER_LEN]);
+        data[frame.FRAME_HEADER_LEN] = 'y';
+        try wire.appendSlice(std.testing.allocator, &data);
+    }
+
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_413 = false;
+    var saw_dispatch = false;
+    for (intents) |it| switch (it) {
+        .early_reject => |e| {
+            if (e.status == 413) saw_413 = true;
+        },
+        .dispatch_request => |d| {
+            saw_dispatch = true;
+            try std.testing.expect(d.body.len <= cap);
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_413);
+    try std.testing.expect(!saw_dispatch);
+}
+
+test "regression: half-closed-remote HEADERS is STREAM_CLOSED" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true, .end_stream = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+    try session.ingest(wire.items);
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    // Second HEADERS on half-closed-remote
+    try wire.resize(std.testing.allocator, 0);
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_rst = false;
+    for (intents) |it| switch (it) {
+        .stream_reset => |r| {
+            if (r.code == .stream_closed) saw_rst = true;
+        },
+        .outbound_frame => |f| {
+            if (f.typ == .rst_stream) saw_rst = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_rst);
+}
+
+test "regression: 414 immediate without remote END_STREAM" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    var long_q: [16 * 1024 + 1]u8 = undefined;
+    @memset(&long_q, 'q');
+    var path_buf: [16 * 1024 + 20]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/x?{s}", .{long_q[0..]});
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = path },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    const first_len = @min(block.len, 16 * 1024);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    // No END_STREAM on initial headers.
+    const fh = frame.FrameHeader{
+        .length = @intCast(first_len),
+        .type = .headers,
+        .flags = .{ .end_headers = first_len == block.len, .end_stream = false },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block[0..first_len]);
+    var off = first_len;
+    while (off < block.len) {
+        const take = @min(block.len - off, 16 * 1024);
+        const ch = frame.FrameHeader{
+            .length = @intCast(take),
+            .type = .continuation,
+            .flags = .{ .end_headers = off + take == block.len },
+            .stream_id = 1,
+        };
+        ch.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block[off .. off + take]);
+        off += take;
+    }
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_414: usize = 0;
+    for (intents) |it| switch (it) {
+        .early_reject => |e| {
+            if (e.status == 414) saw_414 += 1;
+        },
+        .dispatch_request => try std.testing.expect(false),
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), saw_414);
+    try std.testing.expect(session.streams.getPtr(1).?.early_response_sent);
+}
+
+test "regression: 413 immediate on DATA byte before END_STREAM" {
+    var limits = limits_mod.Limits.defaults;
+    limits.request_body_bytes = 64;
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, limits);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/x" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+    // 65 bytes without END_STREAM → immediate 413
+    var data: [frame.FRAME_HEADER_LEN + 65]u8 = undefined;
+    const dh = frame.FrameHeader{ .length = 65, .type = .data, .flags = .{}, .stream_id = 1 };
+    dh.encode(data[0..frame.FRAME_HEADER_LEN]);
+    @memset(data[frame.FRAME_HEADER_LEN..], 'z');
+    try wire.appendSlice(std.testing.allocator, &data);
+    try session.ingest(wire.items);
+    const intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var saw_413: usize = 0;
+    for (intents) |it| switch (it) {
+        .early_reject => |e| {
+            if (e.status == 413) saw_413 += 1;
+        },
+        .dispatch_request => try std.testing.expect(false),
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), saw_413);
+}
+
+test "regression: early-reject stream ending in trailers still gets one response" {
+    var limits = limits_mod.Limits.defaults;
+    limits.request_body_bytes = 8;
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, limits);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/x" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = "content-length", .value = "100" }, // proves overflow → 413
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    try prefaceSettings(&wire);
+    var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+    const fh = frame.FrameHeader{
+        .length = @intCast(block.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true },
+        .stream_id = 1,
+    };
+    fh.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, block);
+    try session.ingest(wire.items);
+    var intents = session.drainIntents();
+    freeTestIntents(std.testing.allocator, intents);
+    try std.testing.expect(session.streams.getPtr(1).?.early_response_sent);
+
+    // Trailers with END_STREAM — must not emit a second response.
+    const trail = [_]hpack.HeaderField{.{ .name = "x-t", .value = "1" }};
+    const tblock = try hpack.Encoder.encode(std.testing.allocator, &trail);
+    defer std.testing.allocator.free(tblock);
+    try wire.resize(std.testing.allocator, 0);
+    const th = frame.FrameHeader{
+        .length = @intCast(tblock.len),
+        .type = .headers,
+        .flags = .{ .end_headers = true, .end_stream = true },
+        .stream_id = 1,
+    };
+    th.encode(&hdr_buf);
+    try wire.appendSlice(std.testing.allocator, &hdr_buf);
+    try wire.appendSlice(std.testing.allocator, tblock);
+    try session.ingest(wire.items);
+    intents = session.drainIntents();
+    defer freeTestIntents(std.testing.allocator, intents);
+    var early_count: usize = 0;
+    for (intents) |it| switch (it) {
+        .early_reject => early_count += 1,
+        .dispatch_request => try std.testing.expect(false),
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 0), early_count);
+}
+
+test "regression: >256 sequential streams reuse concurrency on same session" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var sid: u31 = 1;
+    var opened: usize = 0;
+    while (opened < 300) : (opened += 1) {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        if (opened == 0) try prefaceSettings(&wire);
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true, .end_stream = true },
+            .stream_id = sid,
+        };
+        fh.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block);
+        try session.ingest(wire.items);
+        const intents = session.drainIntents();
+        var respond_sid: ?u31 = null;
+        for (intents) |*it| {
+            switch (it.*) {
+                .dispatch_request => |d| {
+                    respond_sid = d.stream_id;
+                    hpack.HeaderField.freeOwnedSlice(std.testing.allocator, d.headers);
+                    std.testing.allocator.free(d.headers);
+                    hpack.HeaderField.freeOwnedSlice(std.testing.allocator, d.trailers);
+                    if (d.trailers.len != 0) std.testing.allocator.free(d.trailers);
+                    if (d.body.len != 0) std.testing.allocator.free(d.body);
+                },
+                .outbound_frame => |f| std.testing.allocator.free(f.payload),
+                else => {},
+            }
+        }
+        if (respond_sid) |rsid| {
+            session.applyCommand(.{ .respond_headers = .{
+                .ticket = .none,
+                .stream_id = rsid,
+                .status = 200,
+                .headers = &.{},
+                .end_stream = true,
+            } }) catch {};
+        }
+        freeTestIntents(std.testing.allocator, session.drainIntents());
+        try std.testing.expect(session.active_streams <= session.limits.max_streams_per_connection);
+        sid += 2;
+    }
+    try std.testing.expect(sid > 512);
+}
+
+test "raised request_body_bytes: 413 on content-length and on cap+1" {
+    const raised: usize = 2 * 1024 * 1024;
+    var limits = limits_mod.Limits.defaults;
+    limits.request_body_bytes = raised;
+
+    // Trigger A: content-length proves overflow before any DATA.
+    {
+        var session = try Session.init(std.testing.allocator, std.testing.allocator, limits);
+        defer session.deinit();
+        freeTestIntents(std.testing.allocator, session.drainIntents());
+        var cl_buf: [32]u8 = undefined;
+        const cl = try std.fmt.bufPrint(&cl_buf, "{d}", .{raised + 1});
+        const req_fields = [_]hpack.HeaderField{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = "/x" },
+            .{ .name = ":authority", .value = "localhost" },
+            .{ .name = "content-length", .value = cl },
+        };
+        const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+        defer std.testing.allocator.free(block);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        try prefaceSettings(&wire);
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true },
+            .stream_id = 1,
+        };
+        fh.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block);
+        try session.ingest(wire.items);
+        const intents = session.drainIntents();
+        defer freeTestIntents(std.testing.allocator, intents);
+        var saw_413 = false;
+        var saw_dispatch = false;
+        for (intents) |it| switch (it) {
+            .early_reject => |e| {
+                if (e.status == 413) saw_413 = true;
+            },
+            .dispatch_request => saw_dispatch = true,
+            else => {},
+        };
+        try std.testing.expect(saw_413);
+        try std.testing.expect(!saw_dispatch);
+    }
+
+    // Trigger B: no content-length; byte cap+1 on DATA emits 413 immediately.
+    {
+        var session = try Session.init(std.testing.allocator, std.testing.allocator, limits);
+        defer session.deinit();
+        freeTestIntents(std.testing.allocator, session.drainIntents());
+        const req_fields = [_]hpack.HeaderField{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = "/x" },
+            .{ .name = ":authority", .value = "localhost" },
+        };
+        const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+        defer std.testing.allocator.free(block);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        try prefaceSettings(&wire);
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true },
+            .stream_id = 1,
+        };
+        fh.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block);
+
+        var remaining: usize = raised + 1;
+        while (remaining > 0) {
+            const take = @min(remaining, 16 * 1024);
+            remaining -= take;
+            var data = try std.testing.allocator.alloc(u8, frame.FRAME_HEADER_LEN + take);
+            defer std.testing.allocator.free(data);
+            const dh = frame.FrameHeader{
+                .length = @intCast(take),
+                .type = .data,
+                .flags = .{ .end_stream = remaining == 0 },
+                .stream_id = 1,
+            };
+            dh.encode(data[0..frame.FRAME_HEADER_LEN]);
+            @memset(data[frame.FRAME_HEADER_LEN..], 'b');
+            try wire.appendSlice(std.testing.allocator, data);
+        }
+        try session.ingest(wire.items);
+        const intents = session.drainIntents();
+        defer freeTestIntents(std.testing.allocator, intents);
+        var saw_413 = false;
+        var saw_dispatch = false;
+        for (intents) |it| switch (it) {
+            .early_reject => |e| {
+                if (e.status == 413) saw_413 = true;
+            },
+            .dispatch_request => saw_dispatch = true,
+            else => {},
+        };
+        try std.testing.expect(saw_413);
+        try std.testing.expect(!saw_dispatch);
+    }
+}
+
+test "regression: stream map drops closed streams (bounded history)" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    // free intents
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(std.testing.allocator, &req_fields);
+    defer std.testing.allocator.free(block);
+
+    var sid: u31 = 1;
+    var n: usize = 0;
+    while (n < 2000) : (n += 1) {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        if (n == 0) {
+            try wire.appendSlice(std.testing.allocator, frame.CLIENT_PREFACE);
+            var sbuf: [9]u8 = undefined;
+            const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+            try wire.appendSlice(std.testing.allocator, sbuf[0..sn]);
+        }
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true, .end_stream = true },
+            .stream_id = sid,
+        };
+        fh.encode(&hdr_buf);
+        try wire.appendSlice(std.testing.allocator, &hdr_buf);
+        try wire.appendSlice(std.testing.allocator, block);
+        try session.ingest(wire.items);
+        const intents = session.drainIntents();
+        var respond_sid: ?u31 = null;
+        for (intents) |*it| {
+            switch (it.*) {
+                .dispatch_request => |d| {
+                    respond_sid = d.stream_id;
+                    hpack.HeaderField.freeOwnedSlice(std.testing.allocator, d.headers);
+                    std.testing.allocator.free(d.headers);
+                    hpack.HeaderField.freeOwnedSlice(std.testing.allocator, d.trailers);
+                    if (d.trailers.len != 0) std.testing.allocator.free(d.trailers);
+                    if (d.body.len != 0) std.testing.allocator.free(d.body);
+                },
+                .outbound_frame => |f| std.testing.allocator.free(f.payload),
+                else => {},
+            }
+        }
+        if (respond_sid) |rsid| {
+            session.applyCommand(.{ .respond_headers = .{
+                .ticket = .none,
+                .stream_id = rsid,
+                .status = 200,
+                .headers = &.{},
+                .end_stream = true,
+            } }) catch {};
+        }
+        freeTestIntents(std.testing.allocator, session.drainIntents());
+        try std.testing.expect(session.streams.count() <= session.limits.max_streams_per_connection);
+        try std.testing.expect(session.tombstones.items.len <= session.limits.stream_tombstones);
+        sid += 2;
+    }
+}
+
+test "rates: SETTINGS flood trips ENHANCE_YOUR_CALM" {
+    var session = try Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    defer session.deinit();
+    freeTestIntents(std.testing.allocator, session.drainIntents());
+    var rates: rates_mod.RateLimiter = .{};
+    // Tiny SETTINGS budget so a flood trips immediately.
+    rates.settings = .init(2, 0);
+    session.rate_limiter = &rates;
+    session.edge_now_ns = 1;
+
+    try session.ingest(frame.CLIENT_PREFACE);
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        var sbuf: [9]u8 = undefined;
+        const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+        try session.ingest(sbuf[0..sn]);
+        if (session.terminal != .none) break;
+    }
+    try std.testing.expect(session.terminal != .none);
+    switch (session.terminal) {
+        .goaway => |g| try std.testing.expectEqual(frame.ErrorCode.enhance_your_calm, g.code),
+        else => return error.ExpectedGoaway,
+    }
+    const intents = session.drainIntents();
+    for (intents) |*it| switch (it.*) {
+        .outbound_frame => |f| std.testing.allocator.free(f.payload),
+        else => {},
+    };
+    // intent_drain scratch — do not free slice
+}
+
+test "rates: completed HEADERS do not trip ENHANCE_YOUR_CALM" {
+    const gpa = std.testing.allocator;
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(gpa, session.drainIntents());
+    var rates: rates_mod.RateLimiter = .{};
+    session.rate_limiter = &rates;
+    session.edge_now_ns = 1;
+
+    try session.ingest(frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try session.ingest(sbuf[0..sn]);
+    freeTestIntents(gpa, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(gpa, &req_fields);
+    defer gpa.free(block);
+    // Many more HEADERS than the burst: a lifetime budget instead of a rate
+    // would GOAWAY here.
+    var i: u31 = 1;
+    while (i < 201) : (i += 2) {
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true, .end_stream = true },
+            .stream_id = i,
+        };
+        fh.encode(&hdr_buf);
+        var wire: [64]u8 = undefined;
+        @memcpy(wire[0..hdr_buf.len], &hdr_buf);
+        @memcpy(wire[hdr_buf.len..][0..block.len], block);
+        try session.ingest(wire[0 .. hdr_buf.len + block.len]);
+        freeTestIntents(gpa, session.drainIntents());
+        try std.testing.expectEqual(.none, session.terminal);
+    }
+}
+
+test "rates: RST flood trips ENHANCE_YOUR_CALM" {
+    const gpa = std.testing.allocator;
+    var session = try Session.init(gpa, gpa, .defaults);
+    defer session.deinit();
+    freeTestIntents(gpa, session.drainIntents());
+    var rates: rates_mod.RateLimiter = .{};
+    rates.rst = .init(2, 0);
+    session.rate_limiter = &rates;
+    session.edge_now_ns = 1;
+
+    try session.ingest(frame.CLIENT_PREFACE);
+    var sbuf: [9]u8 = undefined;
+    const sn = try frame.Serializer.settingsFrame(&sbuf, false, &.{});
+    try session.ingest(sbuf[0..sn]);
+    freeTestIntents(gpa, session.drainIntents());
+
+    const req_fields = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "localhost" },
+    };
+    const block = try hpack.Encoder.encode(gpa, &req_fields);
+    defer gpa.free(block);
+    var i: u31 = 1;
+    while (i < 11) : (i += 2) {
+        var hdr_buf: [frame.FRAME_HEADER_LEN]u8 = undefined;
+        const fh = frame.FrameHeader{
+            .length = @intCast(block.len),
+            .type = .headers,
+            .flags = .{ .end_headers = true },
+            .stream_id = i,
+        };
+        fh.encode(&hdr_buf);
+        var wire: [64]u8 = undefined;
+        @memcpy(wire[0..hdr_buf.len], &hdr_buf);
+        @memcpy(wire[hdr_buf.len..][0..block.len], block);
+        try session.ingest(wire[0 .. hdr_buf.len + block.len]);
+        freeTestIntents(gpa, session.drainIntents());
+        var rst: [13]u8 = undefined;
+        const rn = try frame.Serializer.rstStream(&rst, i, .cancel);
+        try session.ingest(rst[0..rn]);
+        freeTestIntents(gpa, session.drainIntents());
+        if (session.terminal != .none) break;
+    }
+    try std.testing.expect(session.terminal != .none);
+    switch (session.terminal) {
+        .goaway => |g| try std.testing.expectEqual(frame.ErrorCode.enhance_your_calm, g.code),
+        else => return error.ExpectedGoaway,
+    }
+}

@@ -270,11 +270,11 @@ and after the burst. Success is a JSON result with `"pass":true`,
 ## HPACK oracle
 
 ```sh
-cd tools/hpack-oracle && go run . > ../../tests/go_huffman_bytes.txt
+cd tools/hpack-oracle && go run . > ../../src/core/go_huffman_bytes.txt
 ```
 
-This regenerates `tests/go_huffman_bytes.txt` from Go `x/net/http2/hpack`;
-`tests/interop.zig` decodes every generated single-byte encoding.
+This regenerates `src/core/go_huffman_bytes.txt` from Go `x/net/http2/hpack`;
+a test in `src/core/hpack.zig` decodes every generated single-byte encoding.
 
 ## Fuzz
 
