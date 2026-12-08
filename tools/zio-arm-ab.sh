@@ -31,7 +31,7 @@
 # nachos runs the io_uring backend; the laptop runs kqueue. The CompletionQueue
 # path #709 rewrites is backend-specific. nachos cannot build (toolchain drift,
 # t-880), so arms are cross-built here as static x86_64-linux-musl binaries and
-# shipped, as tools/cq-nachos-ab.sh does.
+# shipped.
 #
 # # The two phases, and why the second needs its own denominator
 #
@@ -410,8 +410,7 @@ stop_srv() { kill $SRV_PID 2>/dev/null; wait $SRV_PID 2>/dev/null; }
 # runs the same n rotations backwards, and so on. Over 2n rounds every ordered
 # pair then runs n times each way and every arm sits in every slot twice.
 # (Reversing on even rounds instead is balanced only for odd n: for even n,
-# forward rounds always get even rotations. That version ran one session,
-# captures/zio-openloop-0299e57/balanced-rows.txt.) Two arms need no
+# forward rounds always get even rotations.) Two arms need no
 # reversal: rotating by one already swaps them.
 rotate() {
   R=$1; LIST=${2:-$ARMS}; set -- $LIST; n=$#; k=$(( (R - 1) % n )); i=0; ORDER=""

@@ -62,7 +62,7 @@ callers. Read, in this order:
 - **Limits**: new declared terms `h1_head_bytes` (default 16 KiB) and any
   other h1 buffer, included in `resourceUpperBound`. Body accounting reuses
   `request_bytes_per_connection`.
-- **Gate**: `tools/h1-smoke.sh` plus a `./zb build h1-smoke` step, added to
+- **Gate**: a `./zb build h1-smoke` step, added to
   `ci` (§10).
 
 Out of scope: chunked request decoding, trailers, pipelined concurrency,
@@ -316,7 +316,7 @@ fixture before you proceed.
 ## 10. Gates and the smoke script
 
 - Unit and battery: under `zig build test` via `tests/h1_battery.zig`.
-- `tools/h1-smoke.sh` + `./zb build h1-smoke`, added to `ci`. The oracle is
+- `./zb build h1-smoke`, added to `ci`. The oracle is
   curl, because it shares no code with this stack:
   - `curl --http1.1` against the `tls` endpoint (forces the ALPN fallback).
   - `curl` against the `h1c` endpoint.

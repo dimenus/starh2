@@ -76,13 +76,6 @@ pub const ChannelMutation = enum {
 
 pub var test_channel_mutation: ChannelMutation = .none;
 
-/// Conformance/smoke process: `STARH2_H1_MUTATION=m2` omits the last chunk.
-pub fn applyTestMutationFromEnv() void {
-    const raw = std.c.getenv("STARH2_H1_MUTATION") orelse return;
-    const v = std.mem.span(raw);
-    if (std.mem.eql(u8, v, "m2")) test_channel_mutation = .m2_no_chunk_end;
-}
-
 /// After connection setup, a counting GPA should see this stay flat for a
 /// request whose head fits `h1_head_bytes` (I4). Tests snapshot it.
 pub var test_gpa_allocs: std.atomic.Value(usize) = .init(0);

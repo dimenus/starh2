@@ -1,6 +1,6 @@
 //! DST harness for zio CQ / select / timer (t-1166).
 //!
-//! Builds zio with `-Dsim=true`. Does not replace `tools/zio-pin-gate`.
+//! Builds zio with `-Dsim=true`.
 //!
 //!   ./zb build run -- --d1 --d2 --d4 --d5
 //!   ./zb build run -Dsim-mutant=arm_timer_stale -- --arm-mutant

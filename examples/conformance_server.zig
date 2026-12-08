@@ -209,8 +209,6 @@ fn serveMain(rt: *zio.Runtime, gpa: std.mem.Allocator, process_args: std.process
     const args = try parseArgs(gpa, process_args);
     const addr = try starh2.EndpointAddress.parseIp4(args.host, args.port);
 
-    starh2.edge.h1.applyTestMutationFromEnv();
-
     const routes = [_]starh2.Route{
         .{ .method = .GET, .path = "/hello", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = helloHandler } } },
         .{ .method = .POST, .path = "/echo", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = echoHandler } } },

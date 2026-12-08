@@ -10,7 +10,7 @@
 # that git tracks, plus every untracked one that .gitignore does not exclude,
 # so a new file counts before its first commit. .gitignore is the one place
 # that says what is not ours: zig-pkg/ (vendored dependencies), the build
-# caches, the install prefixes, captures and the review-recall corpus are all
+# caches and the install prefixes are all
 # excluded there, at any depth. A file deleted from the working tree but still
 # in the index is left out.
 #

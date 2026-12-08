@@ -1,1 +1,0 @@
-parsed 3 findings, 6 files_read, network_used=False

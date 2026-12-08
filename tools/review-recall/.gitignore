@@ -1,8 +1,0 @@
-# The corpus is derived: corpus.sh rebuilds it from ~/Source/oss/zio, so it
-# is not committed. runs/ IS committed: an arm's raw output is evidence of a
-# stochastic system and cannot be re-observed, unlike the recall number,
-# which score.py re-derives from it on demand.
-corpus/
-*.log
-*.pid
-__pycache__/

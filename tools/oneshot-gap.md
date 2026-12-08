@@ -421,5 +421,5 @@ ingest+HPACK+Session ≥ 1 µs/req or 15% CPU. Sol Extra High picked A on
 those terms.
 
 Do not drop scheduler pending without RST-on-wire or fail-close. That
-is the TLS stall in `TLS_STALL_BRIEF.md` / `57359b7`, a different
+is the TLS stall fixed in `57359b7`, a different
 defect. `not-started` (`started < total`) is t-761, also different.

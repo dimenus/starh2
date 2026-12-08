@@ -39,9 +39,7 @@ pub const Balancer = struct {
 
     /// How `reserve` orders executors. Lowest wins; ties go to the lower
     /// index. `sum` is the default: it is the only rank that passes both
-    /// gates in tests/balance.zig, and in the nachos rank A/B
-    /// (captures/placement-followup/rank-ab-summary.md) it matched or beat
-    /// the other two in every mixed shape. The other two stay selectable for
+    /// gates in tests/balance.zig. The other two stay selectable for
     /// measurement. Each has a known failure:
     /// - `connections_first`: (connections, handlers). A connection with 250
     ///   SSE handlers counts as 1, so an executor holding one heavy connection

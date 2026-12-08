@@ -1,6 +1,6 @@
 # Grader / interop commands (local)
 
-Dependency pins live in `build.zig.zon`, with a comment above each pin that says what it is. `tools/zio-dst/build.zig.zon` repeats the zio pin; `./zb build zio-pin-match` (in `ci`) fails when the two differ. Held-out seeds stay outside this repo (`tools/held-out/README.md`).
+Dependency pins live in `build.zig.zon`, with a comment above each pin that says what it is. `tools/zio-dst/build.zig.zon` repeats the zio pin; `./zb build zio-pin-match` (in `ci`) fails when the two differ.
 
 ## Build / unit
 
@@ -186,10 +186,6 @@ script exits 9 if that ratio exceeds 0.4 (one record per response again).
 h2c concatenates the same drain-turn into one write chunk. Concat itself is
 a few nanoseconds; the TLS residue is Connection lifecycle (actor + pumps +
 receipts). Protocol: `tools/oneshot-gap.md`.
-
-The 30s TLS stall (DATA left in FairScheduler after a RST tombstone) is a
-different defect. Method: `TLS_STALL_BRIEF.md`. It landed in `57359b7`.
-`not-started` (`started < total`) is t-761.
 
 ## Linux host builds: pass an explicit -Dtarget
 

@@ -1,16 +1,13 @@
 # starh2 hardening: no client and no broken route can starve the server
 
 Task t-3759 (widens t-3737). Status: DESIGN v3, after two panel rounds (Opus,
-Fable, gpt-6-astra). Round-1 and round-2 reviews: `tools/t3759-panel/`
-(astra's in files; the Opus and Fable reviews are summarised in the v2 and v3
-commit messages). Ryan's decisions are at the end. Nothing here is built
+Fable, gpt-6-astra). The reviews are summarised in the v2 and v3 commit
+messages; astra's files were deleted with the other briefs. Ryan's decisions are at the end. Nothing here is built
 except the t-3737 spike (`839dd69`).
 
-Evidence:
-
-- Resource inventory at `839dd69`, file:line and arithmetic: `tools/t3759-inventory.md`
-- What Envoy, nginx, HAProxy, h2o, Go, hyper, Kestrel, Pingora do, with
-  sources: `tools/t3759-research.md`
+Evidence (the resource inventory at `839dd69` and the survey of Envoy, nginx,
+HAProxy, h2o, Go, hyper, Kestrel and Pingora) was in `tools/t3759-*.md`, deleted
+with the other briefs; read them at that commit.
 
 ## Premises (settled)
 
