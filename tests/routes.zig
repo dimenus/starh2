@@ -25,10 +25,10 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const accounts = starh2.edge.accounts;
-const proxy = starh2.edge.proxy_protocol;
-const hpack = starh2.core.hpack;
-const frame = starh2.core.frame;
+const accounts = starh2.internal.edge.accounts;
+const proxy = starh2.internal.edge.proxy_protocol;
+const hpack = starh2.internal.core.hpack;
+const frame = starh2.internal.core.frame;
 const Wire = wire_client.Wire;
 const Peer = starh2.Peer;
 

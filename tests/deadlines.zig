@@ -7,7 +7,7 @@ const h2c = @import("starh2_h2_client");
 const support = @import("support.zig");
 
 const dummy: u8 = 0;
-const frame = starh2.core.frame;
+const frame = starh2.internal.core.frame;
 
 const token_t1 = "data: token-t1\n\n";
 const token_early = "data: token-early\n\n";
@@ -245,7 +245,7 @@ test "T2: two deadlines keep order; RST of one does not strand the other" {
 
 test "T3: terminal during waitUntil returns exact error and frees the heap" {
     t3_err.store(0, .release);
-    starh2.edge.connection.test_deadline_waits.store(0, .release);
+    starh2.internal.edge.connection.test_deadline_waits.store(0, .release);
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{
         .executors = .exact(2),
@@ -279,15 +279,15 @@ test "T3: terminal during waitUntil returns exact error and frees the heap" {
                     // on the Mac once the server had a once-a-second task).
                     var waited: u64 = 0;
                     while (waited < 2000) : (waited += 10) {
-                        if (starh2.edge.connection.test_deadline_waits.load(.acquire) >= 1) break;
+                        if (starh2.internal.edge.connection.test_deadline_waits.load(.acquire) >= 1) break;
                         const n = stream.read(&buf, .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
                             error.Timeout => 0,
                             else => return err,
                         };
                         if (n > 0) try cap.ingest(buf[0..n]);
                     }
-                    try std.testing.expect(starh2.edge.connection.test_observed_live_handlers.load(.acquire) >= 1);
-                    try std.testing.expect(starh2.edge.connection.test_deadline_waits.load(.acquire) >= 1);
+                    try std.testing.expect(starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire) >= 1);
+                    try std.testing.expect(starh2.internal.edge.connection.test_deadline_waits.load(.acquire) >= 1);
 
                     var rst: [13]u8 = undefined;
                     const rn = try frame.Serializer.rstStream(&rst, 1, .cancel);
@@ -296,8 +296,8 @@ test "T3: terminal during waitUntil returns exact error and frees the heap" {
                     waited = 0;
                     while (waited < 3000) : (waited += 10) {
                         if (t3_err.load(.acquire) != 0 and
-                            starh2.edge.connection.test_observed_live_handlers.load(.acquire) == 0 and
-                            starh2.edge.connection.test_deadline_waits.load(.acquire) == 0)
+                            starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire) == 0 and
+                            starh2.internal.edge.connection.test_deadline_waits.load(.acquire) == 0)
                             break;
                         const n = stream.read(&buf, .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
                             error.Timeout => 0,
@@ -306,8 +306,8 @@ test "T3: terminal during waitUntil returns exact error and frees the heap" {
                         if (n > 0) try cap.ingest(buf[0..n]);
                     }
                     try std.testing.expectEqual(@as(u8, 3), t3_err.load(.acquire));
-                    try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_observed_live_handlers.load(.acquire));
-                    try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_deadline_waits.load(.acquire));
+                    try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire));
+                    try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_deadline_waits.load(.acquire));
                     try std.testing.expectEqual(@as(usize, 0), server.accounting.active_streams.load(.acquire));
                 }
             }.go);
@@ -549,7 +549,7 @@ fn sseLateWrite(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
     // in its select, so the only way it can learn of the write below is a
     // wake. Twice, 50 ms apart, so a turn that is merely passing through the
     // select does not count.
-    const conn_mod = starh2.edge.connection;
+    const conn_mod = starh2.internal.edge.connection;
     if (comptime @TypeOf(conn_mod.test_actors_in_select) != void) {
         const give_up = t4NowNs(resp.io) + 5 * std.time.ns_per_s;
         while (true) {

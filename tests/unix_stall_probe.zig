@@ -25,7 +25,7 @@ const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
+const frame = starh2.internal.core.frame;
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
 const nowNs = support.nowNs;
@@ -137,7 +137,7 @@ fn clientRun(c: *Client) !void {
             try w.send(&ping);
             next_ping = nowNs() + 50 * std.time.ns_per_ms;
         }
-        starh2.test_sleep.threadSleepMs(5);
+        starh2.internal.test_sleep.threadSleepMs(5);
     }
     // Read until the server closes.
     var cancelled = false;

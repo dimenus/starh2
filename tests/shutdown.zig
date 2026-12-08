@@ -96,15 +96,15 @@ const Client = struct {
                     error.Deadline, error.WouldBlock => continue,
                     else => return,
                 } orelse return;
-                if (s.ftype == @backingInt(starh2.core.frame.FrameType.ping) and s.flags & 1 == 0) {
+                if (s.ftype == @backingInt(starh2.internal.core.frame.FrameType.ping) and s.flags & 1 == 0) {
                     var ping: [17]u8 = undefined;
-                    (starh2.core.frame.FrameHeader{ .length = 8, .type = .ping, .flags = .{ .end_stream = true }, .stream_id = 0 }).encode(ping[0..9]);
+                    (starh2.internal.core.frame.FrameHeader{ .length = 8, .type = .ping, .flags = .{ .end_stream = true }, .stream_id = 0 }).encode(ping[0..9]);
                     @memcpy(ping[9..], w.last_payload.items[0..8]);
                     w.send(&ping) catch return;
                 }
                 continue;
             }
-            starh2.test_sleep.threadSleepMs(5);
+            starh2.internal.test_sleep.threadSleepMs(5);
         }
     }
 };
@@ -191,7 +191,7 @@ fn openRetry(gpa: std.mem.Allocator, port: u16) !*Wire {
         return Wire.open(gpa, .h2c, port) catch |err| switch (err) {
             error.Connect => {
                 if (nowNs() >= deadline) return err;
-                starh2.test_sleep.threadSleepMs(2);
+                starh2.internal.test_sleep.threadSleepMs(2);
                 continue;
             },
             else => return err,
@@ -294,7 +294,7 @@ test "shutdown: an HTTP/1.1 handler cancelled at shutdown is reported then, not 
 /// accept loop of endpoint 1 fails to spawn (a test hook: nothing else can
 /// make a spawn fail) once the handler on endpoint 0 runs.
 fn runStartupFailure(rt: *zio.Runtime, gpa: std.mem.Allocator, h1: bool) !void {
-    const server_mod = starh2.edge.server;
+    const server_mod = starh2.internal.edge.server;
     // Endpoint 0's port is the test's own: the server is held before it
     // listens, so its `local_addrs` are never published to this task
     // (`wire_client.freeLoopbackPort`).

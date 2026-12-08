@@ -22,7 +22,7 @@ const h2c = @import("starh2_h2_client");
 const tls = @import("tls");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
+const frame = starh2.internal.core.frame;
 
 const connections_per_shape = 24;
 const stream_limit = 2;
@@ -293,21 +293,21 @@ fn runShape(rt: *zio.Runtime, gpa: std.mem.Allocator, shape: Shape) !void {
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
 
-    const checks_before = starh2.edge.connection.test_preface_checks.load(.acquire);
-    const leftover_before = starh2.edge.connection.test_tls_leftover_connections.load(.acquire);
+    const checks_before = starh2.internal.edge.connection.test_preface_checks.load(.acquire);
+    const leftover_before = starh2.internal.edge.connection.test_tls_leftover_connections.load(.acquire);
     var result: ClientResult = .{};
     const t = try std.Thread.spawn(.{}, clientMain, .{ server.localAddress(0).getPort(), gpa, shape, &result });
     // Wait inside zio so this executor keeps serving the connections.
     while (!result.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (result.err) |err| return err;
     try std.testing.expectEqual(@as(usize, connections_per_shape), result.ok_n);
     // Every connection's first wire handoff went through the first-frame check.
-    const checks = starh2.edge.connection.test_preface_checks.load(.acquire) - checks_before;
+    const checks = starh2.internal.edge.connection.test_preface_checks.load(.acquire) - checks_before;
     try std.testing.expectEqual(@as(usize, connections_per_shape), checks);
     // Every connection started with handshake leftover plaintext, so the test
     // reached the path under test and not a later read.
-    const leftovers = starh2.edge.connection.test_tls_leftover_connections.load(.acquire) - leftover_before;
+    const leftovers = starh2.internal.edge.connection.test_tls_leftover_connections.load(.acquire) - leftover_before;
     try std.testing.expectEqual(@as(usize, connections_per_shape), leftovers);
 }
 

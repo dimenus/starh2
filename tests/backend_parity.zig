@@ -44,9 +44,9 @@ fn readUntilBody(reader: *std.Io.net.Stream.Reader, elapsed_limit_ns: u64) !void
 }
 
 fn runRealH2(io: std.Io, gpa: std.mem.Allocator, wakeup_gate: bool) !void {
-    starh2.edge.connection.test_observed_sched_emits.store(0, .release);
-    starh2.edge.connection.test_wire_sends.store(0, .release);
-    starh2.edge.connection.test_observed_inline_jobs.store(0, .release);
+    starh2.internal.edge.connection.test_observed_sched_emits.store(0, .release);
+    starh2.internal.edge.connection.test_wire_sends.store(0, .release);
+    starh2.internal.edge.connection.test_observed_inline_jobs.store(0, .release);
     const listen_addr = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const routes = [_]starh2.Route{.{
         .method = .GET,
@@ -78,22 +78,22 @@ fn runRealH2(io: std.Io, gpa: std.mem.Allocator, wakeup_gate: bool) !void {
     var writer = stream.writer(io, &write_buffer);
 
     if (wakeup_gate) {
-        starh2.edge.connection.test_actor_waiting.reset();
-        starh2.edge.connection.test_release_actor_wait.reset();
-        starh2.edge.connection.test_hold_before_actor_wait.store(true, .release);
-        starh2.edge.connection.test_polling_canary_tick_ns.store(std.time.ns_per_s, .release);
-        defer starh2.edge.connection.test_polling_canary_tick_ns.store(0, .release);
+        starh2.internal.edge.connection.test_actor_waiting.reset();
+        starh2.internal.edge.connection.test_release_actor_wait.reset();
+        starh2.internal.edge.connection.test_hold_before_actor_wait.store(true, .release);
+        starh2.internal.edge.connection.test_polling_canary_tick_ns.store(std.time.ns_per_s, .release);
+        defer starh2.internal.edge.connection.test_polling_canary_tick_ns.store(0, .release);
 
         var preface = try h2c.buildClientPrefaceAndSettings(gpa);
         defer preface.deinit(gpa);
         try writer.interface.writeAll(preface.items);
         try writer.interface.flush();
-        starh2.edge.connection.test_actor_waiting.waitTimeout(.fromNanoseconds(2 * std.time.ns_per_s)) catch |err| {
+        starh2.internal.edge.connection.test_actor_waiting.waitTimeout(.fromNanoseconds(2 * std.time.ns_per_s)) catch |err| {
             std.debug.print("wakeup setup failed: active={d} boot={} sends={d} live={d}\n", .{
                 server.active_connections.load(.acquire),
-                starh2.edge.connection.test_boot_ready.load(.acquire),
-                starh2.edge.connection.test_wire_sends.load(.acquire),
-                starh2.edge.connection.test_observed_live_handlers.load(.acquire),
+                starh2.internal.edge.connection.test_boot_ready.load(.acquire),
+                starh2.internal.edge.connection.test_wire_sends.load(.acquire),
+                starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire),
             });
             return err;
         };
@@ -102,7 +102,7 @@ fn runRealH2(io: std.Io, gpa: std.mem.Allocator, wakeup_gate: bool) !void {
         defer headers.deinit(gpa);
         try h2c.appendHeaders(gpa, &headers, 1, "/parity", true);
         const started = std.Io.Clock.awake.now(io).nanoseconds;
-        starh2.edge.connection.test_release_actor_wait.set();
+        starh2.internal.edge.connection.test_release_actor_wait.set();
         try writer.interface.writeAll(headers.items);
         try writer.interface.flush();
         try readUntilBody(&reader, 250 * std.time.ns_per_ms);
@@ -116,16 +116,16 @@ fn runRealH2(io: std.Io, gpa: std.mem.Allocator, wakeup_gate: bool) !void {
         readUntilBody(&reader, 2 * std.time.ns_per_s) catch |err| {
             std.debug.print("parity read failed: active={d} boot={} sends={d} sched={d} live={d} writer_fail={}\n", .{
                 server.active_connections.load(.acquire),
-                starh2.edge.connection.test_boot_ready.load(.acquire),
-                starh2.edge.connection.test_wire_sends.load(.acquire),
-                starh2.edge.connection.test_observed_sched_emits.load(.acquire),
-                starh2.edge.connection.test_observed_live_handlers.load(.acquire),
-                starh2.edge.connection.test_observed_writer_fail_handled.load(.acquire),
+                starh2.internal.edge.connection.test_boot_ready.load(.acquire),
+                starh2.internal.edge.connection.test_wire_sends.load(.acquire),
+                starh2.internal.edge.connection.test_observed_sched_emits.load(.acquire),
+                starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire),
+                starh2.internal.edge.connection.test_observed_writer_fail_handled.load(.acquire),
             });
             return err;
         };
     }
-    try std.testing.expect(starh2.edge.connection.test_observed_inline_jobs.load(.acquire) >= 1);
+    try std.testing.expect(starh2.internal.edge.connection.test_observed_inline_jobs.load(.acquire) >= 1);
     try std.testing.expectEqual(@as(usize, 0), server.accounting.task_handlers.load(.acquire));
 
     server.requestShutdown();

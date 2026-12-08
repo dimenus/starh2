@@ -85,9 +85,9 @@ const h2c = @import("starh2_h2_client");
 const support = @import("support.zig");
 
 const dummy: u8 = 0;
-const brotli = starh2.http.brotli;
-const hpack = starh2.core.hpack;
-const frame = starh2.core.frame;
+const brotli = starh2.internal.http.brotli;
+const hpack = starh2.internal.core.hpack;
+const frame = starh2.internal.core.frame;
 
 const Capture = struct {
     gpa: std.mem.Allocator,

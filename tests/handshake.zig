@@ -19,7 +19,7 @@ const starh2 = @import("starh2");
 const tls = @import("tls");
 const support = @import("support.zig");
 
-const conn_mod = starh2.edge.connection;
+const conn_mod = starh2.internal.edge.connection;
 const dummy: u8 = 0;
 const handshake_timeout_ns: u64 = 300 * std.time.ns_per_ms;
 
@@ -89,7 +89,7 @@ fn runHandshakeTimeout(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         "",
         &.{ 0x16, 0x03, 0x01, 0x00, 0xc8, 0x01, 0x00, 0x00 },
     };
-    const timeouts = &starh2.edge.server.test_handshake_timeouts;
+    const timeouts = &starh2.internal.edge.server.test_handshake_timeouts;
     for (stalls) |sent| {
         const timeouts_before = timeouts.load(.acquire);
         var stream = try peer.connect(.{});
@@ -106,7 +106,7 @@ fn runHandshakeTimeout(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         // reason: it held the socket for most of the timeout, and it counted
         // a timeout rather than a failed handshake.
         try std.testing.expect(elapsed >= handshake_timeout_ns / 2);
-        if (starh2.edge.test_hook.on) {
+        if (starh2.internal.edge.test_hook.on) {
             try std.testing.expectEqual(timeouts_before + 1, timeouts.load(.acquire));
         }
     }
@@ -229,7 +229,7 @@ test "handshake: a ClientHello split across records closes at once and releases 
     };
 }
 
-const tls_edge = starh2.edge.tls_edge;
+const tls_edge = starh2.internal.edge.tls_edge;
 
 /// Reads the server's first 7 bytes: exactly one plaintext alert record.
 fn readAlertRecord(stream: zio.net.Stream) ![7]u8 {
@@ -357,7 +357,7 @@ fn runHandshakeAlerts(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         const elapsed = try waitServerClose(stream);
         try std.testing.expect(elapsed < frag_timeout_ns / 4);
         try waitReleased(&server);
-        if (starh2.edge.test_hook.on) {
+        if (starh2.internal.edge.test_hook.on) {
             try std.testing.expectEqual(alerts_before + 1, tls_edge.test_handshake_alerts.load(.acquire));
         }
         if (case.alert == .no_application_protocol) {

@@ -46,10 +46,10 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const accounts = starh2.edge.accounts;
-const proxy = starh2.edge.proxy_protocol;
-const server_mod = starh2.edge.server;
-const frame = starh2.core.frame;
+const accounts = starh2.internal.edge.accounts;
+const proxy = starh2.internal.edge.proxy_protocol;
+const server_mod = starh2.internal.edge.server;
+const frame = starh2.internal.core.frame;
 const Peer = starh2.Peer;
 
 const ms = std.time.ns_per_ms;
@@ -485,7 +485,7 @@ const TlsProxyClient = struct {
         try w.sendUnchecked(req.items);
         self.ok.store(true, .release);
         while (!release.load(.acquire)) {
-            starh2.test_sleep.threadSleepMs(5);
+            starh2.internal.test_sleep.threadSleepMs(5);
         }
     }
 };
@@ -801,7 +801,7 @@ test "identity: the boot errors (PROXY with no trusted source, a PROXY source wi
     // `.peer` behind PROXY: every client would be the proxy.
     try std.testing.expectError(error.PeerIdentityBehindProxyProtocol, boot.init(.{ .h2c_prior_knowledge = .{ .address = addr, .proxy_protocol = .{ .v2 = .{ .trusted = &trusted_loopback } } } }));
     // PROXY on a Unix socket takes no list, with either identity.
-    for ([_]starh2.edge.server.UnixClientIdentity{ .proxy_source, .none }) |id| {
+    for ([_]starh2.internal.edge.server.UnixClientIdentity{ .proxy_source, .none }) |id| {
         var ok = try boot.init(.{ .h2c_unix = .{ .path = "/tmp/starh2-never-bound.sock", .client_identity = id, .proxy_protocol = .v2 } });
         ok.deinit(gpa);
     }
@@ -921,7 +921,7 @@ fn heldCharges(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // A brotli context (HTTP/2 only: HTTP/1.1 responses are not compressed).
     {
         var hb: [64]u8 = undefined;
-        const extra = [_]starh2.core.hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
+        const extra = [_]starh2.internal.core.hpack.HeaderField{.{ .name = "accept-encoding", .value = "br" }};
         const wire = try h2c.buildClientHelloExtra(gpa, "/brotli", &extra);
         defer gpa.free(wire);
         const s = try connect(h2_addr);
@@ -1278,7 +1278,7 @@ fn soakTlsOne(ctx: *SoakCtx, r: std.Random) !void {
         sid += 2;
     }
     try w.sendUnchecked(req.items);
-    starh2.test_sleep.threadSleepMs(r.uintLessThan(u64, 80));
+    starh2.internal.test_sleep.threadSleepMs(r.uintLessThan(u64, 80));
     if (r.boolean()) {
         const lg: std.c.linger = .{ .onoff = 1, .linger = 0 };
         _ = std.c.setsockopt(w.fd, std.c.SOL.SOCKET, std.c.SO.LINGER, std.mem.asBytes(&lg), @sizeOf(std.c.linger));
@@ -1629,7 +1629,7 @@ fn raceCycle(kind: RaceKind, gpa: std.mem.Allocator, ports: [2]u16, server: *sta
 }
 
 fn admissionRace(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: RaceKind) !void {
-    if (!starh2.edge.test_hook.on) return error.SkipZigTest;
+    if (!starh2.internal.edge.test_hook.on) return error.SkipZigTest;
     resetRoutes();
     var rig: Rig = undefined;
     var limits = support.shortDrainLimits();

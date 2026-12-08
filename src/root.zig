@@ -40,91 +40,99 @@
 //! trailers.
 const std = @import("std");
 
-pub const core = struct {
-    pub const frame = @import("core/frame.zig");
-    pub const hpack = @import("core/hpack.zig");
-    pub const fields = @import("core/fields.zig");
-    pub const stream = @import("core/stream.zig");
-    pub const flow = @import("core/flow.zig");
-    pub const session = @import("core/session.zig");
-    pub const limits = @import("core/limits.zig");
-    pub const rates = @import("core/rates.zig");
-    pub const bound_shapes = @import("core/bound_shapes.zig");
-    pub const boot_plan = @import("core/boot_plan.zig");
-    pub const wire_const = @import("core/wire_const.zig");
+/// The modules behind the application surface. This repository's tests,
+/// tools, fuzzers and bench server reach them here; it is not API, and an
+/// application that names it will break without notice.
+pub const internal = struct {
+    pub const core = struct {
+        pub const frame = @import("core/frame.zig");
+        pub const hpack = @import("core/hpack.zig");
+        pub const fields = @import("core/fields.zig");
+        pub const stream = @import("core/stream.zig");
+        pub const flow = @import("core/flow.zig");
+        pub const session = @import("core/session.zig");
+        pub const limits = @import("core/limits.zig");
+        pub const rates = @import("core/rates.zig");
+        pub const bound_shapes = @import("core/bound_shapes.zig");
+        pub const boot_plan = @import("core/boot_plan.zig");
+        pub const wire_const = @import("core/wire_const.zig");
+    };
+
+    pub const edge = struct {
+        pub const server = @import("edge/server.zig");
+        pub const connection = @import("edge/connection.zig");
+        pub const balancer = @import("edge/balancer.zig");
+        pub const wire_pump = @import("edge/wire_pump.zig");
+        pub const tls_edge = @import("edge/tls.zig");
+        pub const h1 = @import("edge/h1.zig");
+        pub const ticket_table = @import("edge/ticket_table.zig");
+        pub const control_pool = @import("edge/control_pool.zig");
+        pub const emit_batch = @import("edge/emit_batch.zig");
+        pub const fair_scheduler = @import("edge/fair_scheduler.zig");
+        pub const slab_pool = @import("edge/slab_pool.zig");
+        pub const request_pool = @import("edge/request_pool.zig");
+        pub const conn_slot = @import("edge/conn_slot.zig");
+        pub const touched = @import("edge/touched.zig");
+        pub const gate = @import("edge/gate.zig");
+        pub const accounts = @import("edge/accounts.zig");
+        pub const proxy_protocol = @import("edge/proxy_protocol.zig");
+        pub const watchdog = @import("edge/watchdog.zig");
+        pub const test_hook = @import("edge/test_hook.zig");
+    };
+
+    pub const http = struct {
+        pub const request = @import("http/request.zig");
+        pub const response = @import("http/response.zig");
+        pub const router = @import("http/router.zig");
+        pub const form = @import("http/form.zig");
+        pub const content_coding = @import("http/content_coding.zig");
+        pub const brotli = @import("http/brotli.zig");
+    };
+
+    pub const http1 = struct {
+        /// The HTTP/1.1 request-head parser `edge/h1.zig` uses.
+        pub const parser = @import("http1/parser.zig");
+    };
+
+    /// The blocking sleeps test code may use: they panic on a zio executor
+    /// thread.
+    pub const test_sleep = @import("test_sleep.zig");
 };
 
-pub const edge = struct {
-    pub const server = @import("edge/server.zig");
-    pub const connection = @import("edge/connection.zig");
-    pub const balancer = @import("edge/balancer.zig");
-    pub const wire_pump = @import("edge/wire_pump.zig");
-    pub const tls_edge = @import("edge/tls.zig");
-    pub const h1 = @import("edge/h1.zig");
-    pub const ticket_table = @import("edge/ticket_table.zig");
-    pub const control_pool = @import("edge/control_pool.zig");
-    pub const emit_batch = @import("edge/emit_batch.zig");
-    pub const fair_scheduler = @import("edge/fair_scheduler.zig");
-    pub const slab_pool = @import("edge/slab_pool.zig");
-    pub const request_pool = @import("edge/request_pool.zig");
-    pub const conn_slot = @import("edge/conn_slot.zig");
-    pub const touched = @import("edge/touched.zig");
-    pub const gate = @import("edge/gate.zig");
-    pub const accounts = @import("edge/accounts.zig");
-    pub const proxy_protocol = @import("edge/proxy_protocol.zig");
-    pub const watchdog = @import("edge/watchdog.zig");
-    pub const test_hook = @import("edge/test_hook.zig");
-};
+const core = internal.core;
+const edge = internal.edge;
+const http = internal.http;
 
-pub const http = struct {
-    pub const request = @import("http/request.zig");
-    pub const response = @import("http/response.zig");
-    pub const router = @import("http/router.zig");
-    /// Form-urlencoded decoding for query strings. Generic HTTP: nothing in
-    /// here knows about Datastar, and `std` has no form decoder.
-    pub const form = @import("http/form.zig");
-    pub const content_coding = @import("http/content_coding.zig");
-    pub const brotli = @import("http/brotli.zig");
-};
-
-/// Datastar signal reads: `starh2.datastar.readSignalsFromQuery` and
-/// `readSignalsFromBody`. It needs no Datastar SDK.
-pub const datastar = @import("datastar.zig");
-
-pub const http1 = struct {
-    /// The HTTP/1.1 request-head parser `edge/h1.zig` uses.
-    pub const parser = @import("http1/parser.zig");
-};
-
-pub const Limits = core.limits.Limits;
-pub const ResourceUpperBound = core.limits.ResourceUpperBound;
-pub const physical_cpus = @import("physical_cpus.zig");
-/// The blocking sleeps test code may use: they panic on a zio executor thread.
-pub const test_sleep = @import("test_sleep.zig");
 pub const Server = edge.server.Server;
-pub const Balancer = edge.balancer.Balancer;
 pub const ServerConfig = edge.server.ServerConfig;
+pub const InitError = edge.server.InitError;
+pub const ServeError = edge.server.ServeError;
 pub const EndpointConfig = edge.server.EndpointConfig;
 pub const EndpointAddress = edge.server.EndpointAddress;
 pub const TlsConfig = edge.server.TlsConfig;
-pub const InitError = edge.server.InitError;
-pub const ServeError = edge.server.ServeError;
-pub const BindState = edge.server.BindState;
+pub const Limits = core.limits.Limits;
+pub const Route = http.router.Route;
+pub const RouteShare = http.router.RouteShare;
 pub const Handler = http.router.Handler;
 pub const TaskHandler = http.router.TaskHandler;
 pub const CompleteHandler = http.router.CompleteHandler;
-pub const Route = http.router.Route;
 pub const Request = http.request.Request;
+pub const Method = http.request.Method;
+pub const Header = http.request.Header;
 pub const Peer = http.request.Peer;
 pub const Response = http.response.Response;
 pub const CompleteResponse = http.response.CompleteResponse;
 pub const Body = http.response.Body;
-pub const Header = http.request.Header;
-pub const Method = http.request.Method;
-pub const TerminalCause = http.response.TerminalCause;
 pub const ResponseError = http.response.ResponseError;
+pub const TerminalCause = http.response.TerminalCause;
 pub const H2ErrorCode = core.frame.ErrorCode;
-pub const Session = core.session.Session;
+pub const Balancer = edge.balancer.Balancer;
+/// Form-urlencoded decoding for query strings. Generic HTTP: nothing in
+/// here knows about Datastar, and `std` has no form decoder.
+pub const form = http.form;
+/// Datastar signal reads: `starh2.datastar.readSignalsFromQuery` and
+/// `readSignalsFromBody`. It needs no Datastar SDK.
+pub const datastar = @import("datastar.zig");
 
 test {
     _ = core.frame;
@@ -156,13 +164,12 @@ test {
     _ = core.bound_shapes;
     _ = core.boot_plan;
     _ = edge.conn_slot;
-    _ = physical_cpus;
     _ = http.request;
     _ = http.response;
     _ = http.router;
     _ = http.form;
     _ = http.content_coding;
     _ = http.brotli;
-    _ = http1.parser;
+    _ = internal.http1.parser;
     _ = datastar;
 }

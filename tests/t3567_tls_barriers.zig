@@ -50,10 +50,10 @@ const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
-const conn_mod = starh2.edge.connection;
-const wire_pump = starh2.edge.wire_pump;
-const hpack = starh2.core.hpack;
-const tls_edge = starh2.edge.tls_edge;
+const conn_mod = starh2.internal.edge.connection;
+const wire_pump = starh2.internal.edge.wire_pump;
+const hpack = starh2.internal.core.hpack;
+const tls_edge = starh2.internal.edge.tls_edge;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
@@ -564,7 +564,7 @@ fn waitFor(comptime what: []const u8, ctx: anytype, comptime pred: fn (@TypeOf(c
 fn joinClient(c: *Client, t: std.Thread) void {
     const deadline = nowNs() + 4 * client_deadline_ns;
     while (!c.done.load(.acquire) and nowNs() < deadline) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
 }
 
 // ---------------------------------------------------------------------------

@@ -1032,7 +1032,7 @@ fn runAbortMidUpload(
     io: std.Io,
     gpa: std.mem.Allocator,
     addr: starh2.EndpointAddress,
-    acct: *starh2.edge.connection.GlobalAccounting,
+    acct: *starh2.internal.edge.connection.GlobalAccounting,
 ) !void {
     _ = gpa;
     abort_seen.store(false, .release);
@@ -1373,51 +1373,51 @@ fn regularHeaderDump(dump: []const u8) []const u8 {
 
 fn runMutations(io: std.Io, gpa: std.mem.Allocator, addr: starh2.EndpointAddress) !void {
     {
-        const prev = starh2.http1.parser.test_mutation;
-        starh2.http1.parser.test_mutation = .m1_short_consume;
-        defer starh2.http1.parser.test_mutation = prev;
+        const prev = starh2.internal.http1.parser.test_mutation;
+        starh2.internal.http1.parser.test_mutation = .m1_short_consume;
+        defer starh2.internal.http1.parser.test_mutation = prev;
         try mustFail(twoInOne(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m2_no_chunk_end;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m2_no_chunk_end;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m2ChunkEnd(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m3_ignore_close;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m3_ignore_close;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m3Close(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m4_keep_after_400;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m4_keep_after_400;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m4Keep400(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m5_skip_validate;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m5_skip_validate;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m5SkipValidate(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m6_buffer_sse;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m6_buffer_sse;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m6Flush(io, gpa, addr));
     }
     {
-        const prev = starh2.edge.h1.test_channel_mutation;
-        starh2.edge.h1.test_channel_mutation = .m7_grow_head;
-        defer starh2.edge.h1.test_channel_mutation = prev;
+        const prev = starh2.internal.edge.h1.test_channel_mutation;
+        starh2.internal.edge.h1.test_channel_mutation = .m7_grow_head;
+        defer starh2.internal.edge.h1.test_channel_mutation = prev;
         try mustFail(m7GrowHead(io, gpa, addr));
     }
     {
-        const prev = starh2.http1.parser.test_mutation;
-        starh2.http1.parser.test_mutation = .m8_lenient_cl;
-        defer starh2.http1.parser.test_mutation = prev;
+        const prev = starh2.internal.http1.parser.test_mutation;
+        starh2.internal.http1.parser.test_mutation = .m8_lenient_cl;
+        defer starh2.internal.http1.parser.test_mutation = prev;
         try mustFail(m8ClPlus(io, gpa, addr));
     }
 }
@@ -1780,7 +1780,7 @@ fn runTlsSmallRecords(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
     const stream = try server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
     try client.handshakeClientH1(rt.io());
@@ -1838,7 +1838,7 @@ fn openTlsServer(rt: *zio.Runtime, gpa: std.mem.Allocator) !struct {
     return .{ .server = server, .serve = serve, .cert_pem = cert_pem, .key_pem = key_pem };
 }
 
-fn tlsGet200(client: *starh2.edge.tls_edge.Conn) !void {
+fn tlsGet200(client: *starh2.internal.edge.tls_edge.Conn) !void {
     try client.writePlain("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
     var out: [1024]u8 = undefined;
     var used: usize = 0;
@@ -1855,7 +1855,7 @@ fn tlsGet200(client: *starh2.edge.tls_edge.Conn) !void {
 /// Read one complete HTTP/1.1 response off a TLS connection: the head, then the
 /// `content-length` body. Returns null when the peer closed with nothing to send,
 /// which is the shape t-1760 produced on the cleartext path.
-fn tlsReadResponse(client: *starh2.edge.tls_edge.Conn, buf: []u8) !?u16 {
+fn tlsReadResponse(client: *starh2.internal.edge.tls_edge.Conn, buf: []u8) !?u16 {
     var used: usize = 0;
     var head_end: usize = 0;
     var need: usize = 0;
@@ -1903,7 +1903,7 @@ fn runTlsTaskPostReuses(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
     const stream = try ts.server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
     try client.handshakeClientH1(rt.io());
@@ -1946,10 +1946,10 @@ fn runAlpnBoth(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 
     const stream = try ts.server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
-    try client.handshakeClientAny(&.{ starh2.edge.tls_edge.alpn_h2, starh2.edge.tls_edge.alpn_http11 }, rt.io());
+    try client.handshakeClientAny(&.{ starh2.internal.edge.tls_edge.alpn_h2, starh2.internal.edge.tls_edge.alpn_http11 }, rt.io());
     const alpn = client.selectedAlpn() orelse return error.NoAlpn;
     try std.testing.expectEqualStrings("h2", alpn);
 
@@ -1987,7 +1987,7 @@ fn runAlpnH1Only(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     };
     const stream = try ts.server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
     try client.handshakeClientH1(rt.io());
@@ -2012,11 +2012,11 @@ fn runAlpnNone(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     };
     const stream = try ts.server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
     try client.handshakeClientAny(&.{}, rt.io());
-    try std.testing.expect(starh2.edge.tls_edge.isHttp11Alpn(client.selectedAlpn()));
+    try std.testing.expect(starh2.internal.edge.tls_edge.isHttp11Alpn(client.selectedAlpn()));
     try tlsGet200(&client);
     ts.server.requestShutdown();
     try ts.serve.join();
@@ -2187,7 +2187,7 @@ fn runZeroAllocTls(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try server.waitUntilListening(2 * std.time.ns_per_s);
     const stream = try server.localAddress(0).connect(rt.io(), .{ .mode = .stream });
     defer stream.close(rt.io());
-    var client: starh2.edge.tls_edge.Conn = .{};
+    var client: starh2.internal.edge.tls_edge.Conn = .{};
     client.initTcp(stream);
     defer client.deinit();
     try client.handshakeClientH1(rt.io());

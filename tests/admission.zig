@@ -20,8 +20,8 @@ const starh2 = @import("starh2");
 const tls = @import("tls");
 
 const dummy: u8 = 0;
-const server_mod = starh2.edge.server;
-const conn_mod = starh2.edge.connection;
+const server_mod = starh2.internal.edge.server;
+const conn_mod = starh2.internal.edge.connection;
 
 /// How long the queued client must see nothing at all.
 const held_ns: u64 = 400 * std.time.ns_per_ms;
@@ -71,7 +71,7 @@ fn waitUntil(comptime what: []const u8, value: *const std.atomic.Value(usize), w
 
 /// The accept loop has parked at least `n` times since `before`.
 fn waitParked(before: usize, n: usize) !void {
-    if (!starh2.edge.test_hook.on) {
+    if (!starh2.internal.edge.test_hook.on) {
         zio.sleep(.fromMilliseconds(100)) catch {};
         return;
     }

@@ -41,7 +41,7 @@ const h2c = @import("starh2_h2_client");
 const wire_client = @import("wire_client.zig");
 const support = @import("support.zig");
 
-const tls_edge = starh2.edge.tls_edge;
+const tls_edge = starh2.internal.edge.tls_edge;
 const Wire = wire_client.Wire;
 const nowNs = support.nowNs;
 const client_deadline_ns = wire_client.client_deadline_ns;
@@ -177,7 +177,7 @@ fn helloWorks(gpa: std.mem.Allocator, port: u16) !void {
     var done: std.atomic.Value(bool) = .init(false);
     const t = try std.Thread.spawn(.{}, helloThread, .{ gpa, port, &result, &done });
     while (!done.load(.acquire)) zio.sleep(.fromMilliseconds(2)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     return result;
 }
 
@@ -274,7 +274,7 @@ fn runRounds(rt: *zio.Runtime, gpa: std.mem.Allocator, proto: Proto) !void {
             if (nowNs() >= deadline) return error.Deadline;
             zio.sleep(.fromMilliseconds(2)) catch {};
         }
-        starh2.test_sleep.joinThread(t);
+        starh2.internal.test_sleep.joinThread(t);
         joined = true;
         if (c.err) |err| return err;
         try std.testing.expect(c.closed.load(.acquire));
@@ -310,7 +310,7 @@ fn runRounds(rt: *zio.Runtime, gpa: std.mem.Allocator, proto: Proto) !void {
 }
 
 fn runCase(proto: Proto) !void {
-    if (comptime !starh2.edge.test_hook.on) return error.SkipZigTest;
+    if (comptime !starh2.internal.edge.test_hook.on) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{ .executors = .exact(2) });
     defer rt.deinit();

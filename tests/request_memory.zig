@@ -22,10 +22,10 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
-const rp = starh2.edge.request_pool;
-const conn_mod = starh2.edge.connection;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
+const rp = starh2.internal.edge.request_pool;
+const conn_mod = starh2.internal.edge.connection;
 
 const dummy: u8 = 0;
 

@@ -13,8 +13,8 @@
 const std = @import("std");
 const starh2 = @import("starh2");
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
 
 /// The SETTINGS a test client sends unless it needs others.
 pub const default_settings = [_]frame.Setting{

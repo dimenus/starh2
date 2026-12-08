@@ -46,9 +46,9 @@ const route_share = @import("route_share.zig");
 const h2c = @import("starh2_h2_client");
 const support = @import("support.zig");
 
-const accounts = starh2.edge.accounts;
-const proxy = starh2.edge.proxy_protocol;
-const hpack = starh2.core.hpack;
+const accounts = starh2.internal.edge.accounts;
+const proxy = starh2.internal.edge.proxy_protocol;
+const hpack = starh2.internal.core.hpack;
 const ms = std.time.ns_per_ms;
 const dummy: u8 = 0;
 
@@ -449,7 +449,7 @@ fn handshakeWait(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 // ---------------------------------------------------------------------------
 // Close reasons (t-3900 item 5).
 
-const CloseReason = starh2.edge.connection.CloseReason;
+const CloseReason = starh2.internal.edge.connection.CloseReason;
 
 fn closeTotal(st: starh2.Server.Stats) u64 {
     var sum: u64 = 0;
@@ -574,9 +574,9 @@ fn settingsFlood(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var wire = try h2c.buildClientPrefaceAndSettings(gpa);
     defer wire.deinit(gpa);
     // Past the SETTINGS burst at once, faster than its refill.
-    for (0..2 * starh2.core.rates.SETTINGS_BURST) |_| {
+    for (0..2 * starh2.internal.core.rates.SETTINGS_BURST) |_| {
         var sbuf: [9]u8 = undefined;
-        const n = try starh2.core.frame.Serializer.settingsFrame(&sbuf, false, &.{});
+        const n = try starh2.internal.core.frame.Serializer.settingsFrame(&sbuf, false, &.{});
         try wire.appendSlice(gpa, sbuf[0..n]);
     }
     try support.writeAll(c, wire.items);
@@ -612,11 +612,11 @@ fn bodyTooLarge(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
 /// directly to arm one: the variable is not part of the build's cache key.
 fn mixedEnds(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     if (std.c.getenv("STARH2_CLOSE_MUTANT")) |raw| {
-        const m = std.meta.stringToEnum(starh2.edge.connection.CloseMutant, std.mem.span(raw)) orelse return error.UnknownMutant;
-        starh2.edge.connection.test_close_mutant.store(m, .release);
+        const m = std.meta.stringToEnum(starh2.internal.edge.connection.CloseMutant, std.mem.span(raw)) orelse return error.UnknownMutant;
+        starh2.internal.edge.connection.test_close_mutant.store(m, .release);
         std.debug.print("stats: close mutant armed: {s}\n", .{@tagName(m)});
     }
-    defer starh2.edge.connection.test_close_mutant.store(.none, .release);
+    defer starh2.internal.edge.connection.test_close_mutant.store(.none, .release);
 
     var limits = starh2.Limits.defaults;
     limits.connection_idle_timeout_ns = 300 * ms;

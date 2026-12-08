@@ -82,10 +82,10 @@ const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
-const conn_mod = starh2.edge.connection;
-const wire_pump = starh2.edge.wire_pump;
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
+const conn_mod = starh2.internal.edge.connection;
+const wire_pump = starh2.internal.edge.wire_pump;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
@@ -502,7 +502,7 @@ fn clientRun(c: *Client) !void {
                 }
             } else {
                 if (nowNs() >= deadline) return error.Deadline;
-                starh2.test_sleep.threadSleepMs(2);
+                starh2.internal.test_sleep.threadSleepMs(2);
                 continue;
             }
         }
@@ -577,7 +577,7 @@ fn reached(x: Count) bool {
 fn joinClient(c: *Client, t: std.Thread) void {
     const deadline = nowNs() + 45 * std.time.ns_per_s;
     while (!c.done.load(.acquire) and nowNs() < deadline) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
 }
 
 fn hold(transport: Transport, on: bool) void {
@@ -1413,7 +1413,7 @@ fn runOwedAcks(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         }
     };
     try waitFor("the client to finish", &c, Done.f);
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     joined = true;
     std.debug.print("T3562 transport=h2c scenario=owed_acks settings_acks={d} ping_acked={} ended={d} rst_total={d} goaways={d} uploads_ok={d} conn_credit_after_go={d} client_err={s}\n", .{ c.settings_acks, c.ping_acked, c.ended, c.rst_total, c.goaways, uploads_ok.load(.acquire), c.conn_credit_after_go, if (c.err) |e| @errorName(e) else "-" });
     if (c.err) |e| return e;
@@ -1699,7 +1699,7 @@ const SendCounts = struct { arms: u64, completes: u64 };
 /// Every TLS send armed since `at` has completed, and at least one did: no
 /// send is in flight on a connection that started after `at`.
 fn noSendInFlight(at: SendCounts) bool {
-    const trace = starh2.edge.tls_edge.pump_trace;
+    const trace = starh2.internal.edge.tls_edge.pump_trace;
     // Arms first: a send armed between the two reads then shows as in flight.
     const arms = trace.send_arms.load(.acquire) - at.arms;
     const completes = trace.send_complete.load(.acquire) - at.completes;
@@ -1743,7 +1743,7 @@ fn runFrameThenNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // connection can end with a send canceled, never counted as completed:
     // this connection's sends are the counts' rise from here, taken before it
     // connects, when every earlier connection is gone.
-    const trace = starh2.edge.tls_edge.pump_trace;
+    const trace = starh2.internal.edge.tls_edge.pump_trace;
     const sends_0: SendCounts = .{ .arms = trace.send_arms.load(.acquire), .completes = trace.send_complete.load(.acquire) };
     const t = try std.Thread.spawn(.{}, clientMain, .{&c});
     var joined = false;
@@ -1784,7 +1784,7 @@ fn runFrameThenNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }.f);
     try waitFor("the PING ack's send completion, with no send in flight", sends_0, noSendInFlight);
     try waitFor("the actor to park in its select", atLeast(&conn_mod.test_actors_in_select, 1), reached);
-    const held_0 = starh2.edge.tls_edge.test_eof_held_for_plaintext.load(.acquire);
+    const held_0 = starh2.internal.edge.tls_edge.test_eof_held_for_plaintext.load(.acquire);
     c.send_notify.store(true, .release);
     try waitFor("the server to take the peer's close_notify", atLeast(&conn_mod.test_peer_eofs, peer_eofs_0 + 1), reached);
     joinClient(&c, t);
@@ -1793,7 +1793,7 @@ fn runFrameThenNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // The guarded path ran: the main loop found the EOF posted with the
     // PING's plaintext still pending. A run that took the close at the top of
     // a turn tested nothing here, and must fail, not pass.
-    const held = starh2.edge.tls_edge.test_eof_held_for_plaintext.load(.acquire);
+    const held = starh2.internal.edge.tls_edge.test_eof_held_for_plaintext.load(.acquire);
     if (held == held_0) {
         std.debug.print("t3562: PRECONDITION NOT MET: the EOF was never posted with plaintext pending (test_eof_held_for_plaintext stayed at {d}), so this run did not reach the path eofReady's guard protects\n", .{held_0});
         return error.GuardedPathNotReached;
@@ -1921,7 +1921,7 @@ fn runPipelinedNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const closes_0 = conn_mod.test_socket_closes.load(.acquire);
     const peer_eofs_0 = conn_mod.test_peer_eofs.load(.acquire);
     const leftovers_0 = conn_mod.test_tls_leftover_connections.load(.acquire);
-    const close_at_start_0 = starh2.edge.tls_edge.test_close_at_pump_start.load(.acquire);
+    const close_at_start_0 = starh2.internal.edge.tls_edge.test_close_at_pump_start.load(.acquire);
     var c: Client = .{
         .gpa = gpa,
         .transport = .tls,
@@ -1946,7 +1946,7 @@ fn runPipelinedNotify(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // with the handshake and the close_notify on the pump's first recv; the
     // close is then taken the ordinary way, and this run did not test what
     // it is about. That must fail, not pass.
-    const close_at_start = starh2.edge.tls_edge.test_close_at_pump_start.load(.acquire);
+    const close_at_start = starh2.internal.edge.tls_edge.test_close_at_pump_start.load(.acquire);
     if (close_at_start != close_at_start_0 + 1) {
         // One connection: exactly one pump start with the close already
         // there. 0 more means the close came later (this run did not test

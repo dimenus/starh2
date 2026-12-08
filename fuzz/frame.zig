@@ -5,13 +5,13 @@ fn testOne(_: void, smith: *std.testing.Smith) !void {
     @disableInstrumentation();
     var generated: [4096]u8 = undefined;
     const n = smith.slice(&generated);
-    var input: [starh2.core.frame.CLIENT_PREFACE.len + generated.len]u8 = undefined;
-    @memcpy(input[0..starh2.core.frame.CLIENT_PREFACE.len], starh2.core.frame.CLIENT_PREFACE);
-    @memcpy(input[starh2.core.frame.CLIENT_PREFACE.len..][0..n], generated[0..n]);
-    var parser = starh2.core.frame.Parser.init(std.testing.allocator, starh2.core.frame.DEFAULT_MAX_FRAME_SIZE);
+    var input: [starh2.internal.core.frame.CLIENT_PREFACE.len + generated.len]u8 = undefined;
+    @memcpy(input[0..starh2.internal.core.frame.CLIENT_PREFACE.len], starh2.internal.core.frame.CLIENT_PREFACE);
+    @memcpy(input[starh2.internal.core.frame.CLIENT_PREFACE.len..][0..n], generated[0..n]);
+    var parser = starh2.internal.core.frame.Parser.init(std.testing.allocator, starh2.internal.core.frame.DEFAULT_MAX_FRAME_SIZE);
     defer parser.deinit();
     var steps: usize = 0;
-    var remaining: []const u8 = input[0 .. starh2.core.frame.CLIENT_PREFACE.len + n];
+    var remaining: []const u8 = input[0 .. starh2.internal.core.frame.CLIENT_PREFACE.len + n];
     const max_steps = 2 * remaining.len + 1024;
     while (remaining.len > 0 and steps < max_steps) : (steps += 1) {
         const before = remaining.len;
@@ -49,7 +49,7 @@ test "fuzz frame" {
 
 test "mutation canary frame length" {
     // Oversized length must classify as FrameSizeError
-    var parser = starh2.core.frame.Parser.init(std.testing.allocator, 16_384);
+    var parser = starh2.internal.core.frame.Parser.init(std.testing.allocator, 16_384);
     defer parser.deinit();
     parser.skipPreface();
     const bad = [_]u8{ 0x00, 0x40, 0x01, 0x0, 0, 0, 0, 0, 1 }; // length > max

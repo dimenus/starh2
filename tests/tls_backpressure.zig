@@ -196,15 +196,15 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     defer wire.deinit(gpa);
     {
         var sbuf: [64]u8 = undefined;
-        const settings = [_]starh2.core.frame.Setting{.{ .id = .initial_window_size, .value = 1 << 30 }};
-        const sn = try starh2.core.frame.Serializer.settingsFrame(&sbuf, false, &settings);
+        const settings = [_]starh2.internal.core.frame.Setting{.{ .id = .initial_window_size, .value = 1 << 30 }};
+        const sn = try starh2.internal.core.frame.Serializer.settingsFrame(&sbuf, false, &settings);
         try wire.appendSlice(gpa, sbuf[0..sn]);
     }
     try h2c.appendWindowUpdate(gpa, &wire, 0, 1 << 30);
     if (shape.request_delay_ns != 0) {
         try sendWire(&conn, client, wire.items);
         wire.clearRetainingCapacity();
-        starh2.test_sleep.threadSleepNs(shape.request_delay_ns);
+        starh2.internal.test_sleep.threadSleepNs(shape.request_delay_ns);
     }
     for (0..shape.streams) |i| try h2c.appendHeaders(gpa, &wire, @intCast(1 + 2 * i), shape.path, true);
     try sendWire(&conn, client, wire.items);
@@ -212,7 +212,7 @@ fn clientRun(port: u16, gpa: std.mem.Allocator, shape: Shape, out: *ClientResult
     // Stop reading while the server writes the body: its socket fills and a
     // send stays in flight.
     if (shape.read_pause_ns != 0) {
-        starh2.test_sleep.threadSleepNs(shape.read_pause_ns);
+        starh2.internal.test_sleep.threadSleepNs(shape.read_pause_ns);
     }
 
     // Read frames until every stream ends. A read timeout on the socket keeps
@@ -291,7 +291,7 @@ fn runShape(rt: *zio.Runtime, gpa: std.mem.Allocator, routes: []const starh2.Rou
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
 
-    const overflow_before = starh2.edge.tls_edge.tls_write_overflow.load(.acquire);
+    const overflow_before = starh2.internal.edge.tls_edge.tls_write_overflow.load(.acquire);
     var result: ClientResult = .{};
     const t = try std.Thread.spawn(.{}, clientMain, .{ server.localAddress(0).getPort(), gpa, shape, &result });
     // Wait inside zio so this executor keeps serving the connection.
@@ -300,7 +300,7 @@ fn runShape(rt: *zio.Runtime, gpa: std.mem.Allocator, routes: []const starh2.Rou
         if (result.done.load(.acquire)) break;
     }
     t.join();
-    const overflows = starh2.edge.tls_edge.tls_write_overflow.load(.acquire) - overflow_before;
+    const overflows = starh2.internal.edge.tls_edge.tls_write_overflow.load(.acquire) - overflow_before;
     std.debug.print("tls backpressure: {s}: ended={d}/{d} body_bytes={d} wrong_bytes={d} stash_overflows={d} err={?}\n", .{ shape.path, result.ended_n, shape.streams, result.data_bytes, result.wrong_bytes, overflows, result.err });
     if (result.err) |err| return err;
     try std.testing.expectEqual(@as(u64, 0), overflows);
@@ -329,7 +329,7 @@ fn runCompleteStash(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         .{ .method = .GET, .path = "/complete", .handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = bigComplete } } },
     };
     var limits = starh2.Limits.defaults;
-    limits.inbound_wire_chunks_per_connection = starh2.core.limits.MIN_WRITE_POOL_CHUNKS;
+    limits.inbound_wire_chunks_per_connection = starh2.internal.core.limits.MIN_WRITE_POOL_CHUNKS;
     // Two stash states at the batch drain. With the delay, the stash is empty
     // and the drain pops until it is full. Without it, the SETTINGS ACK is
     // still stashed, so the drain starts one slot short.

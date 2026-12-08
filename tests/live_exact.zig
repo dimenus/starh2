@@ -80,7 +80,7 @@ fn readAvailable(stream: zio.net.Stream, bytes: []u8) !usize {
 /// Incremental client-side H2 frame accumulator for live gates.
 const ClientH2 = struct {
     gpa: std.mem.Allocator,
-    parser: starh2.core.frame.Parser,
+    parser: starh2.internal.core.frame.Parser,
     body: std.ArrayList(u8) = .empty,
     end_stream_count: usize = 0,
     data_frames: usize = 0,
@@ -93,7 +93,7 @@ const ClientH2 = struct {
     settings_ack: std.ArrayList(u8) = .empty,
 
     fn init(gpa: std.mem.Allocator, sid: u31, initial_win: i32) !ClientH2 {
-        var parser = starh2.core.frame.Parser.init(gpa, starh2.core.frame.DEFAULT_MAX_FRAME_SIZE);
+        var parser = starh2.internal.core.frame.Parser.init(gpa, starh2.internal.core.frame.DEFAULT_MAX_FRAME_SIZE);
         parser.skipPreface();
         return .{
             .gpa = gpa,
@@ -111,7 +111,7 @@ const ClientH2 = struct {
     }
 
     fn ingest(self: *ClientH2, bytes: []const u8) !void {
-        const frame = starh2.core.frame;
+        const frame = starh2.internal.core.frame;
         var rem = bytes;
         while (rem.len > 0) {
             const maybe = try self.parser.ingestOne(rem);
@@ -250,8 +250,8 @@ fn waitAccountingZero(server: *starh2.Server, timeout_ms: u64) !void {
         if (server.accounting.active_streams.load(.acquire) == 0 and
             server.accounting.outbound_bytes.load(.acquire) == 0 and
             server.requests.held_bytes.load(.acquire) == 0 and
-            starh2.edge.connection.test_observed_live_handlers.load(.acquire) == 0 and
-            starh2.edge.connection.test_observed_slots_in_use.load(.acquire) == 0)
+            starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire) == 0 and
+            starh2.internal.edge.connection.test_observed_slots_in_use.load(.acquire) == 0)
         {
             return;
         }
@@ -261,8 +261,8 @@ fn waitAccountingZero(server: *starh2.Server, timeout_ms: u64) !void {
         server.accounting.active_streams.load(.acquire),
         server.accounting.outbound_bytes.load(.acquire),
         server.requests.held_bytes.load(.acquire),
-        starh2.edge.connection.test_observed_live_handlers.load(.acquire),
-        starh2.edge.connection.test_observed_slots_in_use.load(.acquire),
+        starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire),
+        starh2.internal.edge.connection.test_observed_slots_in_use.load(.acquire),
     });
     return error.AccountingTimeout;
 }
@@ -270,9 +270,9 @@ fn waitAccountingZero(server: *starh2.Server, timeout_ms: u64) !void {
 fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     result_ch.reset();
     handler_entered.store(false, .release);
-    starh2.edge.connection.test_waiting_for_space.store(0, .release);
-    starh2.edge.connection.test_boot_ready.store(false, .release);
-    starh2.edge.connection.test_queue_wire_bypass.store(0, .release);
+    starh2.internal.edge.connection.test_waiting_for_space.store(0, .release);
+    starh2.internal.edge.connection.test_boot_ready.store(false, .release);
+    starh2.internal.edge.connection.test_queue_wire_bypass.store(0, .release);
 
     const addr = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const routes = [_]starh2.Route{
@@ -310,10 +310,10 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     var stream = try peer.connect(.{});
     defer stream.close();
 
-    starh2.edge.wire_pump.test_last_ticket_ok_ns.store(0, .release);
-    starh2.edge.wire_pump.test_last_ticket_ok_id.store(0, .release);
-    starh2.edge.connection.test_write_delay_ms = 15;
-    defer starh2.edge.connection.test_write_delay_ms = 0;
+    starh2.internal.edge.wire_pump.test_last_ticket_ok_ns.store(0, .release);
+    starh2.internal.edge.wire_pump.test_last_ticket_ok_id.store(0, .release);
+    starh2.internal.edge.connection.test_write_delay_ms = 15;
+    defer starh2.internal.edge.connection.test_write_delay_ms = 0;
 
     const open = try h2c.buildClientHelloWindow(gpa, "/big", stream_id, initial_win, &.{});
     defer gpa.free(open);
@@ -373,7 +373,7 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
         }
         // Delayed writer: handler must not return before final ticket completion.
         if (result_ch.w.load(.acquire) > result_ch.r.load(.acquire) and
-            starh2.edge.wire_pump.test_last_ticket_ok_ns.load(.acquire) == 0)
+            starh2.internal.edge.wire_pump.test_last_ticket_ok_ns.load(.acquire) == 0)
         {
             return error.ResultBeforeTicketAck;
         }
@@ -398,22 +398,22 @@ fn runExactBigBody(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
 
     const evt = try result_ch.waitOne(2000);
     try std.testing.expectEqual(@as(u8, 0), evt.code);
-    const ack_ns = starh2.edge.wire_pump.test_last_ticket_ok_ns.load(.acquire);
+    const ack_ns = starh2.internal.edge.wire_pump.test_last_ticket_ok_ns.load(.acquire);
     try std.testing.expect(ack_ns != 0);
-    try std.testing.expect(starh2.edge.wire_pump.test_last_ticket_ok_id.load(.acquire) != 0);
+    try std.testing.expect(starh2.internal.edge.wire_pump.test_last_ticket_ok_id.load(.acquire) != 0);
     // Handler return is after WritePump recorded successful final-ticket completion.
     try std.testing.expect(evt.returned_ns >= ack_ns);
     try std.testing.expect(evt.entered_ns > 0);
     try std.testing.expect(evt.entered_ns <= ack_ns);
-    try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_queue_wire_bypass.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_queue_wire_bypass.load(.acquire));
     try waitAccountingZero(&server, 5_000);
 }
 
 fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     result_ch.reset();
     handler_entered.store(false, .release);
-    starh2.edge.connection.test_waiting_for_space.store(0, .release);
-    starh2.edge.connection.test_queue_wire_bypass.store(0, .release);
+    starh2.internal.edge.connection.test_waiting_for_space.store(0, .release);
+    starh2.internal.edge.connection.test_queue_wire_bypass.store(0, .release);
 
     const addr = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const routes = [_]starh2.Route{
@@ -452,8 +452,8 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
     var stream = try peer.connect(.{});
     defer stream.close();
-    starh2.edge.connection.test_write_delay_ms = 5;
-    defer starh2.edge.connection.test_write_delay_ms = 0;
+    starh2.internal.edge.connection.test_write_delay_ms = 5;
+    defer starh2.internal.edge.connection.test_write_delay_ms = 0;
     const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
     try support.writeAll(stream, open);
@@ -467,10 +467,10 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     // Wait until sparse capacity waiter is observed for this stream.
     var waited: u64 = 0;
     while (waited < 3000) : (waited += 10) {
-        if (starh2.edge.connection.test_waiting_for_space.load(.acquire) == stream_id) break;
+        if (starh2.internal.edge.connection.test_waiting_for_space.load(.acquire) == stream_id) break;
         zio.sleep(.fromMilliseconds(10)) catch {};
     }
-    try std.testing.expectEqual(@as(u32, stream_id), starh2.edge.connection.test_waiting_for_space.load(.acquire));
+    try std.testing.expectEqual(@as(u32, stream_id), starh2.internal.edge.connection.test_waiting_for_space.load(.acquire));
 
     var client = try ClientH2.init(gpa, stream_id, @intCast(initial_win));
     defer client.deinit();
@@ -496,14 +496,14 @@ fn runExactCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !vo
     for (client.body.items) |b| try std.testing.expectEqual(@as(u8, 'C'), b);
     const evt = try result_ch.waitOne(2000);
     try std.testing.expectEqual(@as(u8, 0), evt.code);
-    try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_queue_wire_bypass.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_queue_wire_bypass.load(.acquire));
     try waitAccountingZero(&server, 5_000);
 }
 
 fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     result_ch.reset();
     handler_entered.store(false, .release);
-    starh2.edge.connection.test_waiting_for_space.store(0, .release);
+    starh2.internal.edge.connection.test_waiting_for_space.store(0, .release);
 
     const addr = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
     const routes = [_]starh2.Route{
@@ -540,18 +540,18 @@ fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: 
     const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
     var stream = try peer.connect(.{});
     defer stream.close();
-    starh2.edge.connection.test_write_delay_ms = 50;
-    defer starh2.edge.connection.test_write_delay_ms = 0;
+    starh2.internal.edge.connection.test_write_delay_ms = 50;
+    defer starh2.internal.edge.connection.test_write_delay_ms = 0;
     const open = try h2c.buildClientHelloWindow(gpa, "/cap", stream_id, initial_win, &.{});
     defer gpa.free(open);
     try support.writeAll(stream, open);
 
     var waited: u64 = 0;
     while (waited < 3000) : (waited += 10) {
-        if (starh2.edge.connection.test_waiting_for_space.load(.acquire) == stream_id) break;
+        if (starh2.internal.edge.connection.test_waiting_for_space.load(.acquire) == stream_id) break;
         zio.sleep(.fromMilliseconds(10)) catch {};
     }
-    try std.testing.expectEqual(@as(u32, stream_id), starh2.edge.connection.test_waiting_for_space.load(.acquire));
+    try std.testing.expectEqual(@as(u32, stream_id), starh2.internal.edge.connection.test_waiting_for_space.load(.acquire));
 
     var rst: std.ArrayList(u8) = .empty;
     defer rst.deinit(gpa);
@@ -560,7 +560,7 @@ fn runExactRstWhileCapWait(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: 
 
     const evt = try result_ch.waitOne(3000);
     try std.testing.expectEqual(@as(u8, 3), evt.code); // PeerReset while capacity-waiting
-    const frame = starh2.core.frame;
+    const frame = starh2.internal.core.frame;
     try std.testing.expectEqual(@as(u32, @backingInt(frame.ErrorCode.cancel)), evt.peer_code);
     try waitAccountingZero(&server, 5_000);
 }
@@ -608,7 +608,7 @@ fn runExactRst(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
 
     var waited: u64 = 0;
     while (waited < 2000) : (waited += 10) {
-        if (handler_entered.load(.acquire) and starh2.edge.connection.test_observed_live_handlers.load(.acquire) > 0) break;
+        if (handler_entered.load(.acquire) and starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire) > 0) break;
         zio.sleep(.fromMilliseconds(10)) catch {};
     }
     try std.testing.expect(handler_entered.load(.acquire));
@@ -621,7 +621,7 @@ fn runExactRst(rt: *zio.Runtime, gpa: std.mem.Allocator, stream_id: u31) !void {
     const evt = try result_ch.waitOne(3000);
     stream.close();
     try std.testing.expectEqual(@as(u8, 3), evt.code); // PeerReset only
-    const frame = starh2.core.frame;
+    const frame = starh2.internal.core.frame;
     try std.testing.expectEqual(@as(u32, @backingInt(frame.ErrorCode.cancel)), evt.peer_code);
     try waitAccountingZero(&server, 5_000);
 }
@@ -660,10 +660,10 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     while (round < 100) : (round += 1) {
         result_ch.reset();
         handler_entered.store(false, .release);
-        starh2.edge.connection.test_wire_sends.store(0, .release);
-        starh2.edge.connection.test_force_wire_fail_after.store(0, .release);
-        starh2.edge.connection.test_observed_writer_fail_handled.store(false, .release);
-        starh2.edge.connection.test_queue_wire_bypass.store(0, .release);
+        starh2.internal.edge.connection.test_wire_sends.store(0, .release);
+        starh2.internal.edge.connection.test_force_wire_fail_after.store(0, .release);
+        starh2.internal.edge.connection.test_observed_writer_fail_handled.store(false, .release);
+        starh2.internal.edge.connection.test_queue_wire_bypass.store(0, .release);
 
         const peer = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
         var stream = try peer.connect(.{});
@@ -680,7 +680,7 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         }
         try std.testing.expect(handler_entered.load(.acquire));
         // Fail the next transport write while the handler is mid-send.
-        starh2.edge.wire_pump.test_fail_next_write.store(true, .release);
+        starh2.internal.edge.wire_pump.test_fail_next_write.store(true, .release);
         var boost: std.ArrayList(u8) = .empty;
         defer boost.deinit(gpa);
         try h2c.appendWindowUpdate(gpa, &boost, 1, 64 * 1024);
@@ -692,7 +692,7 @@ fn runExactWriteFail(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         };
         try std.testing.expectEqual(@as(u8, 1), evt.code); // WriteFailed every round — never 0/2
         try waitAccountingZero(&server, 2_000);
-        try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_queue_wire_bypass.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_queue_wire_bypass.load(.acquire));
     }
 }
 
@@ -824,7 +824,7 @@ fn runExactShutdownBlocked(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 0), server.accounting.outbound_bytes.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), server.requests.held_bytes.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), server.accounting.active_handshakes.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), starh2.edge.connection.test_observed_live_handlers.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), starh2.internal.edge.connection.test_observed_live_handlers.load(.acquire));
 }
 
 fn spawnRt(gpa: std.mem.Allocator) !*zio.Runtime {

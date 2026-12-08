@@ -42,7 +42,7 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const accounts = starh2.edge.accounts;
+const accounts = starh2.internal.edge.accounts;
 const Wire = wire_client.Wire;
 const nowNs = support.nowNs;
 
@@ -180,7 +180,7 @@ const Client = struct {
         if (self.request_on) |on| {
             while (!on.load(.acquire)) {
                 if (nowNs() >= deadline) return error.NeverAskedToRequest;
-                starh2.test_sleep.threadSleepMs(1);
+                starh2.internal.test_sleep.threadSleepMs(1);
             }
             var req: std.ArrayList(u8) = .empty;
             defer req.deinit(self.gpa);
@@ -224,7 +224,7 @@ const Client = struct {
                 self.server_closed.store(true, .release);
                 while (!release.load(.acquire)) {
                     if (nowNs() >= deadline) return error.NeverReleased;
-                    starh2.test_sleep.threadSleepMs(1);
+                    starh2.internal.test_sleep.threadSleepMs(1);
                 }
                 return;
             }
@@ -331,7 +331,7 @@ const Started = struct {
     fn joinAll(self: *Started) void {
         for (self.list[0..self.n]) |c| {
             while (!c.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-            starh2.test_sleep.joinThread(c.thread);
+            starh2.internal.test_sleep.joinThread(c.thread);
         }
         self.n = 0;
     }

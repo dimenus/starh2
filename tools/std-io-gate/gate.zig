@@ -780,7 +780,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 3;
     }
     if (total != 0) {
-        std.debug.print("std-io-gate: {d} banned uses: std.Io concurrency (use zio, or ask Ryan), or a blocking sleep outside {s} (a task uses zio.sleep; an OS thread uses starh2.test_sleep)\n", .{ total, sleep_helper });
+        std.debug.print("std-io-gate: {d} banned uses: std.Io concurrency (use zio, or ask Ryan), or a blocking sleep outside {s} (a task uses zio.sleep; an OS thread uses starh2.internal.test_sleep)\n", .{ total, sleep_helper });
         return 1;
     }
     std.debug.print("std-io-gate: 0 banned uses\n", .{});
@@ -902,7 +902,7 @@ test "our own modules resolve; a dependency's module does not" {
         \\const frame_log = @import("frame_log.zig");
         \\const starh2 = @import("starh2");
         \\fn note(self: *Conn, ev: ?frame_log.Event) void {}
-        \\var q: starh2.edge.Queue = undefined;
+        \\var q: starh2.internal.edge.Queue = undefined;
         \\var e: @import("io_queue.zig").Queue = undefined;
     , &.{});
     try expectFindings(
@@ -990,7 +990,7 @@ test "blocking sleeps: zio and std.Io sleeps, comments and strings are not findi
     try expectSleeps(
         \\zio.sleep(.fromMilliseconds(2)) catch {};
         \\try io.sleep(.fromMilliseconds(1), .awake);
-        \\starh2.test_sleep.threadSleepMs(5);
+        \\starh2.internal.test_sleep.threadSleepMs(5);
         \\// nanosleep here is a comment
         \\/// so is std.Thread.sleep
         \\const msg = "nanosleep in a string";

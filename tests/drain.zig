@@ -17,7 +17,7 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const support = @import("support.zig");
 
-const conn_mod = starh2.edge.connection;
+const conn_mod = starh2.internal.edge.connection;
 const pinned = conn_mod.zio_scheduling == .pinned;
 const executors = 4;
 const max_gap_ms = 50;

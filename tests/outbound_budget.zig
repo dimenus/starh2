@@ -37,8 +37,8 @@ const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
-const conn_mod = starh2.edge.connection;
-const wire_pump = starh2.edge.wire_pump;
+const conn_mod = starh2.internal.edge.connection;
+const wire_pump = starh2.internal.edge.wire_pump;
 const om = conn_mod.outbound_memory;
 
 const Transport = wire_client.Transport;
@@ -152,7 +152,7 @@ fn serverFor(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, lim
 /// scenario runs.
 fn limitsFor(budget: usize, server_budget: usize) starh2.Limits {
     var limits = starh2.Limits.defaults;
-    limits.inbound_wire_chunks_per_connection = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
+    limits.inbound_wire_chunks_per_connection = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
     limits.outbound_bytes_per_stream = stream_cap;
     limits.outbound_bytes_per_connection = budget;
     limits.outbound_bytes_per_server = server_budget;
@@ -302,7 +302,7 @@ fn joinClient(c: *Client, t: std.Thread) !void {
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (c.err) |err| return err;
 }
 
@@ -740,7 +740,7 @@ fn runInline(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // The budget is full. A complete handler takes its place BEHIND the
     // waiting writer: the actor does not run it, and does not reset it.
     c.cmd.store(@backingInt(Cmd.send_inline), .release);
-    if (comptime starh2.edge.test_hook.on) {
+    if (comptime starh2.internal.edge.test_hook.on) {
         const Ctx = struct { n: usize };
         try waitFor("the inline gate to hold the job back", Ctx{ .n = gated_0 }, struct {
             fn f(x: Ctx) bool {
@@ -942,7 +942,7 @@ fn runEmpties(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !v
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (e.err) |err| return err;
     try std.testing.expectEqual(@as(usize, empty_streams), e.ended);
     try std.testing.expectEqual(@as(usize, 0), e.resets);

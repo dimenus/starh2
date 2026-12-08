@@ -49,7 +49,7 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
+const frame = starh2.internal.core.frame;
 const Wire = wire_client.Wire;
 const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;

@@ -753,6 +753,20 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // The bench server's core count lives beside it, not in the library;
+    // its test runs in `test`.
+    const physical_cpus_tests = b.addTest(.{
+        .name = "physical_cpus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/physical_cpus.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = test_filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(physical_cpus_tests).step);
+
     // Cross release targets — compile-only gates (see tools/README.md for Linux RUN).
     const release_queries = [_]struct { name: []const u8, query: std.Target.Query }{
         .{ .name = "x86_64-linux-musl", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },

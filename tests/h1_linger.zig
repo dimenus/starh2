@@ -38,7 +38,7 @@ fn upload(_: *anyopaque, req: *const starh2.Request, resp: *starh2.CompleteRespo
 fn busy(_: *anyopaque, _: *const starh2.Request, resp: *starh2.CompleteResponse) anyerror!void {
     // On purpose: the actor stays busy while the client's bytes sit in the
     // socket (the `queued` linger reason).
-    starh2.test_sleep.holdExecutorMs(150);
+    starh2.internal.test_sleep.holdExecutorMs(150);
     try resp.send(200, &.{}, "busy");
 }
 
@@ -59,7 +59,7 @@ fn startRig(rig: *Rig, rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) 
     try rig.start(rt, gpa, .{ .endpoints = &.{ep}, .routes = &routes, .limits = support.shortDrainLimits(), .tls = tr == .tls, .release = null });
 }
 
-const h1 = starh2.edge.h1;
+const h1 = starh2.internal.edge.h1;
 const Reason = h1.LingerReason;
 
 /// The process-wide linger counters, read before and after a case.

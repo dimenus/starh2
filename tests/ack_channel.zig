@@ -32,8 +32,8 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 
-const conn_mod = starh2.edge.connection;
-const frame = starh2.core.frame;
+const conn_mod = starh2.internal.edge.connection;
+const frame = starh2.internal.core.frame;
 const dummy: u8 = 0;
 
 const body_bytes = 2000;
@@ -297,8 +297,8 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
 
     // One completion per DATA frame is what fills the channel here; packing
     // small frames into shared chunks would need 4 times the traffic.
-    starh2.edge.emit_batch.test_pack_small_data.store(false, .release);
-    defer starh2.edge.emit_batch.test_pack_small_data.store(true, .release);
+    starh2.internal.edge.emit_batch.test_pack_small_data.store(false, .release);
+    defer starh2.internal.edge.emit_batch.test_pack_small_data.store(true, .release);
     conn_mod.test_ack_room_pauses.store(0, .release);
     conn_mod.test_ack_room_waits.store(0, .release);
     conn_mod.test_ack_bound_refusals.store(0, .release);
@@ -347,7 +347,7 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
     // join holds this executor's thread, and the connection's actor and
     // pumps may be placed on it.
     while (!client.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(thread);
+    starh2.internal.test_sleep.joinThread(thread);
 
     const want = client.body_total + client.flush_total;
     const waits = conn_mod.test_ack_room_waits.load(.acquire);
@@ -367,7 +367,7 @@ fn runCase(rt: *zio.Runtime, gpa: std.mem.Allocator, outbound_bytes: usize, case
     try std.testing.expect(frames_while_held >= capacity / 2);
     try std.testing.expect(answered_while_held < want);
     try std.testing.expectEqual(want, client.answered());
-    if (comptime starh2.edge.test_hook.on) {
+    if (comptime starh2.internal.edge.test_hook.on) {
         try std.testing.expect(conn_mod.test_ack_room_pauses.load(.acquire) > 0);
         // A refused push fails the connection closed, so the client would
         // have failed already; this names the cause.

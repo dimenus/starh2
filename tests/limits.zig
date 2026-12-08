@@ -9,7 +9,7 @@ test "counting allocator: Server.init under published ceiling" {
         .max_streams_per_connection = 4,
         .max_streams_per_server = 8,
         .max_task_handlers = 8,
-        .inbound_wire_chunks_per_connection = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
+        .inbound_wire_chunks_per_connection = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
         .outbound_bytes_per_stream = 4 * 1024,
         // The write pool (3 chunks) and one stream's cap must fit the budget.
         .outbound_bytes_per_connection = 64 * 1024,
@@ -69,7 +69,7 @@ test "fail-index iteration: Server.init fails closed" {
         .max_streams_per_connection = 2,
         .max_streams_per_server = 4,
         .max_task_handlers = 4,
-        .inbound_wire_chunks_per_connection = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
+        .inbound_wire_chunks_per_connection = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
         .outbound_bytes_per_stream = 1024,
         .outbound_bytes_per_connection = 64 * 1024,
         // Nested: arena <= connection <= server / 8 (a client's share).
@@ -136,7 +136,7 @@ test "counting allocator peak under live hello stays under ceiling" {
         .max_streams_per_connection = 4,
         .max_streams_per_server = 8,
         .max_task_handlers = 8,
-        .inbound_wire_chunks_per_connection = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
+        .inbound_wire_chunks_per_connection = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS,
         .outbound_bytes_per_stream = 4 * 1024,
         // The write pool (3 chunks) and one stream's cap must fit the budget.
         .outbound_bytes_per_connection = 64 * 1024,
@@ -200,8 +200,8 @@ test "counting allocator peak under live hello stays under ceiling" {
     zio.sleep(.fromMilliseconds(30)) catch {};
     const port = server.localAddress(0).getPort();
 
-    const frame = starh2.core.frame;
-    const hpack = starh2.core.hpack;
+    const frame = starh2.internal.core.frame;
+    const hpack = starh2.internal.core.hpack;
     const client_gpa = std.testing.allocator;
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(client_gpa);
@@ -320,7 +320,7 @@ test "h2c: a write queue smaller than one pop's reservation is rejected at boot 
     // One pop pushes up to `pushes_per_pop` (2) chunks and the drain's tail one
     // more: 3. The h2c write queue is `inbound_wire_chunks_per_connection` slots
     // with no extra, so a smaller queue never has room for a pop.
-    const min_slots = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
+    const min_slots = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
     try std.testing.expectEqual(@as(usize, 3), min_slots);
     const gpa = std.testing.allocator;
     const addr = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0);
@@ -345,7 +345,7 @@ test "h2c: a write queue smaller than one pop's reservation is rejected at boot 
 }
 
 test "frame pool: settings that cannot hold the preface and a terminal frame are InvalidConfig, the smallest that can are accepted" {
-    const frame = starh2.core.frame;
+    const frame = starh2.internal.core.frame;
     var lim = starh2.Limits.defaults;
     // The biggest control frame is the preface SETTINGS, 45 bytes: judged by
     // the encoded frame, not by the 9-byte header the old check used.

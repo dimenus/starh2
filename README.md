@@ -195,7 +195,7 @@ try resp.send(200, &.{}, signals.query);
 Datastar sends client-side state as JSON, in the `datastar` query parameter for
 a GET and in the body otherwise. This module is that convention and nothing
 else. The generic parts, form decoding and parameter lookup, stay in
-`starh2.http.form`, because they are ordinary HTTP.
+`starh2.form`, because they are ordinary HTTP.
 
 Signal JSON is attacker-controlled, so size, nesting depth, and field count are
 bounded before the typed parse runs. Values live in the request arena.

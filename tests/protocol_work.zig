@@ -17,10 +17,10 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
-const accounts = starh2.edge.accounts;
-const conn_mod = starh2.edge.connection;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
+const accounts = starh2.internal.edge.accounts;
+const conn_mod = starh2.internal.edge.connection;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
@@ -448,7 +448,7 @@ test "a refused upload that stops sending gets its 413 and RST_STREAM NO_ERROR, 
 }
 
 fn holdEmit(on: bool) void {
-    if (comptime starh2.edge.test_hook.on) conn_mod.test_hold_emit.store(on, .release);
+    if (comptime starh2.internal.edge.test_hook.on) conn_mod.test_hold_emit.store(on, .release);
 }
 
 /// `refusedInner`, with the server's drain held while the upload is refused,
@@ -495,14 +495,14 @@ fn heldRefusedClient(gpa: std.mem.Allocator, tr: Transport, port: u16, r: *Refus
 
 /// Turns in which the reset sweep found a 413 still queued (observe builds).
 fn resetWaited() usize {
-    if (comptime !starh2.edge.test_hook.on) return 0;
+    if (comptime !starh2.internal.edge.test_hook.on) return 0;
     return conn_mod.test_reset_waited_on_response.load(.acquire);
 }
 
 fn heldRefusedUpload(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Transport) !void {
     // Without the hold this would be `refusedUpload` again, passing without
     // testing the case it names.
-    if (comptime !starh2.edge.test_hook.on) {
+    if (comptime !starh2.internal.edge.test_hook.on) {
         std.debug.print("protocol work refused upload, drain held ({s}): SKIPPED: connection.test_hold_emit is compiled out (build without -Dobserve)\n", .{@tagName(tr)});
         return error.SkipZigTest;
     }

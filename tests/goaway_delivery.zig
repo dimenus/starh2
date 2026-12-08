@@ -18,8 +18,8 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const tls = @import("tls");
 
-const frame = starh2.core.frame;
-const wire_pump = starh2.edge.wire_pump;
+const frame = starh2.internal.core.frame;
+const wire_pump = starh2.internal.edge.wire_pump;
 
 const client_deadline_ns = 10 * std.time.ns_per_s;
 const max_frames = 64;
@@ -453,7 +453,7 @@ fn runScenario(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, s
     }
     // Wait inside zio so this executor keeps serving the connection.
     while (!out.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (graceful) {
         serve_handle.join() catch {};
         serving = false;
@@ -926,7 +926,7 @@ const StalledCheck = enum {
 
 fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, stall: Stall, check_kind: StalledCheck, label: []const u8) !void {
     const io = rt.io();
-    const conn_mod = starh2.edge.connection;
+    const conn_mod = starh2.internal.edge.connection;
     const routes = [_]starh2.Route{
         .{ .method = .GET, .path = "/flood", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = flood } } },
         .{ .method = .GET, .path = "/stubborn", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = stubborn } } },
@@ -997,7 +997,7 @@ fn runStalled(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, st
     const t = try std.Thread.spawn(.{}, stalledMain, .{ server.localAddress(0).getPort(), gpa, transport, stall, &st });
     defer {
         st.release.store(true, .release);
-        starh2.test_sleep.joinThread(t);
+        starh2.internal.test_sleep.joinThread(t);
     }
 
     const give_up = support.nowNs() + client_deadline_ns;
@@ -1282,7 +1282,7 @@ const no_wake_pressure_normal_ms = 5000;
 const no_wake_pressure_max_connections = 8;
 const no_wake_pressure_fillers = 2;
 comptime {
-    std.debug.assert(starh2.edge.accounts.Share.of(no_wake_pressure_max_connections).mark == no_wake_pressure_fillers);
+    std.debug.assert(starh2.internal.edge.accounts.Share.of(no_wake_pressure_max_connections).mark == no_wake_pressure_fillers);
 }
 
 const IdleRun = struct {
@@ -1578,7 +1578,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
     // Connections that stay open through the no-wake measurement: the
     // pressure case's fillers.
     const base: usize = if (pressure) no_wake_pressure_fillers else 0;
-    const expiries_before = starh2.edge.connection.response_wire_expiries.load(.acquire);
+    const expiries_before = starh2.internal.edge.connection.response_wire_expiries.load(.acquire);
     defer wire_pump.test_hold_writes.store(false, .release);
     idle_cause_seen.store(false, .release);
     idle_cause_was_closed.store(false, .release);
@@ -1634,7 +1634,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
         while (server.active_connections.load(.acquire) <= base) {
             if (support.nowNs() >= connect_deadline) {
                 run.release.store(true, .release);
-                starh2.test_sleep.joinThread(t);
+                starh2.internal.test_sleep.joinThread(t);
                 return error.ClientNeverConnected;
             }
             zio.sleep(.fromMilliseconds(1)) catch {};
@@ -1648,7 +1648,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
             if (support.nowNs() >= stop) {
                 wire_pump.test_hold_writes.store(false, .release);
                 run.release.store(true, .release);
-                starh2.test_sleep.joinThread(t);
+                starh2.internal.test_sleep.joinThread(t);
                 std.debug.print("{s}: still open {d} ms after it was admitted\n", .{ label, (support.nowNs() - t_start) / std.time.ns_per_ms });
                 return error.HeldPastIdleTimeout;
             }
@@ -1661,7 +1661,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
     }
     // Wait inside zio so this executor keeps serving the connection.
     while (!run.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (run.err) |err| return err;
     // The client saw the close; the server's slot goes back just after it.
     const stop = support.nowNs() + 2 * std.time.ns_per_s;
@@ -1669,7 +1669,7 @@ fn runIdle(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, case:
         if (support.nowNs() >= stop) return error.ConnectionStillCounted;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    const expiries = starh2.edge.connection.response_wire_expiries.load(.acquire) - expiries_before;
+    const expiries = starh2.internal.edge.connection.response_wire_expiries.load(.acquire) - expiries_before;
     if (case == .stream_ends_with_no_wake) {
         // Through the whole graceful path, not cut: the client's wait, the handler,
         // one limit, the PING, the drain, and the close deadline (the writer is
@@ -1894,7 +1894,7 @@ fn runOutlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !v
     var run: IdleRun = .{};
     const t = try std.Thread.spawn(.{}, outliveClient, .{ server.localAddress(0).getPort(), gpa, transport, &run });
     while (!run.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (run.err) |err| return err;
     try std.testing.expect(outlive_started.load(.acquire));
     const t_gone = support.nowNs();
@@ -2111,7 +2111,7 @@ const H1OutliveClient = struct {
         // Closed (`peer_close`) or let go (`shutdown`) when the test says, so
         // the handler's first event has been acknowledged to it first.
         while (!c.release.load(.acquire)) {
-            starh2.test_sleep.threadSleepMs(5);
+            starh2.internal.test_sleep.threadSleepMs(5);
         }
     }
 };
@@ -2145,7 +2145,7 @@ fn h1ServedOk(port: u16, transport: H1Transport) !void {
     var c: H1OkClient = .{ .port = port, .transport = transport };
     const t = try std.Thread.spawn(.{}, H1OkClient.main, .{&c});
     while (!c.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (c.err) |err| return err;
 }
 
@@ -2180,7 +2180,7 @@ fn runH1Outlive(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Transport
     defer {
         server.requestShutdown();
         client.release.store(true, .release);
-        if (client_thread) |t| starh2.test_sleep.joinThread(t);
+        if (client_thread) |t| starh2.internal.test_sleep.joinThread(t);
         serve_deadline.join(&server, &serve_handle);
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
@@ -2389,7 +2389,7 @@ const H1StalledClient = struct {
         try w.send("GET /flood HTTP/1.1\r\nHost: localhost\r\n\r\n");
         c.ready.store(true, .release);
         while (!c.release.load(.acquire)) {
-            starh2.test_sleep.threadSleepMs(5);
+            starh2.internal.test_sleep.threadSleepMs(5);
         }
     }
 };
@@ -2424,7 +2424,7 @@ fn runH1BlockedWrite(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: H1Tran
     defer {
         server.requestShutdown();
         client.release.store(true, .release);
-        if (client_thread) |t| starh2.test_sleep.joinThread(t);
+        if (client_thread) |t| starh2.internal.test_sleep.joinThread(t);
         serve_deadline.join(&server, &serve_handle);
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
@@ -2528,7 +2528,7 @@ const H1Exchange = struct {
         @memcpy(c.got[0..c.got_len], w.plain.items[0..c.got_len]);
         c.answered.store(true, .release);
         while (c.hold and !c.release.load(.acquire)) {
-            starh2.test_sleep.threadSleepMs(5);
+            starh2.internal.test_sleep.threadSleepMs(5);
         }
     }
 
@@ -2599,7 +2599,7 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
             defer {
                 h1r_hold.store(false, .release);
                 first.release.store(true, .release);
-                starh2.test_sleep.joinThread(t1);
+                starh2.internal.test_sleep.joinThread(t1);
             }
             const deadline = support.nowNs() + 5 * std.time.ns_per_s;
             while (h1r_running.load(.acquire) != 1) {
@@ -2609,7 +2609,7 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
             var second: H1Exchange = .{ .port = port, .req = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n", .want = "connection: close\r\n\r\n" };
             const t2 = try std.Thread.spawn(.{}, H1Exchange.main, .{&second});
             while (!second.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-            starh2.test_sleep.joinThread(t2);
+            starh2.internal.test_sleep.joinThread(t2);
             if (second.err) |err| return err;
             std.debug.print("h1 refusal task_bound: {s}\n", .{second.text()});
             try std.testing.expect(std.mem.startsWith(u8, second.text(), "HTTP/1.1 503"));
@@ -2622,7 +2622,7 @@ fn runH1Refusal(rt: *zio.Runtime, gpa: std.mem.Allocator, kind: H1Refusal) !void
             var c: H1Exchange = .{ .port = port, .req = "GET /alloc HTTP/1.1\r\nHost: localhost\r\n\r\n", .want = "connection: close\r\n\r\n" };
             const t = try std.Thread.spawn(.{}, H1Exchange.main, .{&c});
             while (!c.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-            starh2.test_sleep.joinThread(t);
+            starh2.internal.test_sleep.joinThread(t);
             if (c.err) |err| return err;
             std.debug.print("h1 refusal {s}: {s}\n", .{ @tagName(kind), c.text() });
             try std.testing.expect(std.mem.startsWith(u8, c.text(), "HTTP/1.1 500"));
@@ -2731,7 +2731,7 @@ const H1Drainer = struct {
             break Wire.openAlpn(tsan_allocator.pageAllocator(), .tls, c.port, null, "http/1.1") catch |err| switch (err) {
                 error.Connect => {
                     if (!c.connect_retry or support.nowNs() >= deadline) return err;
-                    starh2.test_sleep.threadSleepMs(2);
+                    starh2.internal.test_sleep.threadSleepMs(2);
                     continue;
                 },
                 else => return err,
@@ -2762,7 +2762,7 @@ const H1MultiTally = struct {
 
 fn runH1MultiChunk(rt: *zio.Runtime, gpa: std.mem.Allocator, trigger: H1MultiTrigger, tally: *H1MultiTally) !void {
     const io = rt.io();
-    const server_mod = starh2.edge.server;
+    const server_mod = starh2.internal.edge.server;
     const routes = [_]starh2.Route{
         .{ .method = .GET, .path = "/multi", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = h1MultiChunkWriter } } },
     };
@@ -2807,7 +2807,7 @@ fn runH1MultiChunk(rt: *zio.Runtime, gpa: std.mem.Allocator, trigger: H1MultiTri
         server.requestShutdown();
         if (trigger == .canceled_serve) server_mod.test_accept_spawn_gate.store(true, .release);
         client.release.store(true, .release);
-        if (client_thread) |t| starh2.test_sleep.joinThread(t);
+        if (client_thread) |t| starh2.internal.test_sleep.joinThread(t);
         serve_deadline.join(&server, &serve_handle);
     }
     const t0 = support.nowNs();
@@ -2951,12 +2951,12 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }
     try server.waitUntilListening(5 * std.time.ns_per_s);
     const port = server.localAddress(0).getPort();
-    starh2.edge.h1.test_tls_failures_max.store(0, .release);
-    const failures_before = starh2.edge.h1.test_tls_failures.load(.acquire);
+    starh2.internal.edge.h1.test_tls_failures_max.store(0, .release);
+    const failures_before = starh2.internal.edge.h1.test_tls_failures.load(.acquire);
     var c: H1Resetter = .{ .port = port };
     const t = try std.Thread.spawn(.{}, H1Resetter.main, .{&c});
     while (!c.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (c.err) |err| return err;
     // Every reset connection is gone, and the server still serves.
     const t0 = support.nowNs();
@@ -2966,7 +2966,7 @@ fn runH1Reset(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     }
     try h1ServedOk(port, .tls);
     std.debug.print("h1 tls reset: {d} connections reset during or right after the request; the server still serves\n", .{h1x_rounds});
-    const h1 = starh2.edge.h1;
+    const h1 = starh2.internal.edge.h1;
     const failures = h1.test_tls_failures.load(.acquire) - failures_before;
     const most = h1.test_tls_failures_max.load(.acquire);
     std.debug.print("h1 tls reset: {d} TLS pump failures in all, at most {d} on one connection\n", .{ failures, most });

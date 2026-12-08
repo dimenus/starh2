@@ -32,7 +32,7 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const watchdog = starh2.edge.watchdog;
+const watchdog = starh2.internal.edge.watchdog;
 const Wire = wire_client.Wire;
 const nowNs = support.nowNs;
 const ms = std.time.ns_per_ms;
@@ -163,7 +163,7 @@ const Client = struct {
                     std.debug.print("watchdog client {s} ({t}): no report within {d} ms of the request\n", .{ self.path, self.proto, report_deadline_ms });
                     return error.NoReport;
                 }
-                starh2.test_sleep.threadSleepMs(1);
+                starh2.internal.test_sleep.threadSleepMs(1);
             }
             release.store(true, .release);
         }
@@ -214,7 +214,7 @@ fn request(rig: *Rig, proto: Proto, path: []const u8, release_on_report: bool) !
     resetFlags();
     var c: Client = .{ .gpa = rig.gpa, .proto = proto, .port = protoPort(rig, proto), .path = path, .release_on_report = release_on_report, .reports_before = reports() };
     const t = try std.Thread.spawn(.{}, Client.main, .{&c});
-    defer starh2.test_sleep.joinThread(t);
+    defer starh2.internal.test_sleep.joinThread(t);
     try waitClient(&c);
 }
 
@@ -223,7 +223,7 @@ fn napThenQuick(rig: *Rig) !void {
     resetFlags();
     var a: Client = .{ .gpa = rig.gpa, .proto = .h2c, .port = protoPort(rig, .h2c), .path = "/nap-spin", .release_on_report = true, .reports_before = reports() };
     const ta = try std.Thread.spawn(.{}, Client.main, .{&a});
-    defer starh2.test_sleep.joinThread(ta);
+    defer starh2.internal.test_sleep.joinThread(ta);
     const until = nowNs() + report_deadline_ms * ms;
     while (!napping.load(.acquire)) {
         if (nowNs() >= until) {
@@ -234,7 +234,7 @@ fn napThenQuick(rig: *Rig) !void {
     }
     var b: Client = .{ .gpa = rig.gpa, .proto = .h2c, .port = protoPort(rig, .h2c), .path = "/quick" };
     const tb = try std.Thread.spawn(.{}, Client.main, .{&b});
-    defer starh2.test_sleep.joinThread(tb);
+    defer starh2.internal.test_sleep.joinThread(tb);
     try waitClient(&b);
     try waitClient(&a);
 }

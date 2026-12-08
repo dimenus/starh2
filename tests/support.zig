@@ -5,7 +5,7 @@ const zio = @import("zio");
 const starh2 = @import("starh2");
 const serve_deadline = @import("serve_deadline.zig");
 
-const accounts = starh2.edge.accounts;
+const accounts = starh2.internal.edge.accounts;
 
 pub fn nowNs() u64 {
     return zio.Timestamp.now(.monotonic).toNanoseconds();
@@ -21,7 +21,7 @@ pub fn realNow() std.Io.Timestamp {
 
 /// Block this OS thread. Panics on a zio executor thread (`test_sleep`).
 pub fn sleepMs(ms: u64) void {
-    starh2.test_sleep.threadSleepMs(ms);
+    starh2.internal.test_sleep.threadSleepMs(ms);
 }
 
 /// Two executors and a small stack pool that keeps a few stacks warm.

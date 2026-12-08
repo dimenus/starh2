@@ -18,10 +18,11 @@
 const std = @import("std");
 const zio = @import("zio");
 const starh2 = @import("starh2");
+const physical_cpus = @import("physical_cpus.zig");
 
 const dummy: u8 = 0;
 
-const conn_mod = starh2.edge.connection;
+const conn_mod = starh2.internal.edge.connection;
 const trace = conn_mod.trace;
 
 /// Bench-only counting wrapper. Installed on the server GPA when `--trace` is
@@ -312,9 +313,9 @@ fn traceHandler(_: *anyopaque, _: *const starh2.Request, resp: *starh2.Response)
             "\"alloc_overflow\":{d},\"sites\":{s}",
         .{ allocs, alloc_bytes, alloc_ns, frees, free_bytes, free_ns, overflow, sites_buf[0..sites_len] },
     );
-    try starh2.edge.tls_edge.writeFailJson(&w);
-    if (comptime starh2.edge.test_hook.on) {
-        try starh2.edge.tls_edge.pump_trace.writeJson(&w);
+    try starh2.internal.edge.tls_edge.writeFailJson(&w);
+    if (comptime starh2.internal.edge.test_hook.on) {
+        try starh2.internal.edge.tls_edge.pump_trace.writeJson(&w);
     }
     try w.writeAll("}\n");
     try resp.send(200, &.{.{ .name = "content-type", .value = "application/json" }}, w.buffered());
@@ -979,7 +980,7 @@ var g_counting: ?*CountingGpa = null;
 /// (Linux): with huge pages it can be far above `resident`. Elsewhere it is
 /// `null` and `touched_bytes_note` says it is not available; a `mincore`
 /// failure on Linux is `null` with `touched_bytes_error` naming it.
-var g_requests: ?*const starh2.edge.request_pool.RequestPool = null;
+var g_requests: ?*const starh2.internal.edge.request_pool.RequestPool = null;
 /// For `/stats`: `Server.stats()`, read while the server runs. Not const:
 /// `?top=` reads the client table under its lock.
 var g_server: ?*starh2.Server = null;
@@ -1000,14 +1001,14 @@ fn statsHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Complet
     const server = g_server orelse return resp.send(500, &.{}, "no server\n");
     const s = server.stats();
     var top: usize = 0;
-    var by: starh2.edge.accounts.Resource = .connections;
+    var by: starh2.internal.edge.accounts.Resource = .connections;
     var it = std.mem.splitScalar(u8, req.query, '&');
     while (it.next()) |kv| {
         if (std.mem.startsWith(u8, kv, "top=")) {
             top = std.fmt.parseInt(usize, kv[4..], 10) catch return resp.send(400, &.{}, "top: not a number\n");
             if (top > 100) return resp.send(400, &.{}, "top: at most 100\n");
         } else if (std.mem.startsWith(u8, kv, "by=")) {
-            by = std.meta.stringToEnum(starh2.edge.accounts.Resource, kv[3..]) orelse return resp.send(400, &.{}, "by: not a resource name\n");
+            by = std.meta.stringToEnum(starh2.internal.edge.accounts.Resource, kv[3..]) orelse return resp.send(400, &.{}, "by: not a resource name\n");
         }
     }
     const buf = try req.arena.alloc(u8, 64 * 1024);
@@ -1016,22 +1017,22 @@ fn statsHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Complet
     try w.print(",\"request_pool\":{{\"resident\":{d},\"held\":{d},\"refused\":{{", .{ s.request_pool.resident_bytes, s.request_pool.held_bytes });
     // Every reason, by name, so a new one shows up here by itself.
     for (s.request_pool.refused, 0..) |v, i| {
-        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.edge.request_pool.Reason, @fromBackingInt(@intCast(i)))), v });
+        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.internal.edge.request_pool.Reason, @fromBackingInt(@intCast(i)))), v });
     }
     try w.writeAll("}}");
     try w.writeAll(",\"client_share_refusals\":{");
     for (s.client_share_refusals, 0..) |v, i| {
-        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.edge.accounts.Resource, @fromBackingInt(@intCast(i)))), v });
+        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.internal.edge.accounts.Resource, @fromBackingInt(@intCast(i)))), v });
     }
     try w.print("}},\"client_rate_refusals\":{{\"connection_start\":{d},\"handshake_start\":{d}}},\"client_table_full\":{d}", .{ s.client_rate_refusals[0], s.client_rate_refusals[1], s.client_table_full });
     try w.writeAll(",\"route_share_refusals\":{");
     for (s.route_share_refusals, 0..) |v, i| {
-        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.edge.accounts.RouteResource, @fromBackingInt(@intCast(i)))), v });
+        try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(starh2.internal.edge.accounts.RouteResource, @fromBackingInt(@intCast(i)))), v });
     }
     try w.print("}},\"stream_bound_refusals\":{d},\"task_bound_refusals\":{d},\"connection_bound_waits\":{d},\"proxy_untrusted\":{d},\"proxy_header_failures\":{d},\"accept_errors\":{d}", .{ s.stream_bound_refusals, s.task_bound_refusals, s.connection_bound_waits, s.proxy_untrusted, s.proxy_header_failures, s.accept_errors });
     // Every close reason, by name, so a new one shows up here by itself.
     try w.writeAll(",\"close_reasons\":{");
-    for (std.enums.values(starh2.edge.connection.CloseReason), 0..) |r, i| {
+    for (std.enums.values(starh2.internal.edge.connection.CloseReason), 0..) |r, i| {
         try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(r), s.close_reasons.get(r) });
     }
     try w.writeAll("}");
@@ -1048,22 +1049,22 @@ fn statsHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.Complet
 
 /// `"top":{"by":...,"clients":[...]}`: the `n` clients holding the most of
 /// `by`, most first; each with its holders and every count.
-fn writeTopHolders(w: *std.Io.Writer, table: *starh2.edge.accounts.Table, n: usize, by: starh2.edge.accounts.Resource) !void {
-    const Entry = starh2.edge.accounts.Table.Entry;
+fn writeTopHolders(w: *std.Io.Writer, table: *starh2.internal.edge.accounts.Table, n: usize, by: starh2.internal.edge.accounts.Resource) !void {
+    const Entry = starh2.internal.edge.accounts.Table.Entry;
     // The whole slab can be live: one entry per record.
     const all = try std.heap.page_allocator.alloc(Entry, table.records.len);
     defer std.heap.page_allocator.free(all);
     const live = table.snapshot(all);
     std.mem.sort(Entry, live, by, struct {
-        fn more(res: starh2.edge.accounts.Resource, a: Entry, b: Entry) bool {
+        fn more(res: starh2.internal.edge.accounts.Resource, a: Entry, b: Entry) bool {
             return a.count(res) > b.count(res);
         }
     }.more);
     try w.print(",\"top\":{{\"by\":\"{s}\",\"live_clients\":{d},\"clients\":[", .{ @tagName(by), live.len });
     for (live[0..@min(n, live.len)], 0..) |e, i| {
-        try w.print("{s}{{\"client\":\"{f}\",\"holders\":{d}", .{ if (i == 0) "" else ",", starh2.edge.accounts.fmtKey(e.key), e.holders });
+        try w.print("{s}{{\"client\":\"{f}\",\"holders\":{d}", .{ if (i == 0) "" else ",", starh2.internal.edge.accounts.fmtKey(e.key), e.holders });
         for (e.counts, 0..) |v, ri| {
-            try w.print(",\"{s}\":{d}", .{ @tagName(@as(starh2.edge.accounts.Resource, @fromBackingInt(@intCast(ri)))), v });
+            try w.print(",\"{s}\":{d}", .{ @tagName(@as(starh2.internal.edge.accounts.Resource, @fromBackingInt(@intCast(ri)))), v });
         }
         try w.writeAll("}");
     }
@@ -1084,16 +1085,16 @@ fn memHandler(_: *anyopaque, req: *const starh2.Request, resp: *starh2.CompleteR
     try resp.send(200, &.{}, w.buffered());
 }
 
-fn writePoolCounters(w: *std.Io.Writer, pool: *const starh2.edge.request_pool.RequestPool) !void {
+fn writePoolCounters(w: *std.Io.Writer, pool: *const starh2.internal.edge.request_pool.RequestPool) !void {
     const s = pool.snapshot();
     try w.print("{{\"resident\":{d},\"resident_high\":{d},\"held\":{d},\"held_high\":{d},\"refused\":{{\"request_cap\":{d},\"connection_cap\":{d},\"server_cap\":{d}}},\"classes\":[", .{
         s.resident_bytes,
         s.resident_high,
         s.held_bytes,
         s.held_high,
-        s.refused[@backingInt(starh2.edge.request_pool.Reason.request_cap)],
-        s.refused[@backingInt(starh2.edge.request_pool.Reason.connection_cap)],
-        s.refused[@backingInt(starh2.edge.request_pool.Reason.server_cap)],
+        s.refused[@backingInt(starh2.internal.edge.request_pool.Reason.request_cap)],
+        s.refused[@backingInt(starh2.internal.edge.request_pool.Reason.connection_cap)],
+        s.refused[@backingInt(starh2.internal.edge.request_pool.Reason.server_cap)],
     });
     for (s.classes[0..s.class_count], 0..) |c, i| {
         if (i != 0) try w.writeAll(",");
@@ -1166,11 +1167,11 @@ fn writeGpaCounters(w: *std.Io.Writer, c: *CountingGpa) !void {
         om.drain_memory_pauses.load(.monotonic),
         om.server_cap_refusals.load(.monotonic),
         om.slab_pool_refusals.load(.monotonic),
-        starh2.core.session.control_frames_built.load(.monotonic),
-        starh2.core.hpack.table_insertions.load(.monotonic),
+        starh2.internal.core.session.control_frames_built.load(.monotonic),
+        starh2.internal.core.hpack.table_insertions.load(.monotonic),
         conn_mod.h2_work.tls_leftovers.load(.monotonic),
         conn_mod.h2_work.response_header_lists.load(.monotonic),
-        starh2.core.session.body_idle_expiries.load(.monotonic),
+        starh2.internal.core.session.body_idle_expiries.load(.monotonic),
     });
 }
 
@@ -1238,9 +1239,9 @@ fn parseRuntimeArgs(gpa: std.mem.Allocator, process_args: std.process.Args) !Run
     return out;
 }
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
-const tls_edge = starh2.edge.tls_edge;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
+const tls_edge = starh2.internal.edge.tls_edge;
 
 const self_drive_in_flight: usize = 10;
 
@@ -1559,7 +1560,7 @@ pub fn main(init: std.process.Init) !void {
             .slab_slots = 256,
             .prewarm = 256,
         },
-        .executors = .exact(if (runtime_args.executors) |n| n else starh2.physical_cpus.executorCount()),
+        .executors = .exact(if (runtime_args.executors) |n| n else physical_cpus.executorCount()),
     });
     defer rt.deinit();
     // The knob is a process-wide switch in the zio fork (announce-ab); a pin

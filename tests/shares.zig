@@ -39,10 +39,10 @@ const serve_deadline = @import("serve_deadline.zig");
 const route_share = @import("route_share.zig");
 const support = @import("support.zig");
 
-const accounts = starh2.edge.accounts;
-const proxy = starh2.edge.proxy_protocol;
-const hpack = starh2.core.hpack;
-const frame = starh2.core.frame;
+const accounts = starh2.internal.edge.accounts;
+const proxy = starh2.internal.edge.proxy_protocol;
+const hpack = starh2.internal.core.hpack;
+const frame = starh2.internal.core.frame;
 const Wire = wire_client.Wire;
 const Peer = starh2.Peer;
 
@@ -1135,7 +1135,7 @@ fn outboundRow(rt: *zio.Runtime, gpa: std.mem.Allocator, tr: Tr) !void {
     // floor fits under it.
     limits.outbound_bytes_per_server = 1024 * kib;
     limits.outbound_bytes_per_connection = 128 * kib;
-    limits.inbound_wire_chunks_per_connection = starh2.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
+    limits.inbound_wire_chunks_per_connection = starh2.internal.core.limits.H2C_MIN_WRITE_QUEUE_CHUNKS;
     // No stream clock may end a held write during the test.
     limits.response_min_rate_grace_ns = 60 * std.time.ns_per_s;
     const mark = 256 * kib;

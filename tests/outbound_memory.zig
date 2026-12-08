@@ -23,10 +23,10 @@ const support = @import("support.zig");
 
 const wire_client = @import("wire_client.zig");
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
-const conn_mod = starh2.edge.connection;
-const wire_pump = starh2.edge.wire_pump;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
+const conn_mod = starh2.internal.edge.connection;
+const wire_pump = starh2.internal.edge.wire_pump;
 const om = conn_mod.outbound_memory;
 
 const Transport = wire_client.Transport;
@@ -266,7 +266,7 @@ fn runBackpressure(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpor
     var limits = starh2.Limits.defaults;
     // The smallest write pool the limits allow: one pop needs two free chunks
     // and a queued frame may take one only while more than two are free.
-    limits.inbound_wire_chunks_per_connection = starh2.core.limits.MIN_WRITE_POOL_CHUNKS;
+    limits.inbound_wire_chunks_per_connection = starh2.internal.core.limits.MIN_WRITE_POOL_CHUNKS;
     var server = try serverFor(rt, gpa, transport, limits, &cert, &key);
     defer server.deinit(gpa);
     var serve_handle = try rt.spawn(starh2.Server.serve, .{ &server, gpa });
@@ -309,7 +309,7 @@ fn runBackpressure(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpor
         if (nowNs() >= deadline) return error.Deadline;
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     joined = true;
     if (f.err) |err| return err;
 
@@ -472,7 +472,7 @@ fn runContinuation(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpor
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (c.err) |err| return err;
     std.debug.print("{s} continuation: block {d} bytes in 1 HEADERS + {d} CONTINUATION frames; {d} of 3 wide headers decoded; {d} small responses beside it\n", .{
         @tagName(transport), c.block_len, c.continuation_frames, c.decoded_wide, c.small_done,
@@ -629,7 +629,7 @@ fn runBound(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !voi
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (b.err) |err| return err;
 
     const lists = conn_mod.h2_work.response_header_lists.load(.monotonic) - lists_0;
@@ -728,7 +728,7 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     flushers_started.store(0, .release);
     defer flush_gate.store(true, .release);
     defer wire_pump.test_hold_writes.store(false, .release);
-    const waits_0 = if (comptime starh2.edge.test_hook.on) conn_mod.test_ack_room_waits.load(.monotonic) else 0;
+    const waits_0 = if (comptime starh2.internal.edge.test_hook.on) conn_mod.test_ack_room_waits.load(.monotonic) else 0;
     const held_0 = wire_pump.test_hold_entered.load(.acquire);
     bulk_started.store(false, .release);
 
@@ -791,7 +791,7 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     // runs can end it.
     var probe: std.ArrayList(u8) = .empty;
     defer probe.deinit(gpa);
-    const probe_fields = [_]starh2.core.hpack.HeaderField{.{ .name = "content-length", .value = "10" }};
+    const probe_fields = [_]starh2.internal.core.hpack.HeaderField{.{ .name = "content-length", .value = "10" }};
     try h2c.appendHeadersExtra(gpa, &probe, bulk_sid + 2, "POST", "/flusher", false, &probe_fields);
     try w.send(probe.items);
     const probe_deadline = nowNs() + client_deadline_ns;
@@ -827,11 +827,11 @@ fn runBarrierQueue(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     zio.sleep(.fromMilliseconds(150)) catch {};
     try std.testing.expectEqual(@as(usize, 1), server.active_connections.load(.acquire));
     try std.testing.expectEqual(@as(usize, flusher_streams + 1), server.accounting.active_streams.load(.acquire));
-    if (comptime starh2.edge.test_hook.on) {
+    if (comptime starh2.internal.edge.test_hook.on) {
         // The barriers really waited: without a wait there was nothing to test.
         try std.testing.expect(conn_mod.test_ack_room_waits.load(.monotonic) > waits_0);
     }
-    if (comptime starh2.edge.test_hook.on) {
+    if (comptime starh2.internal.edge.test_hook.on) {
         try std.testing.expectEqual(@as(usize, 0), conn_mod.test_queue_push_refusals.load(.monotonic));
     }
 
@@ -917,7 +917,7 @@ fn runSmallestPools(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpo
     var limits = starh2.Limits.defaults;
     limits.frame_slab_bytes = frame.max_control_frame_bytes;
     limits.frame_slabs_per_connection = 4;
-    limits.inbound_wire_chunks_per_connection = starh2.core.limits.MIN_WRITE_POOL_CHUNKS;
+    limits.inbound_wire_chunks_per_connection = starh2.internal.core.limits.MIN_WRITE_POOL_CHUNKS;
     var server = try serverFor(rt, gpa, transport, limits, &cert, &key);
     defer server.deinit(gpa);
     var serve_handle = try rt.spawn(starh2.Server.serve, .{ &server, gpa });
@@ -938,7 +938,7 @@ fn runSmallestPools(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transpo
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (c.err) |err| return err;
     try std.testing.expect(c.saw_settings);
     try std.testing.expect(c.saw_hello);
@@ -1057,7 +1057,7 @@ fn runMany(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (m.err) |err| return err;
     std.debug.print("{s} many headers: 33 -> {d} ({d} fields), 99 -> {d} ({d} fields), 100 -> {d} ({s})\n", .{
         @tagName(transport), m.status[0], m.fields[0], m.status[1], m.fields[1], m.status[2], m.body[2][0..m.body_len[2]],
@@ -1209,7 +1209,7 @@ fn runPack(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void
         }
         zio.sleep(.fromMilliseconds(5)) catch {};
     }
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (p.err) |err| return err;
 
     const chunks = om.chunks_to_pump.load(.monotonic) - chunks_0;

@@ -1,14 +1,14 @@
 const std = @import("std");
 const starh2 = @import("starh2");
 
-fn freeIntents(session: *starh2.core.session.Session, intents: []starh2.core.session.Intent) void {
+fn freeIntents(session: *starh2.internal.core.session.Session, intents: []starh2.internal.core.session.Intent) void {
     for (intents) |*it| {
         session.releaseIntent(it);
     }
     // drainIntents returns boot scratch — do not free the slice
 }
 
-fn expectGoaway(session: *const starh2.core.session.Session, code: starh2.core.frame.ErrorCode) !void {
+fn expectGoaway(session: *const starh2.internal.core.session.Session, code: starh2.internal.core.frame.ErrorCode) !void {
     switch (session.terminal) {
         .goaway => |g| try std.testing.expectEqual(code, g.code),
         else => return error.ExpectedGoaway,
@@ -19,7 +19,7 @@ fn testOne(_: void, smith: *std.testing.Smith) !void {
     @disableInstrumentation();
     var buf: [4096]u8 = undefined;
     const n = smith.slice(&buf);
-    var session = try starh2.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    var session = try starh2.internal.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
     defer {
         freeIntents(&session, session.drainIntents());
         session.deinit();
@@ -27,7 +27,7 @@ fn testOne(_: void, smith: *std.testing.Smith) !void {
     freeIntents(&session, session.drainIntents());
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(std.testing.allocator);
-    try input.appendSlice(std.testing.allocator, starh2.core.frame.CLIENT_PREFACE);
+    try input.appendSlice(std.testing.allocator, starh2.internal.core.frame.CLIENT_PREFACE);
     // Keep arbitrary bytes in the post-preface state; first-frame enforcement
     // has a dedicated mutation canary below.
     try input.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x4, 0, 0, 0, 0, 0 });
@@ -58,7 +58,7 @@ test "fuzz session" {
 }
 
 test "mutation canary illegal stream" {
-    var session = try starh2.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    var session = try starh2.internal.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
     defer {
         freeIntents(&session, session.drainIntents());
         session.deinit();
@@ -66,7 +66,7 @@ test "mutation canary illegal stream" {
     freeIntents(&session, session.drainIntents());
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(std.testing.allocator);
-    try wire.appendSlice(std.testing.allocator, starh2.core.frame.CLIENT_PREFACE);
+    try wire.appendSlice(std.testing.allocator, starh2.internal.core.frame.CLIENT_PREFACE);
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x4, 0, 0, 0, 0, 0 });
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x0, 0x1, 0, 0, 0, 0 });
     try session.ingest(wire.items);
@@ -74,7 +74,7 @@ test "mutation canary illegal stream" {
 }
 
 test "mutation canary requires SETTINGS as first peer frame" {
-    var session = try starh2.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    var session = try starh2.internal.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
     defer {
         freeIntents(&session, session.drainIntents());
         session.deinit();
@@ -83,14 +83,14 @@ test "mutation canary requires SETTINGS as first peer frame" {
 
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(std.testing.allocator);
-    try wire.appendSlice(std.testing.allocator, starh2.core.frame.CLIENT_PREFACE);
+    try wire.appendSlice(std.testing.allocator, starh2.internal.core.frame.CLIENT_PREFACE);
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x1, 0x5, 0, 0, 0, 1 });
     try session.ingest(wire.items);
     try expectGoaway(&session, .protocol_error);
 }
 
 test "mutation canary requires CONTINUATION without interleaving" {
-    var session = try starh2.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    var session = try starh2.internal.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
     defer {
         freeIntents(&session, session.drainIntents());
         session.deinit();
@@ -99,7 +99,7 @@ test "mutation canary requires CONTINUATION without interleaving" {
 
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(std.testing.allocator);
-    try wire.appendSlice(std.testing.allocator, starh2.core.frame.CLIENT_PREFACE);
+    try wire.appendSlice(std.testing.allocator, starh2.internal.core.frame.CLIENT_PREFACE);
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x4, 0, 0, 0, 0, 0 });
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 1, 0x1, 0x1, 0, 0, 0, 1, 0x82 });
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 8, 0x6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 });
@@ -108,7 +108,7 @@ test "mutation canary requires CONTINUATION without interleaving" {
 }
 
 test "mutation canary rejects connection flow-window overflow" {
-    var session = try starh2.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
+    var session = try starh2.internal.core.session.Session.init(std.testing.allocator, std.testing.allocator, .defaults);
     defer {
         freeIntents(&session, session.drainIntents());
         session.deinit();
@@ -117,7 +117,7 @@ test "mutation canary rejects connection flow-window overflow" {
 
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(std.testing.allocator);
-    try wire.appendSlice(std.testing.allocator, starh2.core.frame.CLIENT_PREFACE);
+    try wire.appendSlice(std.testing.allocator, starh2.internal.core.frame.CLIENT_PREFACE);
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0x4, 0, 0, 0, 0, 0 });
     try wire.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff });
     try session.ingest(wire.items);

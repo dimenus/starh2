@@ -7,7 +7,7 @@ const starh2 = @import("starh2");
 const tls = @import("tls");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
+const frame = starh2.internal.core.frame;
 const h2_oracle = @import("h2_oracle.zig");
 
 pub const client_deadline_ns = 10 * std.time.ns_per_s;
@@ -51,7 +51,7 @@ pub fn connectRetry(port: u16, deadline_ns: u64) !c_int {
         if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0) return fd;
         _ = std.c.close(fd);
         if (support.nowNs() >= deadline_ns) return error.Connect;
-        starh2.test_sleep.threadSleepMs(2);
+        starh2.internal.test_sleep.threadSleepMs(2);
     }
 }
 

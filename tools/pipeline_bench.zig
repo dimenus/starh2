@@ -8,10 +8,10 @@ const std = @import("std");
 const starh2 = @import("starh2");
 const zio = @import("zio");
 
-const hpack = starh2.core.hpack;
-const frame = starh2.core.frame;
-const emit_batch = starh2.edge.emit_batch;
-const ticket_table = starh2.edge.ticket_table;
+const hpack = starh2.internal.core.hpack;
+const frame = starh2.internal.core.frame;
+const emit_batch = starh2.internal.edge.emit_batch;
+const ticket_table = starh2.internal.edge.ticket_table;
 
 const response_fields = [_]hpack.HeaderField{
     .{ .name = ":status", .value = "200" },
@@ -235,12 +235,12 @@ fn inboundOp(ctx: *InboundCtx) !usize {
 }
 
 const SessionCtx = struct {
-    session: starh2.Session,
+    session: starh2.internal.core.session.Session,
     wire: [frame.FRAME_HEADER_LEN + seed_request_block.len]u8,
     next_stream_id: u31,
 
     fn init(self: *SessionCtx, gpa: std.mem.Allocator) !void {
-        self.session = try starh2.Session.init(gpa, gpa, .{});
+        self.session = try starh2.internal.core.session.Session.init(gpa, gpa, .{});
         errdefer self.session.deinit();
         self.next_stream_id = 1;
 
@@ -309,7 +309,7 @@ const SessionCtx = struct {
     fn respondHeaders(self: *SessionCtx, stream_id: u31) !void {
         // Each isolated operation is flow-control-ready. A real client
         // replenishes this connection window between responses.
-        self.session.windows.conn_send = starh2.core.flow.INITIAL_WINDOW;
+        self.session.windows.conn_send = starh2.internal.core.flow.INITIAL_WINDOW;
         try self.session.applyCommand(.{ .respond_headers = .{
             .ticket = .none,
             .stream_id = stream_id,
@@ -368,16 +368,16 @@ const ConnHopCtx = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     peer: std.Io.net.Stream,
-    slabs: starh2.edge.slab_pool.SlabPool,
-    requests: starh2.edge.request_pool.RequestPool,
-    hop: starh2.edge.connection.BenchHop,
+    slabs: starh2.internal.edge.slab_pool.SlabPool,
+    requests: starh2.internal.edge.request_pool.RequestPool,
+    hop: starh2.internal.edge.connection.BenchHop,
     wire: [frame.FRAME_HEADER_LEN + seed_request_block.len]u8 = undefined,
     next_stream_id: u31,
 
     fn init(self: *ConnHopCtx, io: std.Io, gpa: std.mem.Allocator) !void {
         self.io = io;
         self.gpa = gpa;
-        self.slabs = try starh2.edge.slab_pool.SlabPool.init(
+        self.slabs = try starh2.internal.edge.slab_pool.SlabPool.init(
             gpa,
             starh2.Limits.defaults.outbound_bytes_per_stream,
             8,
@@ -385,7 +385,7 @@ const ConnHopCtx = struct {
         errdefer self.slabs.deinit(gpa);
         // A connection takes every request's memory from this pool, as one
         // built by `Server.init` does.
-        self.requests = try starh2.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig());
+        self.requests = try starh2.internal.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig());
         errdefer self.requests.deinit();
 
         const pair = try openLoopbackPair(io);

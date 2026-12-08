@@ -7,7 +7,7 @@ const zio = @import("zio");
 const starh2 = @import("starh2");
 const no_core = @import("no_core.zig");
 
-const connection = starh2.edge.connection;
+const connection = starh2.internal.edge.connection;
 
 const Trap = struct {
     case: []const u8,

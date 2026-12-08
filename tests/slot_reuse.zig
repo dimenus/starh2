@@ -32,8 +32,8 @@ const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 const tls = @import("tls");
 
-const frame = starh2.core.frame;
-const conn_mod = starh2.edge.connection;
+const frame = starh2.internal.core.frame;
+const conn_mod = starh2.internal.edge.connection;
 
 const wire_client = @import("wire_client.zig");
 const client_deadline_ns = wire_client.client_deadline_ns;
@@ -226,7 +226,7 @@ fn runReuse(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, endi
     const t = try std.Thread.spawn(.{}, reuseClient, .{ server.localAddress(0).getPort(), gpa, transport, ending, &out });
     // Wait inside zio so this executor keeps serving the connections.
     while (!out.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     server.requestShutdown();
     serve_deadline.join(&server, &serve_handle);
     serving = false;
@@ -286,10 +286,10 @@ test "slot reuse: tls after streams left open behaves like a fresh slot" {
 const Rig = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    slabs: starh2.edge.slab_pool.SlabPool,
-    requests: starh2.edge.request_pool.RequestPool,
+    slabs: starh2.internal.edge.slab_pool.SlabPool,
+    requests: starh2.internal.edge.request_pool.RequestPool,
     accounting: conn_mod.GlobalAccounting,
-    pool: starh2.edge.conn_slot.SlotPool,
+    pool: starh2.internal.edge.conn_slot.SlotPool,
     limits: starh2.Limits,
 
     fn config(self: *Rig) conn_mod.ConnConfig {
@@ -352,14 +352,14 @@ fn runCancel(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var rig: Rig = .{
         .gpa = gpa,
         .io = io,
-        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 8),
-        .requests = try starh2.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig()),
+        .slabs = try starh2.internal.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 8),
+        .requests = try starh2.internal.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig()),
         .accounting = .{
             .max_streams = starh2.Limits.defaults.max_streams_per_server,
             .task_handler_capacity = starh2.Limits.defaults.max_task_handlers,
             .max_outbound_bytes = starh2.Limits.defaults.outbound_bytes_per_server,
             .max_handshakes = starh2.Limits.defaults.concurrent_tls_handshakes,
-            .routes = try starh2.edge.accounts.RouteTable.init(gpa, &routes, starh2.Limits.defaults.routeLimits()),
+            .routes = try starh2.internal.edge.accounts.RouteTable.init(gpa, &routes, starh2.Limits.defaults.routeLimits()),
         },
         .pool = undefined,
         .limits = starh2.Limits.defaults,
@@ -367,7 +367,7 @@ fn runCancel(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     defer rig.slabs.deinit(gpa);
     defer rig.requests.deinit();
     defer rig.accounting.routes.deinit(gpa);
-    rig.pool = try starh2.edge.conn_slot.SlotPool.init(gpa, 1, try rig.limits.slotBootBytes(.h2c));
+    rig.pool = try starh2.internal.edge.conn_slot.SlotPool.init(gpa, 1, try rig.limits.slotBootBytes(.h2c));
     defer rig.pool.deinit();
 
     const bind = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -408,7 +408,7 @@ fn runCancel(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         try h.join();
     }
     while (!out.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     joined = true;
 
     if (out.err) |err| return err;
@@ -425,7 +425,7 @@ fn runCancel(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 0), rig.slabs.rentedCount());
 }
 
-fn rigConnection(rig: *Rig, stream: std.Io.net.Stream, slot: *starh2.edge.conn_slot.ConnSlot) std.Io.Cancelable!void {
+fn rigConnection(rig: *Rig, stream: std.Io.net.Stream, slot: *starh2.internal.edge.conn_slot.ConnSlot) std.Io.Cancelable!void {
     defer _ = rig.pool.recycle(slot);
     return conn_mod.serveAccepted(stream, rig.config(), slot);
 }
@@ -591,7 +591,7 @@ fn runRoundOf(server: *starh2.Server, r: *Round) !void {
     defer gpa.free(threads);
     for (threads) |*t| t.* = try std.Thread.spawn(.{}, roundClient, .{r});
     while (r.done.load(.acquire) < n) zio.sleep(.fromMilliseconds(5)) catch {};
-    for (threads) |t| starh2.test_sleep.joinThread(t);
+    for (threads) |t| starh2.internal.test_sleep.joinThread(t);
     try std.testing.expectEqual(@as(usize, 0), r.failed.load(.acquire));
     try waitIdle(server);
 }
@@ -875,7 +875,7 @@ fn runExhausted(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) 
     var r: Refused = .{ .port = server.localAddress(0).getPort(), .gpa = gpa, .transport = transport };
     const t = try std.Thread.spawn(.{}, refusedClient, .{&r});
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     try std.testing.expect(r.closed);
     // The refusal gave back everything it took, handshake slot included.
     const give_up = nowNs() + client_deadline_ns;
@@ -922,7 +922,7 @@ test "slots: tls with every slot quarantined, the next connection is refused and
 fn runExhaustedProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     var limits = starh2.Limits.defaults;
     limits.max_connections = 2;
-    const trusted = [_]starh2.edge.proxy_protocol.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
+    const trusted = [_]starh2.internal.edge.proxy_protocol.Cidr{.{ .addr = .{ .ip4 = .{ 127, 0, 0, 1 } }, .prefix_bits = 32 }};
     var server = try starh2.Server.init(gpa, rt.io(), .{
         .endpoints = &.{
             .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0) } },
@@ -957,7 +957,7 @@ fn runExhaustedProxy(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
         var r: Refused = .{ .port = server.localAddress(1).getPort(), .gpa = gpa, .transport = .h2c };
         const t = try std.Thread.spawn(.{}, refusedClient, .{&r});
         while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(10)) catch {};
-        starh2.test_sleep.joinThread(t);
+        starh2.internal.test_sleep.joinThread(t);
         try std.testing.expect(r.closed);
     }
     const give_up = nowNs() + client_deadline_ns;
@@ -1053,7 +1053,7 @@ fn runShutdown(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     serve_deadline.join(&server, &serve_handle);
     serving = false;
     while (h.done.load(.acquire) < 3) zio.sleep(.fromMilliseconds(5)) catch {};
-    for (threads) |t| starh2.test_sleep.joinThread(t);
+    for (threads) |t| starh2.internal.test_sleep.joinThread(t);
     try std.testing.expectEqual(@as(usize, 0), h.failed.load(.acquire));
 
     // Every slot is back. `Server.deinit` (deferred) frees each one once: it
@@ -1222,7 +1222,7 @@ test "request memory: tls makes no large general-allocator call after warm-up" {
 // ---------------------------------------------------------------------------
 // The whole HTTP/2 path makes no general-allocator call (slot pool stage 3).
 
-const hpack = starh2.core.hpack;
+const hpack = starh2.internal.core.hpack;
 
 /// The frame kinds the server sent that the script is meant to provoke, one
 /// bit each. A run that provoked fewer proves less, so the test checks them.
@@ -1461,21 +1461,21 @@ fn runHttp2PathCalls(rt: *zio.Runtime, real: std.mem.Allocator, transport: Trans
     const kinds_1 = try runRoundScript(&server, real, transport, n);
     const calls_1 = counting.calls.load(.monotonic);
     const frames_1 = om.frames_built.load(.monotonic);
-    const controls_1 = starh2.core.session.control_frames_built.load(.monotonic);
+    const controls_1 = starh2.internal.core.session.control_frames_built.load(.monotonic);
     const inserts_1 = hpack.table_insertions.load(.monotonic);
     const lists_1 = conn_mod.h2_work.response_header_lists.load(.monotonic);
     const leftovers_1 = conn_mod.h2_work.tls_leftovers.load(.monotonic);
-    const expiries_1 = starh2.core.session.body_idle_expiries.load(.monotonic);
+    const expiries_1 = starh2.internal.core.session.body_idle_expiries.load(.monotonic);
 
     // Steady state: the same slots serve the same script.
     const kinds_2 = try runRoundScript(&server, real, transport, n);
     const calls_2 = counting.calls.load(.monotonic);
     const frames = om.frames_built.load(.monotonic) - frames_1;
-    const controls = starh2.core.session.control_frames_built.load(.monotonic) - controls_1;
+    const controls = starh2.internal.core.session.control_frames_built.load(.monotonic) - controls_1;
     const inserts = hpack.table_insertions.load(.monotonic) - inserts_1;
     const lists = conn_mod.h2_work.response_header_lists.load(.monotonic) - lists_1;
     const leftovers = conn_mod.h2_work.tls_leftovers.load(.monotonic) - leftovers_1;
-    const expiries = starh2.core.session.body_idle_expiries.load(.monotonic) - expiries_1;
+    const expiries = starh2.internal.core.session.body_idle_expiries.load(.monotonic) - expiries_1;
     try std.testing.expectEqual(@as(usize, n), server.slots.snapshot().created);
 
     std.debug.print("{s} http/2 path: steady round made {d} general-allocator calls of any size; frames built {d}, control frames {d}, hpack insertions {d}, response header lists {d}, tls leftovers {d}, idle-body expiries {d}, frame kinds seen {b:0>5}\n", .{

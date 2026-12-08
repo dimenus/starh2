@@ -144,7 +144,7 @@ fn clientMain(port: u16, release: *std.atomic.Value(bool)) void {
     h2c.appendHeaders(gpa, &req, 1, "/stuck", true) catch return;
     w.send(req.items) catch return;
     while (!release.load(.acquire)) {
-        starh2.test_sleep.threadSleepMs(5);
+        starh2.internal.test_sleep.threadSleepMs(5);
     }
 }
 
@@ -291,14 +291,14 @@ fn okClient(port: u16, ok: *std.atomic.Value(bool), done: *std.atomic.Value(bool
 }
 
 fn runUnderflow(_: *zio.Runtime) anyerror!void {
-    var a: starh2.edge.connection.GlobalAccounting = .{ .max_streams = 1, .task_handler_capacity = 1, .max_outbound_bytes = 1, .max_handshakes = 1, .routes = .empty };
+    var a: starh2.internal.edge.connection.GlobalAccounting = .{ .max_streams = 1, .task_handler_capacity = 1, .max_outbound_bytes = 1, .max_handshakes = 1, .routes = .empty };
     a.releaseStream(.none);
     a.releaseOutbound(.none, 7);
     std.debug.print("child: active_streams={d} outbound_bytes={d} underflows={d}\n", .{ a.active_streams.load(.acquire), a.outbound_bytes.load(.acquire), a.underflows.load(.acquire) });
 }
 
 fn runAccountsUnderflow(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     var t = try accounts.Table.init(gpa, 2, 7, accounts.Rules.unlimited);
     defer t.deinit(gpa);
@@ -332,7 +332,7 @@ fn runAccountsUnderflow(_: *zio.Runtime) anyerror!void {
 }
 
 fn runAccountsReleaseRace(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     var t = try accounts.Table.init(gpa, 2, 7, accounts.Rules.unlimited);
     defer t.deinit(gpa);
@@ -364,7 +364,7 @@ fn runAccountsReleaseRace(_: *zio.Runtime) anyerror!void {
 }
 
 fn runAccountsQuarantine(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     var t = try accounts.Table.init(gpa, 2, 7, accounts.Rules.unlimited);
     defer t.deinit(gpa);
@@ -380,7 +380,7 @@ fn runAccountsQuarantine(_: *zio.Runtime) anyerror!void {
 
 fn runProxyTrustedRange(rt: *zio.Runtime) anyerror!void {
     const gpa = std.heap.page_allocator;
-    const wide = [_]starh2.edge.proxy_protocol.Cidr{try starh2.edge.proxy_protocol.Cidr.parse("::/0")};
+    const wide = [_]starh2.internal.edge.proxy_protocol.Cidr{try starh2.internal.edge.proxy_protocol.Cidr.parse("::/0")};
     const ep: starh2.EndpointConfig = .{ .h2c_prior_knowledge = .{ .address = try starh2.EndpointAddress.parseIp4("127.0.0.1", 0), .client_identity = .proxy_source, .proxy_protocol = .{ .v2 = .{ .trusted = &wide } } } };
     if (starh2.Server.init(gpa, rt.io(), .{ .endpoints = &.{ep}, .routes = &.{}, .tls = null })) |srv| {
         var s = srv;
@@ -390,7 +390,7 @@ fn runProxyTrustedRange(rt: *zio.Runtime) anyerror!void {
 }
 
 fn runAccountsChargeRace(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     var t = try accounts.Table.init(gpa, 1, 7, accounts.Rules.unlimited);
     defer t.deinit(gpa);
@@ -418,7 +418,7 @@ fn runAccountsChargeRace(_: *zio.Runtime) anyerror!void {
 }
 
 fn runAccountsGenerationWrap(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     var t = try accounts.Table.init(gpa, 1, 7, accounts.Rules.unlimited);
     defer t.deinit(gpa);
@@ -488,7 +488,7 @@ fn runRouteShareBoot(rt: *zio.Runtime) anyerror!void {
 /// A route table asked for a route of a list it was not built from, of the
 /// same length: it must panic, not charge whatever record that index names.
 fn runRouteTableMismatch(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     const task: starh2.Handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = routeOk } };
     const complete: starh2.Handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = okHandler } };
@@ -506,7 +506,7 @@ fn runRouteTableMismatch(_: *zio.Runtime) anyerror!void {
 /// panic in every build (an assert alone would vanish in ReleaseFast and
 /// read past the records).
 fn runRouteTableNotTask(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     const task: starh2.Handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = routeOk } };
     const complete: starh2.Handler = .{ .complete = .{ .ptr = @constCast(&dummy), .runFn = okHandler } };
@@ -519,7 +519,7 @@ fn runRouteTableNotTask(_: *zio.Runtime) anyerror!void {
 }
 
 fn runRouteUnderflow(_: *zio.Runtime) anyerror!void {
-    const accounts = starh2.edge.accounts;
+    const accounts = starh2.internal.edge.accounts;
     const gpa = std.heap.page_allocator;
     const one_route = [_]starh2.Route{.{ .method = .GET, .path = "/r", .handler = .{ .task = .{ .ptr = @constCast(&dummy), .runFn = routeOk } } }};
     var t = try accounts.RouteTable.init(gpa, &one_route, .{ 8, 8, 8 });
@@ -712,8 +712,8 @@ fn orphanDrain(rt: *zio.Runtime, split_ms: u64) anyerror!void {
 
 fn runOrphanSlotMiss(_: *zio.Runtime) anyerror!void {
     const gpa = std.heap.page_allocator;
-    const connection = starh2.edge.connection;
-    var a: connection.GlobalAccounting = .{ .max_streams = 1, .task_handler_capacity = 1, .max_outbound_bytes = 1, .max_handshakes = 1, .routes = .empty, .orphans = try starh2.edge.accounts.Orphans.init(gpa, 1) };
+    const connection = starh2.internal.edge.connection;
+    var a: connection.GlobalAccounting = .{ .max_streams = 1, .task_handler_capacity = 1, .max_outbound_bytes = 1, .max_handshakes = 1, .routes = .empty, .orphans = try starh2.internal.edge.accounts.Orphans.init(gpa, 1) };
     var first: connection.LinkCore = .{ .arena = undefined, .charge = .none, .start_ns = 100 };
     var second: connection.LinkCore = .{ .arena = undefined, .charge = .none, .start_ns = 50 };
     a.addOrphan(&first);

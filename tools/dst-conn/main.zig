@@ -52,13 +52,13 @@ const h2c = @import("h2_client");
 const Oracle = @import("h2_oracle").Oracle;
 const harness_options = @import("harness_options");
 
-const conn_mod = starh2.edge.connection;
-const ticket_table = starh2.edge.ticket_table;
-const hpack = starh2.core.hpack;
-const frame = starh2.core.frame;
-const CompleteResponse = starh2.http.response.CompleteResponse;
-const ConnSlot = starh2.edge.conn_slot.ConnSlot;
-const SlotPool = starh2.edge.conn_slot.SlotPool;
+const conn_mod = starh2.internal.edge.connection;
+const ticket_table = starh2.internal.edge.ticket_table;
+const hpack = starh2.internal.core.hpack;
+const frame = starh2.internal.core.frame;
+const CompleteResponse = starh2.internal.http.response.CompleteResponse;
+const ConnSlot = starh2.internal.edge.conn_slot.ConnSlot;
+const SlotPool = starh2.internal.edge.conn_slot.SlotPool;
 
 const max_streams = 8;
 const max_frame_payload = 16 * 1024;
@@ -587,8 +587,8 @@ fn taskOps(k: usize, resp: *starh2.Response) anyerror!void {
 const Rig = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    slabs: starh2.edge.slab_pool.SlabPool,
-    requests: starh2.edge.request_pool.RequestPool,
+    slabs: starh2.internal.edge.slab_pool.SlabPool,
+    requests: starh2.internal.edge.request_pool.RequestPool,
     accounting: conn_mod.GlobalAccounting,
     pool: SlotPool,
     limits: starh2.Limits,
@@ -791,14 +791,14 @@ fn runSeed(gpa: std.mem.Allocator, seed: u64, verbose: bool) !Outcome {
     var rig: Rig = .{
         .gpa = gpa,
         .io = io,
-        .slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, limits.outbound_bytes_per_stream, 16),
-        .requests = try starh2.edge.request_pool.RequestPool.init(limits.requestPoolConfig()),
+        .slabs = try starh2.internal.edge.slab_pool.SlabPool.init(gpa, limits.outbound_bytes_per_stream, 16),
+        .requests = try starh2.internal.edge.request_pool.RequestPool.init(limits.requestPoolConfig()),
         .accounting = .{
             .max_streams = limits.max_streams_per_server,
             .task_handler_capacity = limits.max_task_handlers,
             .max_outbound_bytes = limits.outbound_bytes_per_server,
             .max_handshakes = limits.concurrent_tls_handshakes,
-            .routes = try starh2.edge.accounts.RouteTable.init(gpa, &routes, limits.routeLimits()),
+            .routes = try starh2.internal.edge.accounts.RouteTable.init(gpa, &routes, limits.routeLimits()),
         },
         .pool = try SlotPool.init(gpa, 1, try limits.slotBootBytes(.h2c)),
         .limits = limits,

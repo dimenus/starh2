@@ -102,9 +102,9 @@ const zio = @import("zio");
 const starh2 = @import("starh2");
 const dst_options = @import("dst_options");
 
-const h1 = starh2.edge.h1;
-const tls_edge = starh2.edge.tls_edge;
-const wire_pump = starh2.edge.wire_pump;
+const h1 = starh2.internal.edge.h1;
+const tls_edge = starh2.internal.edge.tls_edge;
+const wire_pump = starh2.internal.edge.wire_pump;
 const Pump = tls_edge.Pump;
 
 pub const panic = std.debug.FullPanic(dstPanic);

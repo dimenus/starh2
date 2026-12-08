@@ -32,12 +32,12 @@ const wire_client = @import("wire_client.zig");
 const serve_deadline = @import("serve_deadline.zig");
 const support = @import("support.zig");
 
-const frame = starh2.core.frame;
-const hpack = starh2.core.hpack;
-const session_mod = starh2.core.session;
-const conn_mod = starh2.edge.connection;
-const h1_mod = starh2.edge.h1;
-const server_mod = starh2.edge.server;
+const frame = starh2.internal.core.frame;
+const hpack = starh2.internal.core.hpack;
+const session_mod = starh2.internal.core.session;
+const conn_mod = starh2.internal.edge.connection;
+const h1_mod = starh2.internal.edge.h1;
+const server_mod = starh2.internal.edge.server;
 
 const Transport = wire_client.Transport;
 const Wire = wire_client.Wire;
@@ -336,7 +336,7 @@ fn waitCount(comptime what: []const u8, value: *const std.atomic.Value(usize), w
 // Clients. Each runs on its own OS thread: `Wire` blocks.
 
 fn threadSleepMs(n: u32) void {
-    starh2.test_sleep.threadSleepMs(n);
+    starh2.internal.test_sleep.threadSleepMs(n);
 }
 
 /// `Wire` sets a 1 s receive timeout, so `next` can block a full second past
@@ -392,7 +392,7 @@ fn serveGood(gpa: std.mem.Allocator, transport: Transport, port: u16) !void {
     var r: GoodResult = .{};
     const t = try std.Thread.spawn(.{}, goodGetMain, .{ gpa, transport, port, &r });
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (r.err) |err| return err;
 }
 
@@ -456,7 +456,7 @@ fn runSilent(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !vo
 
     var r: SilentResult = .{};
     const t = try std.Thread.spawn(.{}, silentMain, .{ gpa, transport, run.port(), &r });
-    defer starh2.test_sleep.joinThread(t);
+    defer starh2.internal.test_sleep.joinThread(t);
     // The attack holds its streams: every one took a server stream token.
     try waitCount("active_streams", &run.server.accounting.active_streams, silent_streams, 2 * std.time.ns_per_s);
     // A second client is served while they are held.
@@ -682,9 +682,9 @@ fn runBodyRate(rt: *zio.Runtime, gpa: std.mem.Allocator, ep: Endpoint) !void {
     var good: GoodResult = .{};
     const tg = try std.Thread.spawn(.{}, goodAnyMain, .{ gpa, ep, run.port(), &good });
     while (!dripped.done.load(.acquire) or !fair.done.load(.acquire) or !good.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(td);
-    starh2.test_sleep.joinThread(tf);
-    starh2.test_sleep.joinThread(tg);
+    starh2.internal.test_sleep.joinThread(td);
+    starh2.internal.test_sleep.joinThread(tf);
+    starh2.internal.test_sleep.joinThread(tg);
     if (dripped.err) |err| return err;
     if (fair.err) |err| return err;
     if (good.err) |err| return err;
@@ -877,8 +877,8 @@ fn runResponseRateHeld(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Tran
     zio.sleep(.fromMilliseconds(200)) catch {};
     try serveGood(gpa, transport, run.port());
     while (!trickle.done.load(.acquire) or !sse.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(tt);
-    starh2.test_sleep.joinThread(ts);
+    starh2.internal.test_sleep.joinThread(tt);
+    starh2.internal.test_sleep.joinThread(ts);
     if (trickle.err) |err| return err;
     if (sse.err) |err| return err;
     const handler_deadline = nowNs() + 2 * std.time.ns_per_s;
@@ -977,7 +977,7 @@ const QueuedClient = struct {
 /// stops every pump in the process, so no second client is served here; the
 /// socket-level tests below do that.
 fn runQueuedStall(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport) !void {
-    const wire_pump = starh2.edge.wire_pump;
+    const wire_pump = starh2.internal.edge.wire_pump;
     var limits = starh2.Limits.defaults;
     limits.write_byte_timeout_ns = @as(u64, write_byte_ms * ms);
     var run: Running = undefined;
@@ -994,7 +994,7 @@ fn runQueuedStall(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport
     const t = try std.Thread.spawn(.{}, QueuedClient.main, .{&c});
     defer {
         c.release.store(true, .release);
-        starh2.test_sleep.joinThread(t);
+        starh2.internal.test_sleep.joinThread(t);
     }
     while (!c.ready.load(.acquire)) {
         if (c.done.load(.acquire)) return c.err orelse error.QueuedClientEnded;
@@ -1096,7 +1096,7 @@ fn runExact(rt: *zio.Runtime, gpa: std.mem.Allocator, transport: Transport, whic
     var r: ExactResult = .{};
     const th = try std.Thread.spawn(.{}, exactClientMain, .{ gpa, if (ep == .tls) Transport.tls else Transport.h2c, run.port(), which, &r });
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(th);
+    starh2.internal.test_sleep.joinThread(th);
     std.debug.print("hardening {s} exact {s} window: {d} body bytes, END_STREAM at {?d} ms, handler ended {s}, err={?}\n", .{
         @tagName(ep), @tagName(which), r.data_bytes, r.end_ms, @tagName(@as(BigEnd, @fromBackingInt(@intCast(exact_end.load(.acquire))))), r.err,
     });
@@ -1127,7 +1127,7 @@ fn runQueuedCredit(rt: *zio.Runtime, gpa: std.mem.Allocator, _: Transport) !void
     var r: CreditResult = .{};
     const th = try std.Thread.spawn(.{}, creditClientMain, .{ gpa, path, &r });
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(th);
+    starh2.internal.test_sleep.joinThread(th);
     std.debug.print("hardening queued credit: body reset after {?d} ms (idle {d} ms); response bytes read meanwhile {d}; err={?}\n", .{ r.reset_ms, body_idle_ms, r.read, r.err });
     if (r.err) |err| return err;
     // The response kept moving the whole time.
@@ -1383,7 +1383,7 @@ fn wbOpenOffExecutor(gpa: std.mem.Allocator, t: WbTransport, run: *const Running
     var o: Open = .{};
     const th = try std.Thread.spawn(.{}, Open.main, .{ &o, gpa, t, run, path, attacker });
     while (!o.done.load(.acquire)) zio.sleep(.fromMilliseconds(2)) catch {};
-    starh2.test_sleep.joinThread(th);
+    starh2.internal.test_sleep.joinThread(th);
     if (o.err) |err| return err;
     return o.client;
 }
@@ -1446,7 +1446,7 @@ fn runWriteByteRead(rt: *zio.Runtime, gpa: std.mem.Allocator, t: WbTransport, rd
     const ts = try std.Thread.spawn(.{}, slowReader, .{ slow_client.fd, &slow, rd });
     defer {
         slow.release.store(true, .release);
-        starh2.test_sleep.joinThread(ts);
+        starh2.internal.test_sleep.joinThread(ts);
     }
 
     // The attacker asks for the flood and never reads. `t0` is before it
@@ -1496,7 +1496,7 @@ fn serveGoodWb(gpa: std.mem.Allocator, t: WbTransport, run: *const Running, path
         .tls_unix, .h1_tls_unix => try std.Thread.spawn(.{}, goodUnixMain, .{ gpa, Transport.tls, path, &r }),
     };
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(th);
+    starh2.internal.test_sleep.joinThread(th);
     if (r.err) |err| return err;
 }
 
@@ -1874,7 +1874,7 @@ fn runTail(rt: *zio.Runtime, gpa: std.mem.Allocator, t: Transport, shape: TailSh
     var joined = false;
     defer if (!joined) {
         r.release.store(true, .release);
-        starh2.test_sleep.joinThread(th);
+        starh2.internal.test_sleep.joinThread(th);
     };
 
     var gone_ms: ?u64 = null;
@@ -1910,7 +1910,7 @@ fn runTail(rt: *zio.Runtime, gpa: std.mem.Allocator, t: Transport, shape: TailSh
         ends.poll(&run.server);
         zio.sleep(.fromMilliseconds(2)) catch {};
     }
-    starh2.test_sleep.joinThread(th);
+    starh2.internal.test_sleep.joinThread(th);
     joined = true;
     const expiries = conn_mod.response_wire_expiries.load(.acquire) - expiries_before;
     // How long the streams had been ended when the bytes stopped mattering:
@@ -2258,7 +2258,7 @@ fn runAcceptError(rt: *zio.Runtime, gpa: std.mem.Allocator, _: Transport) !void 
     while (!r.go_restore.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
     r.restored.store(true, .release);
     while (!r.done.load(.acquire)) zio.sleep(.fromMilliseconds(5)) catch {};
-    starh2.test_sleep.joinThread(t);
+    starh2.internal.test_sleep.joinThread(t);
     if (r.err) |err| {
         std.debug.print("hardening accept EMFILE: client failed with {s}\n", .{@errorName(err)});
         return err;

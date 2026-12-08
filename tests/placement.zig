@@ -18,7 +18,7 @@ const serve_deadline = @import("serve_deadline.zig");
 const starh2 = @import("starh2");
 const h2c = @import("starh2_h2_client");
 
-const conn_mod = starh2.edge.connection;
+const conn_mod = starh2.internal.edge.connection;
 const pinned = conn_mod.zio_scheduling == .pinned;
 
 const dummy: u8 = 0;
@@ -158,9 +158,9 @@ fn runH1HandlerPlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     const io = rt.io();
     const conn_at: zio.Placement = if (pinned) .{ .executor = 0 } else .auto;
 
-    var slabs = try starh2.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 4);
+    var slabs = try starh2.internal.edge.slab_pool.SlabPool.init(gpa, starh2.Limits.defaults.outbound_bytes_per_stream, 4);
     defer slabs.deinit(gpa);
-    var requests = try starh2.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig());
+    var requests = try starh2.internal.edge.request_pool.RequestPool.init(starh2.Limits.defaults.requestPoolConfig());
     defer requests.deinit();
 
     const bind = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -199,7 +199,7 @@ fn runH1HandlerPlacement(rt: *zio.Runtime, gpa: std.mem.Allocator) !void {
     conn_mod.test_placement_checks.store(0, .release);
     conn_mod.test_placement_mismatches.store(0, .release);
 
-    var serve = try rt.spawnInto(conn_at, starh2.edge.h1.serve, .{ accepted, config, null, &.{} });
+    var serve = try rt.spawnInto(conn_at, starh2.internal.edge.h1.serve, .{ accepted, config, null, &.{} });
     // Two handler spawns on one connection. An `.auto` placement homes them
     // round-robin, so over two executors one of them must land away from the
     // connection; with only one spawn, `.auto` can match by luck.
