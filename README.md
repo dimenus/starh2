@@ -7,7 +7,14 @@ latency-sensitive one-shot responses on one connection, and HTTP/2 already gives
 stream isolation, flow control, and fair multiplexing for that shape. Everything
 below follows from serving that one shape well rather than serving everything.
 
-**Status:** used in production by one consumer. The API is not yet stable.
+**Status:** the API is not yet stable.
+
+HTTP/1.1 is served too, for clients that do not speak h2: over TLS when ALPN
+picks `http/1.1` or the client sends no ALPN, and in clear text on an `h1c`
+endpoint. It keeps connections alive, takes pipelined requests, answers
+`Expect: 100-continue`, and sends Content-Length, chunked, or close-delimited
+responses. A request body needs a Content-Length: a chunked request body gets
+411.
 
 ## Non-goals
 
@@ -15,11 +22,9 @@ These are refused on purpose, not missing. Each one would pull in parsers or
 lifecycle modes that the target workload does not use, and every one of them
 would need the same conformance and security work as the paths that are used.
 
-- HTTP/1.1 keep-alive, chunked encoding, h2c `Upgrade`, ALPN fallback, HTTP/3
-  (a first-cut HTTP/1.1 oneshot sibling lives in `starh2.http1`: Content-Length
-  framing and `Connection: close` that actually ends the connection)
+- h2c `Upgrade`, HTTP/3, chunked HTTP/1.1 request bodies
 - Server push, `CONNECT`, WebSockets, response trailers
-- Streaming request bodies, response compression
+- Streaming request bodies
 - A client library
 - Framework surface: middleware, sessions, CORS, route parameters, wildcards,
   static files, templates

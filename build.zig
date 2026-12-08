@@ -307,21 +307,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_protocol_tests = b.addRunArtifact(protocol_tests);
 
-    const http1_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/http1.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "starh2", .module = starh2_mod },
-                .{ .name = "zio", .module = zio_dep.module("zio") },
-            },
-        }),
-    });
-    const run_http1_tests = b.addRunArtifact(http1_tests);
-    const http1_step = b.step("test-http1", "Run HTTP/1.1 oneshot gates");
-    http1_step.dependOn(&run_http1_tests.step);
-
     const h1_battery_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/h1_battery.zig"),
@@ -1391,7 +1376,6 @@ pub fn build(b: *std.Build) void {
     if (test_filter != null) test_step.dependOn(&b.addFail("-Dtest-filter is only for test-hardening and test-goaway-delivery; test and ci always run every test").step);
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_protocol_tests.step);
-    test_step.dependOn(&run_http1_tests.step);
     test_step.dependOn(&run_h1_battery.step);
     test_step.dependOn(&run_limits_tests.step);
     test_step.dependOn(&run_transport_tests.step);

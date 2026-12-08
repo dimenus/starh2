@@ -28,14 +28,16 @@
 //!
 //! # What this stack deliberately does not do
 //!
-//! HTTP/2 is the primary surface. HTTP/1.1 lives beside it as `http1` — a
-//! different parser, not an h2c Upgrade, not a preface fallback, and not a
-//! second reader inside `Session`. First cut: Content-Length one-shots and a
-//! `Connection: close` that actually half-closes. No chunked encoding, no
-//! pipelining, no keep-alive reuse, no CONNECT, no HTTP/3, no server push, no
-//! response trailers, and no streaming request bodies. Datastar still needs
-//! multiplexed long-lived SSE beside one-shot updates; the h1 sibling is for
-//! the one-shot clients that do not speak h2.
+//! HTTP/2 is the primary surface. HTTP/1.1 is a second edge channel,
+//! `edge/h1.zig`, reached by TLS ALPN `http/1.1` (or no ALPN) or an `h1c`
+//! endpoint. It has its own head parser (`http1.parser`): it is not an h2c
+//! Upgrade, not a preface fallback, and not a second reader inside `Session`.
+//! It serves keep-alive connections and pipelined requests (bytes past one
+//! request wait in a carry buffer), answers `Expect: 100-continue`, and frames
+//! a response with Content-Length, chunked encoding, or close-delimited. A
+//! request body must have a Content-Length: a chunked request body gets 411,
+//! and CONNECT gets 501. There is no HTTP/3, no server push, and no response
+//! trailers.
 const std = @import("std");
 
 pub const core = struct {
@@ -86,9 +88,10 @@ pub const http = struct {
     pub const brotli = @import("http/brotli.zig");
 };
 
-/// HTTP/1.1 request/response codec and one-shot connection helper.
-/// Sibling of the h2 session — a different parser.
-pub const http1 = @import("http1.zig");
+pub const http1 = struct {
+    /// The HTTP/1.1 request-head parser `edge/h1.zig` uses.
+    pub const parser = @import("http1/parser.zig");
+};
 
 pub const Limits = core.limits.Limits;
 pub const ResourceUpperBound = core.limits.ResourceUpperBound;
@@ -156,5 +159,5 @@ test {
     _ = http.form;
     _ = http.content_coding;
     _ = http.brotli;
-    _ = http1;
+    _ = http1.parser;
 }
